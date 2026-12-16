@@ -37,8 +37,14 @@ Copy the log **before starting the game again**: each start overwrites it.
 
 - **lagman** (kGierek): seasons, menu, this mod
 - **sov87**: larp-weather-fix, which the weather code is based on
+- **maxdoorman**: weather fix work in LarpCity (PR #3715)
 - **SixEyedVixen**: review fixes to the weather code
 - **Enlil** and **KetcappDev**: Rain Fix
+- **VODKA** project: the game addresses this mod uses
 - **ViceHook** and **MinHook** authors
 
-GPL-3.0-or-later. Other licences: `THIRD-PARTY.txt`.
+This is a modified version of [larp-weather-fix](https://github.com/sov87/larp-weather-fix) by sov87 (GPL-3.0-or-later),
+changed by lagman in December 2026: rebuilt as a ViceHook plugin, with season modes, unseen season changes, weather
+and time options, a weather preview, a built-in Rain Fix and an in-game menu.
+
+GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.
