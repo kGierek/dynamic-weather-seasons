@@ -1,0 +1,38 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: This mod, VODKA and ViceHook
+      placeholder: "mod 0.3.0, VODKA 0.7.6, ViceHook 0.3.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: fix
+    attributes:
+      label: Is Dynamic Weather Fix turned OFF in VODKA's launcher?
+      options: ["Yes, it is off", "No, it is on", "I don't know"]
+    validations:
+      required: true
+  - type: input
+    id: mods
+    attributes:
+      label: Other mods
+      placeholder: "Kerosene, ViceMenu, none"
+  - type: textarea
+    id: files
+    attributes:
+      label: Log and settings
+      description: Drag in DynamicWeatherSeasons.log and DynamicWeatherSeasons.ini from the mods folder. Copy the log before you start the game again, because each start overwrites it.
+    validations:
+      required: true

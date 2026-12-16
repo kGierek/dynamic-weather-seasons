@@ -1,0 +1,699 @@
+//! The menu: drawn on ViceHook's overlay, worked with the keyboard or a pad.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId};
+
+use crate::settings::{self, CHOICES};
+use crate::sky::SEASONS;
+use crate::vh::Api;
+use crate::weather::Problem;
+use crate::{inputs, pad, settings as s};
+
+const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_DELETE: u32 = 0x2E;
+
+/// What the eight seasons are like, by rank.
+const ABOUT: [&str; 8] = [
+    "From mid-December. Dry.",
+    "From February. Dry.",
+    "From March. Dry.",
+    "From April. Dry, its light has a colour tint.",
+    "From late April. Mostly dry.",
+    "From late June. Rainy, its light has a colour tint.",
+    "From September. Rainy.",
+    "From late October. Mostly dry.",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    Main,
+    Seasons,
+    Preview,
+    Menu,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Row {
+    Choice(usize),
+    Key,
+    Pad,
+    Shuffle,
+    Open(Page),
+    Season(u8),
+    Reset,
+    PreviewOff,
+    Kind(u32, Option<&'static str>),
+}
+
+/// The main page, each part under its heading.
+const PARTS: [(&str, &[Row]); 4] = [
+    ("SEASONS", &[
+        Row::Choice(s::MODE),
+        Row::Choice(s::DAYS),
+        Row::Choice(s::CHANCE),
+        Row::Open(Page::Seasons),
+        Row::Shuffle,
+    ]),
+    ("WEATHER", &[
+        Row::Choice(s::RAIN_LENGTH),
+        Row::Choice(s::WET),
+        Row::Choice(s::HURRICANES),
+        Row::Choice(s::FOG),
+        Row::Choice(s::CLOUDS),
+        Row::Choice(s::RAIN_FIX),
+        Row::Open(Page::Preview),
+    ]),
+    ("TIME", &[Row::Choice(s::DAY), Row::Choice(s::NIGHT)]),
+    ("MENU", &[Row::Open(Page::Menu)]),
+];
+const MENU_ROWS: [Row; 7] =
+    [Row::Choice(s::COLOURS), Row::Choice(s::SIZE), Row::Choice(s::PLACE), Row::Choice(s::OPACITY), Row::Key, Row::Pad, Row::Reset];
+
+const ROW: f32 = 0.028;
+const HEADING: f32 = 0.026;
+/// The list's height on every page, so nothing jumps: the main page's.
+const BODY: f32 = ROW * 15.0 + HEADING * 4.0;
+/// Rows on screen at once where there are no headings; a longer list scrolls.
+const VISIBLE: usize = (BODY / ROW) as usize;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Do {
+    Up,
+    Down,
+    Left,
+    Right,
+    Ok,
+    Back,
+    Default,
+    Toggle,
+}
+
+struct Menu {
+    open: bool,
+    page: Page,
+    sel: usize,
+    /// Where the main page was left.
+    main_sel: usize,
+    top: usize,
+    dirty: bool,
+    problem: Option<Problem>,
+    /// Said under the list until the next press.
+    said: &'static str,
+    /// Reset was pressed once: the next press does it.
+    sure: bool,
+    /// A pad direction held: since when it repeats.
+    repeat: Option<(u32, Instant)>,
+}
+
+static MENU: Mutex<Menu> = Mutex::new(Menu {
+    open: false,
+    page: Page::Main,
+    sel: 0,
+    main_sel: 0,
+    top: 0,
+    dirty: false,
+    problem: None,
+    said: "",
+    sure: false,
+    repeat: None,
+});
+
+impl Menu {
+    fn rows(&self) -> Vec<Row> {
+        match self.page {
+            Page::Main => PARTS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect(),
+            Page::Menu => MENU_ROWS.to_vec(),
+            Page::Seasons => (0..8).map(Row::Season).collect(),
+            Page::Preview => {
+                std::iter::once(Row::PreviewOff).chain(settings::kinds().into_iter().map(|(k, n)| Row::Kind(k, n))).collect()
+            }
+        }
+    }
+
+    fn go(&mut self, page: Page) {
+        if self.page == Page::Main {
+            self.main_sel = self.sel;
+        }
+        self.page = page;
+        self.top = 0;
+        self.sel = match page {
+            Page::Main => self.main_sel,
+            // On the weather shown now.
+            Page::Preview => settings::preview_kind()
+                .and_then(|k| self.rows().iter().position(|r| matches!(r, Row::Kind(kind, _) if *kind == k)))
+                .unwrap_or(0),
+            Page::Seasons | Page::Menu => 0,
+        };
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.repeat = None;
+        if std::mem::take(&mut self.dirty) {
+            settings::save();
+        }
+    }
+
+    fn act(&mut self, what: Do) {
+        if what == Do::Toggle {
+            if self.open { self.close() } else { self.open = true }
+            return;
+        }
+        if !self.open {
+            return;
+        }
+        self.said = "";
+        let sure = std::mem::take(&mut self.sure);
+        let rows = self.rows();
+        self.sel = self.sel.min(rows.len() - 1);
+        let by = if what == Do::Left { -1 } else { 1 };
+        match what {
+            Do::Up => self.sel = (self.sel + rows.len() - 1) % rows.len(),
+            Do::Down => self.sel = (self.sel + 1) % rows.len(),
+            Do::Back if self.page == Page::Main => self.close(),
+            Do::Back => self.go(Page::Main),
+            Do::Default => {
+                let changed = match rows[self.sel] {
+                    Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => false,
+                    Row::Choice(i) => settings::to_default(i),
+                    Row::Key => inputs::set_key(inputs::defaults().0),
+                    Row::Pad => inputs::set_pad(inputs::defaults().1),
+                    Row::Season(rank) => settings::seasons_allowed() & (1 << rank) == 0 && settings::toggle_season(rank),
+                    _ => return,
+                };
+                self.dirty |= changed;
+                self.said = "Back to the default.";
+            }
+            Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
+                Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => {}
+                Row::Choice(i) => {
+                    settings::step(i, by);
+                    self.dirty = true;
+                }
+                Row::Key | Row::Pad => {
+                    if rows[self.sel] == Row::Key { inputs::step_key(by) } else { inputs::step_pad(by) }
+                    self.dirty = true;
+                }
+                Row::Season(rank) => {
+                    if settings::toggle_season(rank) {
+                        self.dirty = true;
+                    } else {
+                        self.said = "One season has to stay on.";
+                    }
+                }
+                Row::Shuffle if what == Do::Ok => {
+                    if settings::value(s::MODE) == 0 {
+                        self.said = "Vanilla keeps the story's season: choose another mode first.";
+                    } else {
+                        settings::shuffle();
+                        self.said = "A new season is on its way.";
+                    }
+                }
+                Row::Open(page) if what != Do::Left => self.go(page),
+                Row::Reset if what == Do::Ok => {
+                    if sure {
+                        settings::reset();
+                        self.dirty = true;
+                        self.said = "Everything is as on the first start.";
+                    } else {
+                        self.sure = true;
+                        self.said = "Press again to reset all settings of this mod.";
+                    }
+                }
+                Row::PreviewOff if what == Do::Ok => settings::set_preview_kind(None),
+                Row::Kind(kind, _) if what == Do::Ok => {
+                    // Picked again: back to the schedule.
+                    settings::set_preview_kind((settings::preview_kind() != Some(kind)).then_some(kind));
+                }
+                _ => {}
+            },
+            Do::Toggle => {}
+        }
+    }
+
+    /// The pad: presses, and a held direction repeating.
+    fn pad(&mut self, pressed: u32, held: u32, now: Instant) {
+        if pressed & pad::TOGGLE != 0 {
+            self.act(Do::Toggle);
+            return;
+        }
+        const WHAT: [(u32, Do); 7] = [
+            (pad::UP, Do::Up),
+            (pad::DOWN, Do::Down),
+            (pad::LEFT, Do::Left),
+            (pad::RIGHT, Do::Right),
+            (pad::A, Do::Ok),
+            (pad::B, Do::Back),
+            (pad::X, Do::Default),
+        ];
+        for (bit, what) in WHAT {
+            if pressed & bit != 0 {
+                self.act(what);
+                if !matches!(what, Do::Ok | Do::Back | Do::Default) {
+                    self.repeat = Some((bit, now + Duration::from_millis(400)));
+                }
+            }
+        }
+        if let Some((bit, at)) = self.repeat {
+            if held & bit == 0 || !self.open {
+                self.repeat = None;
+            } else if now >= at {
+                self.repeat = Some((bit, now + Duration::from_millis(90)));
+                // Round the list's end only on a new press.
+                let last = self.rows().len() - 1;
+                if !((bit == pad::UP && self.sel == 0) || (bit == pad::DOWN && self.sel >= last)) {
+                    self.act(WHAT.iter().find(|w| w.0 == bit).map_or(Do::Up, |w| w.1));
+                }
+            }
+        }
+    }
+
+    fn label(&self, row: Row) -> (String, String, &'static str, bool) {
+        // Label, value, help, whether the value is not the default.
+        match row {
+            Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => (
+                CHOICES[s::RAIN_FIX].label.into(),
+                if self.problem.is_none() { "VODKA's".into() } else { "-".into() },
+                "VODKA has its own: switch it on there.",
+                false,
+            ),
+            Row::Choice(i) => {
+                let c = &CHOICES[i];
+                let v = settings::value(i);
+                (c.label.into(), c.choices[usize::from(v)].into(), c.help, v != c.default)
+            }
+            Row::Key => {
+                let now = inputs::key().0;
+                let changed = now != inputs::defaults().0;
+                ("Menu key".into(), now, "Any other key: in DynamicWeatherSeasons.ini.", changed)
+            }
+            Row::Pad => {
+                let now = inputs::pad().0;
+                let changed = now != inputs::defaults().1;
+                ("Menu on the pad".into(), now, "Hold, then press. Others: in DynamicWeatherSeasons.ini.", changed)
+            }
+            Row::Shuffle => ("Shuffle season".into(), "Enter".into(), "Draws a new season now.", false),
+            Row::Open(Page::Seasons) => {
+                let on = settings::seasons_allowed().count_ones();
+                ("Seasons".into(), format!("{on} of 8 on   >"), "Which seasons may be drawn.", on != 8)
+            }
+            Row::Open(Page::Menu) => ("Menu settings".into(), ">".into(), "Colours, size, place, keys, reset.", false),
+            Row::Reset => ("Reset everything".into(), "Enter".into(), "All settings of this mod back to their defaults.", false),
+            Row::Open(_) => {
+                let shown = settings::preview_kind().is_some();
+                ("Weather preview".into(), if shown { "on   >" } else { ">" }.into(), "Pick a weather and see it now.", shown)
+            }
+            Row::Season(rank) => {
+                let on = settings::seasons_allowed() & (1 << rank) != 0;
+                (SEASONS[usize::from(rank)].into(), if on { "on" } else { "off" }.into(), ABOUT[usize::from(rank)], !on)
+            }
+            Row::PreviewOff => {
+                let off = settings::preview_kind().is_none();
+                ("Off: the schedule's weather".into(), if off { "now" } else { "" }.into(), "Back to the normal weather. A mission does this too.", false)
+            }
+            Row::Kind(kind, name) => {
+                let on = settings::preview_kind() == Some(kind);
+                let name = name.map_or_else(|| format!("Unnamed {kind:08X}"), str::to_owned);
+                (name, if on { "now" } else { "" }.into(), "Enter: show it. It stays until you switch it off.", on)
+            }
+        }
+    }
+}
+
+/// Keys, on the script thread. `down`: it was down already (held).
+pub(crate) fn key(key: u32, down: bool, up: bool) {
+    if up {
+        return;
+    }
+    let mut menu = MENU.lock().unwrap_or_else(|e| e.into_inner());
+    if key == inputs::key().1 {
+        if !down {
+            menu.act(Do::Toggle);
+        }
+        return;
+    }
+    let what = match key {
+        VK_UP => Do::Up,
+        VK_DOWN => Do::Down,
+        VK_LEFT => Do::Left,
+        VK_RIGHT => Do::Right,
+        VK_RETURN if !down => Do::Ok,
+        VK_BACK if !down => Do::Back,
+        VK_DELETE if !down => Do::Default,
+        _ => return,
+    };
+    menu.act(what);
+}
+
+pub(crate) fn set_problem(problem: Option<Problem>) {
+    MENU.lock().unwrap_or_else(|e| e.into_inner()).problem = problem;
+}
+
+/// Once per frame, from the script.
+pub(crate) fn frame(api: &Api) {
+    let mut menu = MENU.lock().unwrap_or_else(|e| e.into_inner());
+    pad::set(menu.open, inputs::pad().1);
+    let (pressed, held) = pad::poll(api);
+    menu.pad(pressed, held, Instant::now());
+    pad::set(menu.open, inputs::pad().1);
+    if menu.open {
+        api.block(&[VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_DELETE].map(|k| k as i32));
+        draw(&mut menu, api);
+    }
+}
+
+/// The key that closes the menu (Backspace when there is none).
+fn close_with() -> String {
+    let (name, code) = inputs::key();
+    if code == 0 { "Backspace".to_owned() } else { name }
+}
+
+/// The weather and the season now, for the top of the menu.
+fn now_lines() -> [String; 2] {
+    let line = settings::world_line();
+    let mut parts = line.split(['\n']).flat_map(|l| l.split("   "));
+    let weather = parts.next().unwrap_or_default().to_owned();
+    let mut season = parts.next().filter(|p| p.starts_with("Season: ")).unwrap_or_default().to_owned();
+    if let Some(next) = settings::next_season() {
+        season.push_str(&format!("   Next: {} (waits)", SEASONS[next]));
+    }
+    if line.contains("Hurricane!") {
+        season.push_str("   Hurricane!");
+    }
+    [if weather.is_empty() { "Weather: waiting for the world".to_owned() } else { weather }, season]
+}
+
+/// Width over height of the game's window (16:9 until it is in front).
+fn aspect() -> f32 {
+    static LAST: Mutex<f32> = Mutex::new(16.0 / 9.0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain queries.
+    unsafe {
+        let window = GetForegroundWindow();
+        let (mut pid, mut r) = (0, RECT::default());
+        if !window.is_null()
+            && GetWindowThreadProcessId(window, &mut pid) != 0
+            && pid == GetCurrentProcessId()
+            && GetClientRect(window, &mut r) != 0
+            && r.right > 0
+            && r.bottom > 0
+        {
+            *last = r.right as f32 / r.bottom as f32;
+        }
+    }
+    *last
+}
+
+/// Colours as 0xRRGGBB.
+struct Theme {
+    back: u32,
+    /// The bar at the top runs from the first to the second; headings have the
+    /// first, the selected row the second.
+    from: u32,
+    to: u32,
+    ink: u32,
+    dim: u32,
+    /// The weather lines, and values that are not the default.
+    now: u32,
+    changed: u32,
+}
+
+/// By `menu_colours`' choices.
+const THEMES: [Theme; 5] = [
+    // vice city: hot pink and turquoise on deep violet.
+    Theme { back: 0x1A0B2E, from: 0xFF4FA3, to: 0x22D3EE, ink: 0xE9DDF7, dim: 0xB39BCB, now: 0x5EEAF5, changed: 0xFF8AC4 },
+    // sunset: orange into pink on plum.
+    Theme { back: 0x24101F, from: 0xFF9A3D, to: 0xFF4D7E, ink: 0xF7E3DC, dim: 0xC7A2A6, now: 0xFFC27A, changed: 0xFFA25E },
+    // ocean: the first version's.
+    Theme { back: 0x0E1218, from: 0x35B6C9, to: 0x35B6C9, ink: 0xC9D1D9, dim: 0x9AA7B4, now: 0x35B6C9, changed: 0x6FE3B4 },
+    // palm: greens.
+    Theme { back: 0x0B1A16, from: 0x3DDC97, to: 0xD7F25C, ink: 0xD9EBE2, dim: 0x93B3A5, now: 0x7CF0BE, changed: 0xD7F25C },
+    // plain: greys.
+    Theme { back: 0x141414, from: 0xE0E0E0, to: 0x8A8A8A, ink: 0xD6D6D6, dim: 0xA0A0A0, now: 0xFFFFFF, changed: 0xFFD866 },
+];
+
+/// `t` of the way from one colour to another.
+fn mix(from: u32, to: u32, t: f32) -> u32 {
+    [16, 8, 0].iter().fold(0, |all, &s| {
+        let (a, b) = ((from >> s & 255) as f32, (to >> s & 255) as f32);
+        all | ((a + (b - a) * t).round() as u32) << s
+    })
+}
+
+/// Draws in the menu's own units (parts of the window's height, from its top
+/// left corner), at its size and place.
+struct Pen<'a> {
+    api: &'a Api,
+    /// The corner, in parts of the window; `k` scales, `a` is the window's shape.
+    x: f32,
+    y: f32,
+    k: f32,
+    a: f32,
+}
+
+impl Pen<'_> {
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+        let (kx, k) = (self.k / self.a, self.k);
+        self.api.rect(self.x + x * kx, self.y + y * k, w * kx, h * k, rgba);
+    }
+    fn text(&self, text: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32) {
+        self.api.text(text, self.x + x * self.k / self.a, self.y + y * self.k, size * self.k, rgba, align);
+    }
+}
+
+fn draw(menu: &mut Menu, api: &Api) {
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const WARN: u32 = 0xFFC6_5CFF;
+    const TEXT: f32 = 0.0195;
+    const HEAD: f32 = 0.100;
+    const FOOT: f32 = 0.066;
+    const W: f32 = 0.50;
+    const H: f32 = HEAD + BODY + FOOT;
+    const P: f32 = 0.016;
+    /// Left free at the window's edges.
+    const EDGE: f32 = 0.03;
+
+    let theme = &THEMES[usize::from(settings::value(s::COLOURS)).min(THEMES.len() - 1)];
+    let solid = |rgb: u32| rgb << 8 | 0xFF;
+    let (base_ink, dim) = (solid(theme.ink), solid(theme.dim));
+    let rows = menu.rows();
+    menu.sel = menu.sel.min(rows.len() - 1);
+    let visible = if menu.page == Page::Main { rows.len() } else { VISIBLE };
+    menu.top = menu.top.clamp(menu.sel.saturating_sub(visible - 1), menu.sel).min(rows.len().saturating_sub(visible));
+    let a = aspect();
+    // Never bigger than the window.
+    let k = settings::menu_size().min((1.0 - 2.0 * EDGE) / H).min((a - 2.0 * EDGE) / W);
+    let (left, right) = (EDGE / a, 1.0 - (EDGE + W * k) / a);
+    let (top, bottom) = (EDGE, 1.0 - EDGE - H * k);
+    let (x, y) = match settings::value(s::PLACE) {
+        1 => (left, bottom),
+        2 => ((left + right) / 2.0, (top + bottom) / 2.0),
+        3 => (right, top),
+        4 => (right, bottom),
+        _ => (left, top),
+    };
+    let pen = Pen { api, x, y, k, a };
+    pen.rect(0.0, 0.0, W, H, theme.back << 8 | settings::menu_alpha());
+    const STEPS: u32 = 24;
+    for i in 0..STEPS {
+        let w = W / STEPS as f32;
+        pen.rect(w * i as f32, 0.0, w, 0.005, solid(mix(theme.from, theme.to, i as f32 / (STEPS - 1) as f32)));
+    }
+    let title = match menu.page {
+        Page::Main => "DYNAMIC WEATHER & SEASONS",
+        Page::Seasons => "SEASONS",
+        Page::Preview => "WEATHER PREVIEW",
+        Page::Menu => "MENU SETTINGS",
+    };
+    pen.text(title, P, 0.014, 0.024, WHITE, 0);
+    let (lines, ink): ([String; 2], u32) = match menu.problem {
+        None => (now_lines(), solid(theme.now)),
+        Some(Problem::Vodka) => {
+            (["Not running: turn off Dynamic Weather Fix in VODKA's".into(), "launcher, then start the game again.".into()], WARN)
+        }
+        Some(Problem::Taken) => {
+            (["Not running: another mod already changes the weather.".into(), "Take it out, then start the game again.".into()], WARN)
+        }
+        Some(Problem::OtherBuild) => (["Not running: this is not game build 1.0.2.1,".into(), "the only one this mod knows.".into()], WARN),
+        Some(Problem::Failed) => (["Not running: see DynamicWeatherSeasons.log".into(), "in the mods folder.".into()], WARN),
+    };
+    pen.text(&lines[0], P, 0.045, 0.017, ink, 0);
+    pen.text(&lines[1], P, 0.067, 0.017, ink, 0);
+
+    let mut at = HEAD;
+    for (i, &row) in rows.iter().enumerate().skip(menu.top).take(visible) {
+        if menu.page == Page::Main
+            && let Some((heading, _)) = PARTS.iter().find(|(_, rows)| rows[0] == row)
+        {
+            pen.text(heading, P, at + 0.008, 0.0145, solid(theme.from), 0);
+            pen.rect(0.095, at + 0.0165, W - 0.095 - P, 0.001, theme.from << 8 | 0x60);
+            at += HEADING;
+        }
+        let sel = i == menu.sel;
+        if sel {
+            pen.rect(P * 0.5, at, W - P, ROW, theme.to << 8 | 0x48);
+            pen.rect(P * 0.5, at, 0.003, ROW, solid(theme.to));
+        }
+        let (label, value, _, changed) = menu.label(row);
+        let ink = if sel { WHITE } else { base_ink };
+        let ty = at + (ROW - TEXT) * 0.4;
+        pen.text(&label, P, ty, TEXT, ink, 0);
+        if !value.is_empty() {
+            let value = if sel && matches!(row, Row::Choice(_) | Row::Season(_) | Row::Key | Row::Pad) { format!("< {value} >") } else { value };
+            pen.text(&value, W - P, ty, TEXT, if changed { solid(theme.changed) } else { ink }, 2);
+        }
+        at += ROW;
+    }
+    if rows.len() > visible {
+        let whole = ROW * visible as f32;
+        let (shown, all) = (visible as f32, rows.len() as f32);
+        pen.rect(W - 0.004, HEAD, 0.003, whole, theme.to << 8 | 0x30);
+        pen.rect(W - 0.004, HEAD + whole * menu.top as f32 / all, 0.003, whole * shown / all, solid(theme.to));
+    }
+    let foot = HEAD + BODY;
+    let (help, ink) = if menu.said.is_empty() { (menu.label(rows[menu.sel]).2, base_ink) } else { (menu.said, WARN) };
+    pen.text(help, P, foot + 0.010, 0.016, ink, 0);
+    let keys = if menu.page == Page::Main {
+        format!("Enter / X: change    Del / Square: default    {} / O: close", close_with())
+    } else {
+        "Enter / X: choose    Del / Square: default    Backspace / O: back".to_owned()
+    };
+    pen.text(&keys, P, foot + 0.036, 0.015, dim, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(keys: &[u32]) {
+        for &k in keys {
+            key(k, false, false);
+            key(k, true, true);
+        }
+    }
+    fn shot(name: &str) -> String {
+        let api = crate::vh::fake::api();
+        crate::vh::fake::DRAWN.lock().unwrap().clear();
+        frame(&api);
+        let all = crate::vh::fake::DRAWN.lock().unwrap().join("\n");
+        let _ = std::fs::write(format!("shot_{name}.txt"), &all);
+        all
+    }
+
+    /// Ignored with the others that share the settings: run by name.
+    #[test]
+    #[ignore]
+    fn every_page_works_with_keys_and_pad() {
+        const F12: u32 = 0x7B;
+        settings::set_world_line("Weather: Sunny -> Thunderstorm 45%   Season: Spring 1\nDynamic Weather & Seasons   Hurricane!".into());
+        settings::set_next_season(Some(5));
+        assert_eq!(shot("closed"), "");
+        press(&[F12]);
+        assert!(shot("main").contains("Next: Summer 2 (waits)"));
+        // Season length, then the seasons page.
+        press(&[VK_DOWN, VK_RIGHT]);
+        assert_eq!(settings::season_days(), Some(3));
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
+        assert_eq!(settings::season_shuffles(), 1);
+        press(&[VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_LEFT]);
+        assert_eq!(settings::seasons_allowed(), !0b10_1000, "Spring 2 and Summer 2 off");
+        assert!(shot("seasons").contains("Summer 2"));
+        press(&[VK_BACK]);
+        assert!(shot("back").contains("6 of 8 on"));
+        assert_eq!(MENU.lock().unwrap().sel, 3, "back where it was left");
+        // The preview, with more kinds than fit.
+        let names = ["Clear", "Extra sunny", "Fair", "Partly cloudy", "Pastel sky", "Scattered clouds", "Sunny", "Cloudy", "Light overcast",
+            "Overcast", "Fog", "Mist", "Drizzle", "Heavy rain", "Rain", "Shower", "Thunder", "Thunderstorm", "Tropical storm", "Hurricane"];
+        let mut kinds: Vec<_> = names.iter().enumerate().map(|(i, &n)| (i as u32, Some(n))).collect();
+        kinds.push((0xABCD_1234, None));
+        settings::set_kinds(kinds);
+        // With the pad: up three times round the end, open, down to Rain (held).
+        let t0 = Instant::now();
+        let pad_press = |bits: u32, ms: u64| MENU.lock().unwrap().pad(bits, bits, t0 + Duration::from_millis(ms));
+        MENU.lock().unwrap().sel = 11;
+        pad_press(pad::A, 0);
+        pad_press(pad::DOWN, 10);
+        for ms in (50..1700).step_by(37) {
+            MENU.lock().unwrap().pad(0, pad::DOWN, t0 + Duration::from_millis(ms));
+        }
+        let at = MENU.lock().unwrap().sel;
+        assert!((11..=16).contains(&at), "repeated to {at}");
+        MENU.lock().unwrap().sel = 15;
+        pad_press(pad::A, 2000);
+        assert_eq!(settings::preview_kind(), Some(14));
+        let s = shot("preview");
+        assert!(s.contains(" Rain") && s.contains(" now"), "{s}");
+        press(&[VK_UP, VK_DOWN, VK_RETURN]);
+        assert_eq!(settings::preview_kind(), None, "picked again: off");
+        press(&[VK_DOWN; 6]);
+        assert!(shot("preview_end").contains("Unnamed ABCD1234"));
+        pad_press(pad::B, 2100);
+        assert_eq!(MENU.lock().unwrap().page, Page::Main);
+        MENU.lock().unwrap().pad(pad::TOGGLE, 0, t0);
+        assert!(!MENU.lock().unwrap().open);
+        assert_eq!(shot("closed"), "");
+        // Vanilla does not shuffle; the rain fix is VODKA's.
+        press(&[F12]);
+        MENU.lock().unwrap().sel = 0;
+        press(&[VK_LEFT, VK_UP, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
+        assert_eq!((settings::weather_seasons(), settings::season_shuffles()), (Some(1), 1));
+        assert!(shot("vanilla").contains("Vanilla keeps"));
+        MENU.lock().unwrap().sel = 10;
+        press(&[VK_RIGHT, VK_DELETE]);
+        assert!(settings::rain_fix());
+        // The menu's own page: keys, size and place.
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN]);
+        assert_eq!(MENU.lock().unwrap().rows()[4], Row::Key);
+        press(&[VK_RIGHT, F12]);
+        assert!(MENU.lock().unwrap().open, "F12 is not the key any more");
+        assert!(shot("keys").contains("< F3 >"));
+        press(&[VK_DELETE]);
+        assert_eq!(inputs::key().1, F12);
+        // Every size in every place stays on the screen, at both shapes.
+        for size in 0..7 {
+            for place in 0..5 {
+                let s = shot("place");
+                for l in s.lines().filter(|l| l.starts_with('R')) {
+                    let n: Vec<f32> = l.split(' ').skip(2).take(4).map(|v| v.parse().unwrap()).collect();
+                    assert!(n[0] >= 0.0 && n[1] >= 0.0 && n[0] + n[2] <= 1.0 && n[1] + n[3] <= 1.0, "{size} {place}: {l}");
+                }
+                settings::step(s::PLACE, 1);
+            }
+            settings::step(s::SIZE, 1);
+        }
+        assert_eq!((settings::value(s::SIZE), settings::value(s::PLACE)), (3, 0));
+        for theme in 0..5 {
+            shot(&format!("menu{theme}"));
+            settings::step(s::COLOURS, 1);
+        }
+        assert_eq!((mix(0, 0xFF8040, 0.0), mix(0, 0xFF8040, 1.0), mix(0, 0xFF8040, 0.5)), (0, 0xFF8040, 0x804020));
+        press(&[VK_BACK]);
+        MENU.lock().unwrap().sel = 12;
+        press(&[VK_LEFT, VK_LEFT]);
+        assert_eq!(settings::day_night_length(), (0.5, 1.0));
+        shot("half");
+        press(&[VK_DELETE]);
+        assert_eq!(settings::day_night_length(), (1.0, 1.0));
+        // Reset asks once.
+        press(&[VK_DOWN, VK_DOWN, VK_RETURN, VK_UP, VK_RETURN]);
+        assert_eq!(settings::weather_seasons(), Some(1));
+        press(&[VK_UP, VK_DOWN, VK_RETURN]);
+        assert_eq!(settings::weather_seasons(), Some(1), "moving away takes the first press back");
+        press(&[VK_RETURN]);
+        assert_eq!((settings::weather_seasons(), settings::seasons_allowed(), settings::season_days()), (Some(2), 0xFF, Some(2)));
+        press(&[VK_BACK]);
+        set_problem(Some(Problem::Taken));
+        assert!(shot("taken").contains("another mod"));
+        set_problem(Some(Problem::Vodka));
+        assert!(shot("problem").contains("turn off Dynamic Weather Fix"));
+    }
+}
