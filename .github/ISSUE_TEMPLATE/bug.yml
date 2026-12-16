@@ -13,15 +13,15 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: This mod, VODKA and ViceHook
-      placeholder: "mod 0.3.0, VODKA 0.7.6, ViceHook 0.3.3"
+      description: This mod, your layer (VODKA, larp, VIctory, darner...) and ViceHook
+      placeholder: "mod 0.3.1, VODKA 0.7.6, ViceHook 0.3.3"
     validations:
       required: true
   - type: dropdown
     id: fix
     attributes:
-      label: Is Dynamic Weather Fix turned OFF in VODKA's launcher?
-      options: ["Yes, it is off", "No, it is on", "I don't know"]
+      label: Is Dynamic Weather Fix turned OFF in your launcher?
+      options: ["Yes, it is off", "No, it is on", "My launcher has no such option", "I don't know"]
     validations:
       required: true
   - type: input
