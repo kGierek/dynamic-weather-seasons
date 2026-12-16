@@ -18,8 +18,7 @@
 //! - **Weather types.** Right after the title's update has picked the two
 //!   current weathers, another can be shown in its place ([`remap_types`]), the
 //!   way the title itself puts a script's override there: so much of the
-//!   weather is storms, rain, fog or clouds, and in the wet season dry spells
-//!   turn to showers. It is drawn once per weather type and day, and stays for
+//!   weather is storms, rain, fog or clouds. It is drawn once per weather type and day, and stays for
 //!   as long as that type is on; a new choice fades in.
 
 use std::sync::Mutex;
@@ -119,7 +118,7 @@ pub(super) fn status() -> String {
     if (day - 1.0).abs() > 0.001 || (night - 1.0).abs() > 0.001 {
         out.push_str(&format!("   Day {:.0}% Night {:.0}%", day * 100.0, night * 100.0));
     }
-    for i in [crate::settings::STORMS, crate::settings::RAIN, crate::settings::FOG, crate::settings::CLOUDS, crate::settings::WET] {
+    for i in [crate::settings::STORMS, crate::settings::RAIN, crate::settings::FOG, crate::settings::CLOUDS] {
         if crate::settings::value(i) != 0 {
             let c = &crate::settings::CHOICES[i];
             out.push_str(&format!("   {} {}", c.label, c.choices[usize::from(crate::settings::value(i))]));
@@ -389,8 +388,10 @@ fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Loo
     if look == Look::Hurricane {
         return None;
     }
+    // Rain asked for in the wet season only: the other seasons keep their own.
+    let rain = c.rain.filter(|_| !c.rain_wet_season || rank == 5 || rank == 6);
     let coin = |salt| dice(day, ty, salt) & 1 == 1;
-    let shares = [(Look::Storm, c.storms), (Look::Wet, c.rain), (Look::Fog, c.fog), (Look::Clouds, c.clouds)];
+    let shares = [(Look::Storm, c.storms), (Look::Wet, rain), (Look::Fog, c.fog), (Look::Clouds, c.clouds)];
     let sum: u32 = shares.iter().filter_map(|s| s.1).sum();
     // More than everything: each gets its part.
     let mut at = dice(day, ty, 0x57A7) % sum.max(100);
@@ -405,14 +406,7 @@ fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Loo
     let gone = shares.iter().any(|s| s.0 == look && s.1.is_some())
         || (look == Look::Fog && c.less_fog && coin(0xF06))
         || (look == Look::Clouds && c.less_clouds && coin(0xC10D));
-    let now = if gone { Look::Dry } else { look };
-    // Every weather that does not rain, whatever its kind (the wet season's own
-    // kinds are not all known by name). A share for rain says it all already.
-    let wet_season = rank == 5 || rank == 6;
-    if wet_season && c.rain.is_none() && !matches!(now, Look::Wet | Look::Storm) && (c.wet == 2 || (c.wet == 1 && coin(0x5A1))) {
-        return Some(Look::Wet);
-    }
-    (now != look).then_some(now)
+    (gone && look != Look::Dry).then_some(Look::Dry)
 }
 
 /// The type shown for the schedule's type `ty` with the choices followed now;
@@ -614,14 +608,18 @@ mod tests {
             assert_eq!(replacement(look, 30, 100, 1, none), Some(Dry));
         }
         assert_eq!((replacement(Dry, 30, 1, 1, none), replacement(Other, 30, 1, 1, none)), (None, None));
-        // All day rain: only in the wet season, dry and cloudy spells alike.
-        let wet = Types { wet: 2, ..vanilla };
-        for look in [Dry, Clouds, Fog, Other] {
-            assert_eq!(replacement(look, 33, 100, 5, wet), Some(Wet));
-            assert_eq!(replacement(look, 33, 100, 1, wet), None, "not in the dry season");
+        // Rain for the wet season only: the other seasons are left alone.
+        let wet = Types { rain: Some(100), rain_wet_season: true, ..vanilla };
+        for look in [Dry, Clouds, Fog, Storm, Other] {
+            for rank in 0..8 {
+                let want = (rank == 5 || rank == 6).then_some(Wet);
+                assert_eq!(replacement(look, 33, 100, rank, wet), want, "{look:?} {rank}");
+            }
         }
-        assert_eq!((replacement(Wet, 33, 100, 5, wet), replacement(Storm, 33, 100, 5, wet)), (None, None));
-        assert_eq!(replacement(Dry, 33, 100, 5, Types { rain: Some(0), ..wet }), None, "no rain means none");
+        assert_eq!(replacement(Wet, 33, 100, 2, Types { rain: Some(0), ..wet }), None, "the dry seasons keep their rain");
+        assert_eq!(replacement(Wet, 33, 100, 5, Types { rain: Some(0), ..wet }), Some(Dry));
+        // The others do not mind: fog stays at its share there.
+        assert_eq!(replacement(Dry, 33, 100, 2, Types { fog: Some(100), ..wet }), Some(Fog));
         // What is on the screen over many days, for every look of the schedule's.
         let seen = |look: Look, c: Types, what: Look| {
             (0..20_000).filter(|&d| replacement(look, 30 + d % 7, d / 7, 1, c).unwrap_or(look) == what).count() as f32 / 200.0

@@ -30,7 +30,7 @@ pub(crate) const RAIN_LENGTH: usize = 3;
 pub(crate) const HURRICANES: usize = 4;
 pub(crate) const FOG: usize = 5;
 pub(crate) const CLOUDS: usize = 6;
-pub(crate) const WET: usize = 7;
+pub(crate) const RAIN_WHERE: usize = 7;
 pub(crate) const DAY: usize = 8;
 pub(crate) const NIGHT: usize = 9;
 pub(crate) const RAIN_FIX: usize = 10;
@@ -57,8 +57,8 @@ pub(crate) const CHOICES: [Choice; 17] = [
         "Rare: Summer 2 and Autumn 1. %: chance a day, any season."),
     choice("fog", "Fog", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
     choice("clouds", "Cloudy", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
-    choice("wet_season_rain", "Extra rain in rainy seasons", &["off", "more", "all day"], 0,
-        "Summer 2 and Autumn 1 only. Not used once Rain has a %."),
+    choice("rain_where", "Rain % applies in", &["all seasons", "rainy seasons only"], 0,
+        "Rainy: Summer 2, Autumn 1. The others keep their rain."),
     choice("day_length", "Day length", TIMES, 2, "How long 06:00 to 20:00 lasts. 50%: twice as fast."),
     choice("night_length", "Night length", TIMES, 2, "How long 20:00 to 06:00 lasts. 50%: twice as fast."),
     choice("rain_fix", "Rain fix", SWITCH, 1, "Wet weather that only had clouds really rains."),
@@ -181,8 +181,8 @@ pub(crate) struct Types {
     /// About half of the game's own.
     pub less_fog: bool,
     pub less_clouds: bool,
-    /// In the wet season, dry spells turn to showers: 1 about half, 2 all.
-    pub wet: u8,
+    /// `rain` is for the wet season only.
+    pub rain_wet_season: bool,
 }
 
 pub(crate) fn weather_types() -> Types {
@@ -194,7 +194,8 @@ pub(crate) fn weather_types() -> Types {
         clouds: share(CLOUDS),
         less_fog: value(FOG) == 1,
         less_clouds: value(CLOUDS) == 1,
-        wet: value(WET),
+        // Without a share for rain it says nothing.
+        rain_wet_season: value(RAIN_WHERE) == 1 && share(RAIN).is_some(),
     }
 }
 
@@ -340,7 +341,7 @@ fn read(text: &str) {
             let val = match (i, val) {
                 (FOG | CLOUDS, "none") => "0%",
                 (HURRICANES, "on") => "rare",
-                (MODE | WET, "vanilla") => "off",
+                (MODE, "vanilla") => "off",
                 (_, "vanilla" | "normal") => "default",
                 _ => val,
             };
@@ -420,8 +421,11 @@ mod tests {
         assert_eq!(hurricanes(), Hurricanes::Rare);
         assert_eq!(weather_types(), Types { fog: Some(0), less_clouds: true, rain: Some(25), ..Types::default() });
         assert!(text().contains("\r\nfog = 0%\r\n"));
-        read("season_mode = vanilla\r\nwet_season_rain = vanilla\r\nrain_chance = normal\r\n");
-        assert_eq!((value(MODE), value(WET)), (0, 0));
+        read("season_mode = vanilla\r\nwet_season_rain = all day\r\nrain_where = rainy seasons only\r\nrain_chance = normal\r\n");
+        assert_eq!((value(MODE), value(RAIN_WHERE), weather_types()), (0, 1, Types { fog: Some(0), less_clouds: true, rain: Some(25), rain_wet_season: true, ..Types::default() }));
+        read("rain = default\r\n");
+        assert!(!weather_types().rain_wet_season);
+        read("rain_where = all seasons\r\n");
         assert!(text().contains("season_mode = off\r\n") && text().contains("rain_chance = default\r\n") && !text().contains("vanilla"));
         read("hurricanes = 100%\r\nfog = 100%\r\nclouds = vanilla\r\nrain = vanilla\r\nstorms = 0%\r\n");
         assert_eq!(hurricanes(), Hurricanes::Chance(100));

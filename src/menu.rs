@@ -75,11 +75,11 @@ const PARTS: [(&str, &[Row]); 4] = [
 ];
 const CHANCES: [Row; 6] = [
     Row::Choice(s::RAIN),
+    Row::Choice(s::RAIN_WHERE),
     Row::Choice(s::STORMS),
     Row::Choice(s::FOG),
     Row::Choice(s::CLOUDS),
     Row::Choice(s::HURRICANES),
-    Row::Choice(s::WET),
 ];
 const MENU_ROWS: [Row; 7] =
     [Row::Choice(s::COLOURS), Row::Choice(s::SIZE), Row::Choice(s::PLACE), Row::Choice(s::OPACITY), Row::Key, Row::Pad, Row::Reset];
@@ -202,6 +202,7 @@ impl Menu {
             }
             Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
                 Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => {}
+                Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {}
                 Row::Choice(i) => {
                     settings::step(i, by);
                     self.dirty = true;
@@ -292,6 +293,9 @@ impl Menu {
                 "Your launcher's own Rain Fix is on and does this.",
                 false,
             ),
+            Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {
+                (CHOICES[s::RAIN_WHERE].label.into(), "-".into(), "Give Rain a % first.", false)
+            }
             Row::Choice(i) => {
                 let c = &CHOICES[i];
                 let v = settings::value(i);
@@ -314,7 +318,7 @@ impl Menu {
                 ("Season chances".into(), format!("{on} of 8 on   >"), "How often each season comes.", changed)
             }
             Row::Open(Page::Chances) => {
-                let set = CHANCES.iter().filter(|r| matches!(r, Row::Choice(i) if settings::value(*i) != CHOICES[*i].default)).count();
+                let set = CHANCES.iter().filter(|r| matches!(r, Row::Choice(i) if *i != s::RAIN_WHERE && settings::value(*i) != CHOICES[*i].default)).count();
                 let value = if set == 0 { ">".into() } else { format!("{set} set   >") };
                 ("Weather chances".into(), value, "Rain, storms, fog, clouds and hurricanes in %.", set != 0)
             }
@@ -638,7 +642,12 @@ mod tests {
         let t0 = Instant::now();
         let pad_press = |bits: u32, ms: u64| MENU.lock().unwrap().pad(bits, bits, t0 + Duration::from_millis(ms));
         MENU.lock().unwrap().sel = 6;
-        press(&[VK_RETURN, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_LEFT]);
+        press(&[VK_RETURN, VK_DOWN, VK_RIGHT]);
+        assert_eq!(settings::value(s::RAIN_WHERE), 0);
+        assert!(shot("chances0").contains("< - >"));
+        press(&[VK_UP, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_DOWN, VK_RIGHT]);
+        assert!(settings::weather_types().rain_wet_season && shot("chances1").contains("< rainy seasons only >"));
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_LEFT]);
         assert_eq!((settings::weather_types().rain, settings::hurricanes()), (Some(25), settings::Hurricanes::Chance(100)));
         assert!(shot("chances").contains("Thunderstorms"));
         press(&[VK_BACK]);
