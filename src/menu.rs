@@ -7,6 +7,7 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId};
 
+use crate::lang::{self, tr};
 use crate::settings::{self, CHOICES};
 use crate::sky::SEASONS;
 use crate::vh::Api;
@@ -57,21 +58,21 @@ enum Row {
 
 /// The main page, each part under its heading.
 const PARTS: [(&str, &[Row]); 4] = [
-    ("SEASONS", &[
+    ("Seasons", &[
         Row::Choice(s::MODE),
         Row::Choice(s::DAYS),
         Row::Choice(s::CHANCE),
         Row::Open(Page::Seasons),
         Row::Shuffle,
     ]),
-    ("WEATHER", &[
+    ("Weather", &[
         Row::Choice(s::RAIN_LENGTH),
         Row::Open(Page::Chances),
         Row::Choice(s::RAIN_FIX),
         Row::Open(Page::Preview),
     ]),
-    ("TIME", &[Row::Choice(s::DAY), Row::Choice(s::NIGHT)]),
-    ("MENU", &[Row::Open(Page::Menu)]),
+    ("Time", &[Row::Choice(s::DAY), Row::Choice(s::NIGHT)]),
+    ("Menu", &[Row::Open(Page::Menu)]),
 ];
 const CHANCES: [Row; 6] = [
     Row::Choice(s::RAIN),
@@ -81,8 +82,8 @@ const CHANCES: [Row; 6] = [
     Row::Choice(s::CLOUDS),
     Row::Choice(s::HURRICANES),
 ];
-const MENU_ROWS: [Row; 7] =
-    [Row::Choice(s::COLOURS), Row::Choice(s::SIZE), Row::Choice(s::PLACE), Row::Choice(s::OPACITY), Row::Key, Row::Pad, Row::Reset];
+const MENU_ROWS: [Row; 8] =
+    [Row::Choice(s::LANGUAGE), Row::Choice(s::COLOURS), Row::Choice(s::SIZE), Row::Choice(s::PLACE), Row::Choice(s::OPACITY), Row::Key, Row::Pad, Row::Reset];
 
 const ROW: f32 = 0.028;
 const HEADING: f32 = 0.026;
@@ -190,7 +191,6 @@ impl Menu {
             Do::Back => self.go(Page::Main),
             Do::Default => {
                 let changed = match rows[self.sel] {
-                    Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => false,
                     Row::Choice(i) => settings::to_default(i),
                     Row::Key => inputs::set_key(inputs::defaults().0),
                     Row::Pad => inputs::set_pad(inputs::defaults().1),
@@ -201,7 +201,6 @@ impl Menu {
                 self.said = "Back to the default.";
             }
             Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
-                Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => {}
                 Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {}
                 Row::Choice(i) => {
                     settings::step(i, by);
@@ -284,62 +283,68 @@ impl Menu {
         }
     }
 
-    fn label(&self, row: Row) -> (String, String, &'static str, bool) {
-        // Label, value, help, whether the value is not the default.
+    /// Label, value and help in the menu's language, and whether the value is
+    /// not the default.
+    fn label(&self, row: Row) -> (String, String, String, bool) {
+        let all = |label: &str, value: String, help: &str, changed| (tr(label).to_owned(), value, tr(help).to_owned(), changed);
+        let shown = |v: &str| tr(v).to_owned();
         match row {
-            Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => (
-                CHOICES[s::RAIN_FIX].label.into(),
-                if self.problem.is_none() { "built in".into() } else { "-".into() },
-                "Your launcher's own Rain Fix is on and does this.",
-                false,
-            ),
             Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {
-                (CHOICES[s::RAIN_WHERE].label.into(), "-".into(), "Give Rain a % first.", false)
+                all(CHOICES[s::RAIN_WHERE].label, "-".into(), "Give Rain a % first.", false)
             }
             Row::Choice(i) => {
                 let c = &CHOICES[i];
                 let v = settings::value(i);
-                (c.label.into(), c.choices[usize::from(v)].into(), c.help, v != c.default)
+                let value = if i == s::LANGUAGE { lang::name(v) } else { shown(c.choices[usize::from(v)]) };
+                all(c.label, value, c.help, v != c.default)
             }
             Row::Key => {
                 let now = inputs::key().0;
                 let changed = now != inputs::defaults().0;
-                ("Menu key".into(), now, "Any other key: in DynamicWeatherSeasons.ini.", changed)
+                all("Menu key", now, "Any other key: in DynamicWeatherSeasons.ini.", changed)
             }
             Row::Pad => {
                 let now = inputs::pad().0;
                 let changed = now != inputs::defaults().1;
-                ("Menu on the pad".into(), now, "Hold, then press. Others: in DynamicWeatherSeasons.ini.", changed)
+                all("Menu on the pad", now, "Hold, then press. Others: in DynamicWeatherSeasons.ini.", changed)
             }
-            Row::Shuffle => ("Shuffle season".into(), "Enter".into(), "Draws a new season now.", false),
+            Row::Shuffle => all("Shuffle season", "Enter".into(), "Draws a new season now.", false),
             Row::Open(Page::Seasons) => {
                 let on = settings::seasons_allowed().count_ones();
                 let changed = (0..8).any(|r| settings::season(r) != 0);
-                ("Season chances".into(), format!("{on} of 8 on   >"), "How often each season comes.", changed)
+                all("Season chances", format!("{}   >", lang::fill("{} of 8 on", &[&on.to_string()])), "How often each season comes.", changed)
             }
             Row::Open(Page::Chances) => {
                 let set = CHANCES.iter().filter(|r| matches!(r, Row::Choice(i) if *i != s::RAIN_WHERE && settings::value(*i) != CHOICES[*i].default)).count();
-                let value = if set == 0 { ">".into() } else { format!("{set} set   >") };
-                ("Weather chances".into(), value, "Rain, storms, fog, clouds and hurricanes in %.", set != 0)
+                let value = if set == 0 { ">".into() } else { format!("{}   >", lang::fill("{} set", &[&set.to_string()])) };
+                all("Weather chances", value, "Rain, storms, fog, clouds and hurricanes in %.", set != 0)
             }
-            Row::Open(Page::Menu) => ("Menu settings".into(), ">".into(), "Colours, size, place, keys, reset.", false),
-            Row::Reset => ("Reset everything".into(), "Enter".into(), "All settings of this mod back to their defaults.", false),
+            Row::Open(Page::Menu) => all("Menu settings", ">".into(), "Colours, language, size, place, keys, reset.", false),
+            Row::Reset => all("Reset everything", "Enter".into(), "All settings of this mod back to their defaults.", false),
             Row::Open(_) => {
-                let shown = settings::preview_kind().is_some();
-                ("Weather preview".into(), if shown { "on   >" } else { ">" }.into(), "Pick a weather and see it now.", shown)
+                let on = settings::preview_kind().is_some();
+                all("Weather preview", if on { format!("{}   >", tr("on")) } else { ">".into() }, "Pick a weather and see it now.", on)
             }
             Row::Season(rank) => {
                 let v = settings::season(rank);
-                (SEASONS[usize::from(rank)].into(), settings::SEASON_CHANCES[usize::from(v)].into(), ABOUT[usize::from(rank)], v != 0)
+                let (_, value, help, changed) = all("", shown(settings::SEASON_CHANCES[usize::from(v)]), ABOUT[usize::from(rank)], v != 0);
+                (lang::season(SEASONS[usize::from(rank)]), value, help, changed)
             }
             Row::PreviewOff => {
                 let off = settings::preview_kind().is_none();
-                ("Off: the schedule's weather".into(), if off { "now" } else { "" }.into(), "Back to the normal weather. A mission does this too.", false)
+                all(
+                    "Off: the schedule's weather",
+                    if off { shown("now") } else { String::new() },
+                    "Back to the normal weather. A mission does this too.",
+                    false,
+                )
             }
             Row::Kind(kind, name) => {
                 let on = settings::preview_kind() == Some(kind);
-                let name = name.map_or_else(|| format!("Unnamed {kind:08X}"), str::to_owned);
-                (name, if on { "now" } else { "" }.into(), "Enter: show it. It stays until you switch it off.", on)
+                let name = name.map_or_else(|| format!("{kind:08X}"), |n| tr(n).to_owned());
+                let (_, value, help, _) =
+                    all("", if on { shown("now") } else { String::new() }, "Enter: show it. It stays until you switch it off.", on);
+                (name, value, help, on)
             }
         }
     }
@@ -397,15 +402,37 @@ fn close_with() -> String {
 fn now_lines() -> [String; 2] {
     let line = settings::world_line();
     let mut parts = line.split(['\n']).flat_map(|l| l.split("   "));
-    let weather = parts.next().unwrap_or_default().to_owned();
-    let mut season = parts.next().filter(|p| p.starts_with("Season: ")).unwrap_or_default().to_owned();
+    let weather = match parts.next().and_then(|p| p.strip_prefix("Weather: ")) {
+        Some(now) if !now.starts_with("waiting") => format!("{}: {}", tr("Weather"), weather_now(now)),
+        _ => tr("Weather: waiting for the world").to_owned(),
+    };
+    let mut season = parts
+        .next()
+        .and_then(|p| p.strip_prefix("Season: "))
+        .map_or_else(String::new, |p| format!("{}: {}", tr("Season"), lang::season(p)));
     if let Some(next) = settings::next_season() {
-        season.push_str(&format!("   Next: {} (waits)", SEASONS[next]));
+        season.push_str(&format!("   {}", lang::fill("Next: {} (waits)", &[&lang::season(SEASONS[next])])));
     }
     if line.contains("Hurricane!") {
-        season.push_str("   Hurricane!");
+        season.push_str(&format!("   {}!", tr("Hurricane")));
     }
-    [if weather.is_empty() { "Weather: waiting for the world".to_owned() } else { weather }, season]
+    [weather, season]
+}
+
+/// "Sunny -> Rain 45% (held: Rain)" in the menu's language.
+fn weather_now(now: &str) -> String {
+    let (blend, held) = now.split_once(" (held: ").map_or((now, None), |(b, h)| (b, Some(h.trim_end_matches(')'))));
+    let mut out = match blend.split_once(" -> ") {
+        Some((from, to)) => {
+            let (to, part) = to.rsplit_once(' ').unwrap_or((to, ""));
+            format!("{} -> {} {part}", tr(from), tr(to))
+        }
+        None => tr(blend).to_owned(),
+    };
+    if let Some(held) = held {
+        out.push_str(&format!(" ({}: {})", tr("held"), tr(held)));
+    }
+    out
 }
 
 /// Width over height of the game's window (16:9 until it is in front).
@@ -474,15 +501,25 @@ struct Pen<'a> {
     y: f32,
     k: f32,
     a: f32,
+    /// The menu's width where it is mirrored (a language from right to left).
+    mirror: Option<f32>,
 }
 
 impl Pen<'_> {
     fn rect(&self, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
         let (kx, k) = (self.k / self.a, self.k);
+        let x = self.mirror.map_or(x, |m| m - x - w);
         self.api.rect(self.x + x * kx, self.y + y * k, w * kx, h * k, rgba);
     }
     fn text(&self, text: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32) {
-        self.api.text(text, self.x + x * self.k / self.a, self.y + y * self.k, size * self.k, rgba, align);
+        let put = |text: &str, x: f32, align| {
+            self.api.text(text, self.x + x * self.k / self.a, self.y + y * self.k, size * self.k, rgba, align)
+        };
+        match self.mirror {
+            None => put(text, x, align),
+            // Marked, so that numbers and names in it keep their order.
+            Some(m) => put(&format!("\u{202B}{text}\u{202C}"), m - x, 2 - align),
+        }
     }
 }
 
@@ -491,7 +528,9 @@ fn draw(menu: &mut Menu, api: &Api) {
     const WARN: u32 = 0xFFC6_5CFF;
     const TEXT: f32 = 0.0195;
     const HEAD: f32 = 0.100;
-    const FOOT: f32 = 0.066;
+    const FOOT: f32 = 0.086;
+    /// The widest a line of text may be.
+    const LINE: f32 = W - 2.0 * P;
     const W: f32 = 0.50;
     const H: f32 = HEAD + BODY + FOOT;
     const P: f32 = 0.016;
@@ -517,7 +556,7 @@ fn draw(menu: &mut Menu, api: &Api) {
         4 => (right, bottom),
         _ => (left, top),
     };
-    let pen = Pen { api, x, y, k, a };
+    let pen = Pen { api, x, y, k, a, mirror: lang::rtl().then_some(W) };
     pen.rect(0.0, 0.0, W, H, theme.back << 8 | settings::menu_alpha());
     const STEPS: u32 = 24;
     for i in 0..STEPS {
@@ -525,34 +564,39 @@ fn draw(menu: &mut Menu, api: &Api) {
         pen.rect(w * i as f32, 0.0, w, 0.005, solid(mix(theme.from, theme.to, i as f32 / (STEPS - 1) as f32)));
     }
     let title = match menu.page {
-        Page::Main => "DYNAMIC WEATHER & SEASONS",
-        Page::Seasons => "SEASON CHANCES",
-        Page::Preview => "WEATHER PREVIEW",
-        Page::Chances => "WEATHER CHANCES",
-        Page::Menu => "MENU SETTINGS",
+        Page::Main => "DYNAMIC WEATHER & SEASONS".to_owned(),
+        Page::Seasons => lang::heading("Season chances"),
+        Page::Preview => lang::heading("Weather preview"),
+        Page::Chances => lang::heading("Weather chances"),
+        Page::Menu => lang::heading("Menu settings"),
     };
-    pen.text(title, P, 0.014, 0.024, WHITE, 0);
+    pen.text(&title, P, 0.014, 0.024, WHITE, 0);
     let (lines, ink): ([String; 2], u32) = match menu.problem {
         None => (now_lines(), solid(theme.now)),
-        Some(Problem::Vodka) => {
-            (["Not running: turn off Dynamic Weather Fix in your".into(), "launcher, then start the game again.".into()], WARN)
+        Some(p) => {
+            let text = match p {
+                Problem::Vodka => "Not running: turn off Dynamic Weather Fix in your|launcher, then start the game again.",
+                Problem::Taken => "Not running: another weather fix is on. Turn it off in your|launcher or take the mod out, then start again.",
+                Problem::OtherBuild => "Not running: this is not game build 1.0.2.1,|the only one this mod knows.",
+                Problem::Failed => "Not running: see DynamicWeatherSeasons.log|in the mods folder.",
+            };
+            (lang::wrap(tr(text), 0.0), WARN)
         }
-        Some(Problem::Taken) => {
-            (["Not running: another weather fix is on. Turn it off in your".into(), "launcher or take the mod out, then start again.".into()], WARN)
-        }
-        Some(Problem::OtherBuild) => (["Not running: this is not game build 1.0.2.1,".into(), "the only one this mod knows.".into()], WARN),
-        Some(Problem::Failed) => (["Not running: see DynamicWeatherSeasons.log".into(), "in the mods folder.".into()], WARN),
     };
-    pen.text(&lines[0], P, 0.045, 0.017, ink, 0);
-    pen.text(&lines[1], P, 0.067, 0.017, ink, 0);
+    // A line too long in some language is written a little smaller.
+    let fit = |text: &str, size: f32, room: f32| size.min(room / lang::width(text).max(1.0));
+    pen.text(&lines[0], P, 0.045, fit(&lines[0], 0.017, LINE), ink, 0);
+    pen.text(&lines[1], P, 0.067, fit(&lines[1], 0.017, LINE), ink, 0);
 
     let mut at = HEAD;
     for (i, &row) in rows.iter().enumerate().skip(menu.top).take(visible) {
         if menu.page == Page::Main
             && let Some((heading, _)) = PARTS.iter().find(|(_, rows)| rows[0] == row)
         {
-            pen.text(heading, P, at + 0.008, 0.0145, solid(theme.from), 0);
-            pen.rect(0.095, at + 0.0165, W - 0.095 - P, 0.001, theme.from << 8 | 0x60);
+            let heading = lang::heading(heading);
+            pen.text(&heading, P, at + 0.008, 0.0145, solid(theme.from), 0);
+            let from = (P + 0.012 + lang::width(&heading) * 0.0145).max(0.095);
+            pen.rect(from, at + 0.0165, W - from - P, 0.001, theme.from << 8 | 0x60);
             at += HEADING;
         }
         let sel = i == menu.sel;
@@ -566,7 +610,8 @@ fn draw(menu: &mut Menu, api: &Api) {
         pen.text(&label, P, ty, TEXT, ink, 0);
         if !value.is_empty() {
             let value = if sel && matches!(row, Row::Choice(_) | Row::Season(_) | Row::Key | Row::Pad) { format!("< {value} >") } else { value };
-            pen.text(&value, W - P, ty, TEXT, if changed { solid(theme.changed) } else { ink }, 2);
+            let size = fit(&value, TEXT, LINE - 0.012 - lang::width(&label) * TEXT);
+            pen.text(&value, W - P, ty + (TEXT - size) * 0.6, size, if changed { solid(theme.changed) } else { ink }, 2);
         }
         at += ROW;
     }
@@ -577,14 +622,17 @@ fn draw(menu: &mut Menu, api: &Api) {
         pen.rect(W - 0.004, HEAD + whole * menu.top as f32 / all, 0.003, whole * shown / all, solid(theme.to));
     }
     let foot = HEAD + BODY;
-    let (help, ink) = if menu.said.is_empty() { (menu.label(rows[menu.sel]).2, base_ink) } else { (menu.said, WARN) };
-    pen.text(help, P, foot + 0.010, 0.016, ink, 0);
-    let keys = if menu.page == Page::Main {
-        format!("Enter / X: change    Del / Square: default    {} / O: close", close_with())
-    } else {
-        "Enter / X: choose    Del / Square: default    Backspace / O: back".to_owned()
-    };
-    pen.text(&keys, P, foot + 0.036, 0.015, dim, 0);
+    let (help, ink) = if menu.said.is_empty() { (menu.label(rows[menu.sel]).2, base_ink) } else { (tr(menu.said).to_owned(), WARN) };
+    for (line, y) in lang::wrap(&help, LINE / 0.016).iter().zip([0.010, 0.031]) {
+        if !line.is_empty() {
+            pen.text(line, P, foot + y, fit(line, 0.016, LINE), ink, 0);
+        }
+    }
+    let main = menu.page == Page::Main;
+    let (act, leave) = if main { ("change", "close") } else { ("choose", "back") };
+    let key = if main { close_with() } else { "Backspace".to_owned() };
+    let keys = format!("Enter / X: {}    Del / {}: {}    {key} / O: {}", tr(act), tr("Square"), tr("default"), tr(leave));
+    pen.text(&keys, P, foot + 0.057, fit(&keys, 0.015, LINE), dim, 0);
 }
 
 #[cfg(test)]
@@ -605,6 +653,15 @@ mod tests {
         let _ = std::fs::write(format!("shot_{name}.txt"), &all);
         all
     }
+
+    const SAID: [&str; 6] = [
+        "Back to the default.",
+        "One season has to stay on.",
+        "Season mode is off: choose another one first.",
+        "A new season is on its way.",
+        "Everything is as on the first start.",
+        "Press again to reset all settings of this mod.",
+    ];
 
     /// Ignored with the others that share the settings: run by name.
     #[test]
@@ -668,7 +725,7 @@ mod tests {
         press(&[VK_UP, VK_DOWN, VK_RETURN]);
         assert_eq!(settings::preview_kind(), None, "picked again: off");
         press(&[VK_DOWN; 6]);
-        assert!(shot("preview_end").contains("Unnamed ABCD1234"));
+        assert!(shot("preview_end").contains("ABCD1234"));
         pad_press(pad::B, 2100);
         assert_eq!(MENU.lock().unwrap().page, Page::Main);
         MENU.lock().unwrap().pad(pad::TOGGLE, 0, t0);
@@ -684,8 +741,8 @@ mod tests {
         press(&[VK_RIGHT, VK_DELETE]);
         assert!(settings::rain_fix());
         // The menu's own page: keys, size and place.
-        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN]);
-        assert_eq!(MENU.lock().unwrap().rows()[4], Row::Key);
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN]);
+        assert_eq!(MENU.lock().unwrap().rows()[5], Row::Key);
         press(&[VK_RIGHT, F12]);
         assert!(MENU.lock().unwrap().open, "F12 is not the key any more");
         assert!(shot("keys").contains("< F3 >"));
@@ -709,6 +766,38 @@ mod tests {
             settings::step(s::COLOURS, 1);
         }
         assert_eq!((mix(0, 0xFF8040, 0.0), mix(0, 0xFF8040, 1.0), mix(0, 0xFF8040, 0.5)), (0, 0xFF8040, 0x804020));
+        // Every text of every page in every language.
+        let line = settings::world_line();
+        settings::set_world_line("Weather: Sunny -> Thunder & lightning 45% (held: Rain)   Season: Autumn 2\n   Hurricane!".into());
+        settings::step(s::RAIN, 1);
+        for code in 0..lang::CODES.len() {
+            lang::MISSING.lock().unwrap().clear();
+            for page in [Page::Main, Page::Seasons, Page::Preview, Page::Chances, Page::Menu] {
+                let n = { let mut m = MENU.lock().unwrap(); m.page = page; m.rows().len() };
+                for sel in 0..n {
+                    { let mut m = MENU.lock().unwrap(); m.sel = sel; m.said = ""; }
+                    shot(&format!("lang_{code}_{page:?}_{sel}"));
+                }
+            }
+            for said in SAID {
+                MENU.lock().unwrap().said = said;
+                shot(&format!("lang_{code}_said_{}", said.len()));
+            }
+            for (i, p) in [Problem::Vodka, Problem::Taken, Problem::OtherBuild, Problem::Failed].into_iter().enumerate() {
+                set_problem(Some(p));
+                shot(&format!("lang_{code}_problem_{i}"));
+            }
+            set_problem(None);
+            settings::CHOICES.iter().flat_map(|c| c.choices).for_each(|c| { tr(c); });
+            let missing = lang::MISSING.lock().unwrap().clone();
+            let known = |t: &str| t.len() < 3 || ["florida overhaul", "vice city"].contains(&t) || t.starts_with(|c: char| c.is_ascii_digit())
+                || (t.starts_with('x') && t.len() == 4) || lang::CODES.contains(&t);
+            assert!(missing.iter().all(|t| known(t)), "{code}: {:?}", missing.iter().filter(|t| !known(t)).collect::<Vec<_>>());
+            settings::step(s::LANGUAGE, 1);
+        }
+        settings::set_world_line(line);
+        settings::step(s::RAIN, -1);
+        MENU.lock().unwrap().page = Page::Menu;
         press(&[VK_BACK]);
         MENU.lock().unwrap().sel = 9;
         press(&[VK_LEFT, VK_LEFT]);

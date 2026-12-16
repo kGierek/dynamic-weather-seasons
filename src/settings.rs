@@ -2,7 +2,7 @@
 //! weather code on the title's own threads, kept in `DynamicWeatherSeasons.ini`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI8, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) struct Choice {
@@ -43,8 +43,9 @@ pub(crate) const COLOURS: usize = 14;
 
 pub(crate) const RAIN: usize = 15;
 pub(crate) const STORMS: usize = 16;
+pub(crate) const LANGUAGE: usize = 17;
 
-pub(crate) const CHOICES: [Choice; 17] = [
+pub(crate) const CHOICES: [Choice; 18] = [
     choice("season_mode", "Season mode", &["off", "florida overhaul", "random jumps"], 1,
         "Florida: month to month. Random: any. Off: no changes."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
@@ -68,6 +69,7 @@ pub(crate) const CHOICES: [Choice; 17] = [
     choice("menu_colours", "Colours", &["vice city", "sunset", "ocean", "palm", "plain"], 0, "The menu's colours."),
     choice("rain", "Rain", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
     choice("storms", "Thunderstorms", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
+    choice("menu_language", "Language", crate::lang::CODES, 0, "The menu's language. Auto: as Windows."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -86,7 +88,6 @@ const SEASON_OFF: u8 = 1;
 static SEASONS: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
 static SHUFFLES: AtomicU8 = AtomicU8::new(0);
 static NEXT_SEASON: AtomicI8 = AtomicI8::new(-1);
-static OWN_RAIN_FIX: AtomicBool = AtomicBool::new(false);
 /// The previewed kind's hash, with bit 32 set (0: off). Not kept.
 static PREVIEW: AtomicU64 = AtomicU64::new(0);
 static KINDS: Mutex<Vec<(u32, Option<&'static str>)>> = Mutex::new(Vec::new());
@@ -282,15 +283,6 @@ pub(crate) fn next_season() -> Option<usize> {
     usize::try_from(NEXT_SEASON.load(Relaxed)).ok().filter(|&r| r < 8)
 }
 
-pub(crate) fn set_own_rain_fix() {
-    OWN_RAIN_FIX.store(true, Relaxed);
-}
-
-/// Whether the rain fix here is ours (else VODKA's own runs).
-pub(crate) fn own_rain_fix() -> bool {
-    OWN_RAIN_FIX.load(Relaxed)
-}
-
 // ---- The file -------------------------------------------------------------
 
 static FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -306,6 +298,7 @@ const HEAD: &str = "\
 ;   Up Down Left Right, Cross Circle Square Triangle, L1 R1 L2 R2 L3 R3,
 ;   Create Options Touchpad. Xbox: A B X Y, LB RB LT RT LS RS, View Menu.
 ;   Examples: R1 + Left, L2 + Square, Touchpad
+; menu_language: auto (as Windows), en, fr, de, es, pt-BR, it, pl, cs, hu, uk, ru, tr, ar, zh-CN, ja, ko.
 ";
 
 /// The text of the file for what is chosen now.

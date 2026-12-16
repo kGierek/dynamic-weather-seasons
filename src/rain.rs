@@ -708,15 +708,17 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
 }
 
 /// Sets the rain fix up for the title at `base`; `weather`'s hook calls
-/// [`tick`]. Not called where VODKA's own rain fix runs already.
+/// [`tick`]. VODKA hooks the weather update for its own rain fix even while that
+/// is off, so a hook says nothing about it: ours always runs, first. Theirs (the
+/// same code) then finds the weather raining and leaves it, and takes over when
+/// ours is switched off.
 pub(crate) fn install(w: &Weather, base: usize, size: usize) {
     if !valid_image(base, size, w) {
         tracing::warn!("rain fix: invalid weather image ranges");
         return;
     }
     let _ = SITE.set(Site { base, globals: w.globals });
-    crate::settings::set_own_rain_fix();
-    tracing::info!("rain fix: ready (no other one found)");
+    tracing::info!("rain fix: ready");
 }
 
 #[cfg(test)]
@@ -806,6 +808,49 @@ mod tests {
         fn intensity(&self) -> f32 {
             f32::from_bits(self.fx.load(Ordering::Relaxed))
         }
+    }
+
+    /// Ours and VODKA's, one after the other every tick, whichever is on: the
+    /// same rain as from one alone, and nothing left behind.
+    #[test]
+    fn two_rain_fixes_do_not_mind_each_other() {
+        let (both, alone) = (World::new(), World::new());
+        let (a, b) = (both.init(), alone.init());
+        let (mut ours, mut theirs, mut one) = (State::default(), State::default(), State::default());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut dice = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let see = |w: &World, t: &Types, zero: usize| {
+            let raining = |i: usize| t.preset(i).unwrap() != zero;
+            (w.intensity(), raining(17), raining(18))
+        };
+        let (dry_a, dry_b) = (both.dry.as_ptr() as usize, alone.dry.as_ptr() as usize);
+        let mut rained = 0;
+        for _ in 0..20_000 {
+            let pick = |n| [17, 18, 0, -1][n as usize];
+            let blend = Blend { prev: pick(dice(3)), next: pick(dice(4)), interp: dice(101) as f32 / 100.0 };
+            let (on, their_on) = (dice(4) != 0, dice(2) != 0);
+            let mission = dice(8) == 0;
+            let go = |on: bool| (on && !mission).then_some(blend);
+            // The first may hand over to the second only on the next tick.
+            for _ in 0..2 {
+                ours.update(Some(a), go(on), &both.fx);
+                theirs.update(Some(a), go(their_on), &both.fx);
+                one.update(Some(b), go(on || their_on), &alone.fx);
+            }
+            let got = see(&both, &a, dry_a);
+            assert_eq!(got, see(&alone, &b, dry_b), "{blend:?} ours {on} theirs {their_on} mission {mission}");
+            rained += u32::from(got.0 > 0.0);
+        }
+        assert!(rained > 5_000, "{rained}");
+        for state in [&mut ours, &mut theirs] {
+            state.update(Some(a), None, &both.fx);
+        }
+        assert_eq!(see(&both, &a, dry_a), (-1.0, false, false));
     }
 
     #[test]

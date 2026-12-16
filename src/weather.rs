@@ -2273,9 +2273,7 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
     let _ = AT.set(At { w: *w, base, is_1021: true });
     crate::sky::install(w, base);
     let beside = places[6] != base + w.update_dynamic.rva;
-    if !beside {
-        crate::rain::install(w, base, crate::loader::image_size(base));
-    }
+    crate::rain::install(w, base, crate::loader::image_size(base));
     let mut made: Vec<usize> = Vec::new();
     for ((name, _, hook, original), &place) in detours.iter().zip(&places) {
         match unsafe { crate::loader::create(place, *hook) } {
@@ -2301,7 +2299,7 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
         let _ = unsafe { crate::loader::patch(site, patch.new, patch.old) };
         return Err(Problem::Failed);
     }
-    tracing::info!("install: weather and seasons running{}", if beside { " beside the launcher's rain fix" } else { "" });
+    tracing::info!("install: weather and seasons running{}", if beside { " behind the launcher's own hook" } else { "" });
     Ok(())
 }
 
@@ -2774,7 +2772,6 @@ mod tests {
         }
         assert_eq!(VODKA_CALLS.load(Ordering::Acquire) - calls, if beside { 10 } else { 0 }, "VODKA's rain fix keeps running");
         assert_eq!(VODKA_SAW.load(Ordering::Acquire) - saw, if beside { 10 } else { 0 });
-        assert_eq!(crate::settings::own_rain_fix(), !beside);
         // A second fix finds them taken and changes nothing.
         let before = title.bytes(w.update_overtime.rva, 16);
         assert_eq!(unsafe { super::install(w, title.0) }, Err(super::Problem::Taken));

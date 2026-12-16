@@ -6,6 +6,7 @@
 
 mod hooks;
 mod inputs;
+mod lang;
 mod loader;
 mod menu;
 mod pad;
@@ -82,10 +83,9 @@ fn start(api: &vh::Api) {
     tracing::info!("{state}");
     api.log(&format!("{NAME} {}: {state}", env!("CARGO_PKG_VERSION")));
     api.notify(&format!(
-        "Dynamic Weather & Seasons{}   Menu: {} or {}",
-        if problem.is_some() { " is NOT running" } else { "" },
-        inputs::key().0,
-        inputs::pad().0,
+        "Dynamic Weather & Seasons{}   {}",
+        if problem.is_some() { format!(": {}", lang::tr("NOT running")) } else { String::new() },
+        lang::fill("Menu: {} or {}", &[&inputs::key().0, &inputs::pad().0]),
     ));
 }
 

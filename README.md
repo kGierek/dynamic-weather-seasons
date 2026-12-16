@@ -13,8 +13,9 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 - **Rain length:** up to 3 times longer
 - **Weather preview:** pick a weather type and see it right away
 - **Day and night length:** 50% to 400%, set separately
-- **Rain Fix built in:** it steps aside if your launcher's own Rain Fix is on
+- **Rain Fix built in:** works with your launcher's own Rain Fix on or off
 - **Menu for keyboard and controller:** 5 colour themes, adjustable size, position and background
+- **16 languages:** English, French, German, Spanish, Portuguese (Brazil), Italian, Polish, Czech, Hungarian, Ukrainian, Russian, Turkish, Arabic, Chinese, Japanese and Korean
 
 ## Install
 
@@ -41,6 +42,11 @@ To remove it, delete `DynamicWeatherSeasons.asi`, `.ini` and `.log`. It does not
 The menu saves to `DynamicWeatherSeasons.ini`, next to the mod. To use another key or pad
 combination, close the game and edit `menu_key` and `menu_pad`. The names are listed at the top of the file.
 
+## Translations
+
+The menu follows the language of Windows; change it in Menu settings. Each language is one text file in
+`src/lang`. Corrections are welcome as an issue or a pull request.
+
 ## Reporting bugs
 
 Open an issue and attach `DynamicWeatherSeasons.log` and `DynamicWeatherSeasons.ini` from the `mods` folder.
@@ -58,6 +64,6 @@ Copy the log **before starting the game again**: each start overwrites it.
 
 This is a modified version of [larp-weather-fix](https://github.com/sov87/larp-weather-fix) by sov87 (GPL-3.0-or-later),
 changed by lagman in December 2026: rebuilt as a ViceHook plugin, with season modes and chances, unseen season changes,
-weather chances and time options, a weather preview, a built-in Rain Fix and an in-game menu.
+weather chances and time options, a weather preview, a built-in Rain Fix and an in-game menu in 16 languages.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.
