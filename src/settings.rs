@@ -233,7 +233,7 @@ const HEAD: &str = "\
 ;
 ; menu_key: F1 to F24, A to Z, 0 to 9, Num 0 to Num 9, Home, End, Insert, Delete,
 ;   Page Up, Page Down, Tab, Space, Pause..., a key code such as 0xDC, or off.
-;   VODKA uses F5 to F11.
+;   Your launcher may use some: VODKA F5 to F11, larp F5 to F10, VIctory F1 to F3 and F7 to F9, darner F1.
 ; menu_pad: buttons joined with +; hold the first ones, press the last one. Or off.
 ;   Up Down Left Right, Cross Circle Square Triangle, L1 R1 L2 R2 L3 R3,
 ;   Create Options Touchpad. Xbox: A B X Y, LB RB LT RT LS RS, View Menu.

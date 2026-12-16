@@ -282,8 +282,8 @@ impl Menu {
         match row {
             Row::Choice(s::RAIN_FIX) if !settings::own_rain_fix() => (
                 CHOICES[s::RAIN_FIX].label.into(),
-                if self.problem.is_none() { "VODKA's".into() } else { "-".into() },
-                "VODKA has its own: switch it on there.",
+                if self.problem.is_none() { "built in".into() } else { "-".into() },
+                "Your launcher's own Rain Fix is on and does this.",
                 false,
             ),
             Row::Choice(i) => {
@@ -518,10 +518,10 @@ fn draw(menu: &mut Menu, api: &Api) {
     let (lines, ink): ([String; 2], u32) = match menu.problem {
         None => (now_lines(), solid(theme.now)),
         Some(Problem::Vodka) => {
-            (["Not running: turn off Dynamic Weather Fix in VODKA's".into(), "launcher, then start the game again.".into()], WARN)
+            (["Not running: turn off Dynamic Weather Fix in your".into(), "launcher, then start the game again.".into()], WARN)
         }
         Some(Problem::Taken) => {
-            (["Not running: another mod already changes the weather.".into(), "Take it out, then start the game again.".into()], WARN)
+            (["Not running: another weather fix is on. Turn it off in your".into(), "launcher or take the mod out, then start again.".into()], WARN)
         }
         Some(Problem::OtherBuild) => (["Not running: this is not game build 1.0.2.1,".into(), "the only one this mod knows.".into()], WARN),
         Some(Problem::Failed) => (["Not running: see DynamicWeatherSeasons.log".into(), "in the mods folder.".into()], WARN),
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!((settings::weather_seasons(), settings::seasons_allowed(), settings::season_days()), (Some(2), 0xFF, Some(2)));
         press(&[VK_BACK]);
         set_problem(Some(Problem::Taken));
-        assert!(shot("taken").contains("another mod"));
+        assert!(shot("taken").contains("another weather fix"));
         set_problem(Some(Problem::Vodka));
         assert!(shot("problem").contains("turn off Dynamic Weather Fix"));
     }

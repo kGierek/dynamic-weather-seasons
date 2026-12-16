@@ -64,6 +64,9 @@ fn start(api: &vh::Api) {
     }
     let v = api.hook_version();
     tracing::info!("{NAME} {} on ViceHook {}.{}.{}", env!("CARGO_PKG_VERSION"), v >> 16 & 255, v >> 8 & 255, v & 255);
+    // The layer, for bug reports: its program's name only.
+    let layer = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    tracing::info!("layer: {}", layer.as_deref().unwrap_or("unknown"));
     let base = api.game_base();
     let problem = if api.game_version() != BUILD || loader::image_size(base) < 0x0ABB_EF50 {
         Some(weather::Problem::OtherBuild)

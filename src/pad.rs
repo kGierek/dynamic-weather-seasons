@@ -1,9 +1,10 @@
 //! The pad for the menu.
 //!
 //! Xbox pads (and any pad a layer reads through SDL) come from ViceHook. VODKA
-//! reads PlayStation pads itself, over HID, where ViceHook does not see them:
-//! for those, the reports VODKA has just read are looked at as they come in
-//! (through its own imports of `ReadFile` and `GetOverlappedResultEx`), and
+//! and others read PlayStation pads themselves, over HID, where ViceHook does not
+//! see them: for those, the reports the layer has just read are looked at as they
+//! come in (through its own imports of `ReadFile` and `GetOverlappedResultEx` or
+//! `GetOverlappedResult`), and
 //! while the menu has the pad its buttons are taken out of them.
 
 use std::cell::Cell;
@@ -203,9 +204,11 @@ type ReadFileFn = unsafe extern "system" fn(HANDLE, *mut u8, u32, *mut u32, *mut
 type ResultFn = unsafe extern "system" fn(HANDLE, *const OVERLAPPED, *mut u32, u32, i32) -> i32;
 static READ_FILE: AtomicUsize = AtomicUsize::new(0);
 static RESULT: AtomicUsize = AtomicUsize::new(0);
+type PlainFn = unsafe extern "system" fn(HANDLE, *const OVERLAPPED, *mut u32, i32) -> i32;
+static PLAIN: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn read_file(handle: HANDLE, buffer: *mut u8, len: u32, got: *mut u32, overlapped: *mut OVERLAPPED) -> i32 {
-    // Only note it: this is every file VODKA reads.
+    // Only note it: this is every file the layer reads.
     if !overlapped.is_null() && (64..=1024).contains(&len) {
         READ.set(Read { handle, buffer, len, overlapped });
     }
@@ -214,6 +217,19 @@ unsafe extern "system" fn read_file(handle: HANDLE, buffer: *mut u8, len: u32, g
 
 unsafe extern "system" fn result(handle: HANDLE, overlapped: *const OVERLAPPED, got: *mut u32, ms: u32, alertable: i32) -> i32 {
     let done = unsafe { std::mem::transmute::<usize, ResultFn>(RESULT.load(Acquire))(handle, overlapped, got, ms, alertable) };
+    unsafe { ended(done, handle, overlapped, got) }
+}
+
+unsafe extern "system" fn plain(handle: HANDLE, overlapped: *const OVERLAPPED, got: *mut u32, wait: i32) -> i32 {
+    let done = unsafe { std::mem::transmute::<usize, PlainFn>(PLAIN.load(Acquire))(handle, overlapped, got, wait) };
+    unsafe { ended(done, handle, overlapped, got) }
+}
+
+/// A read has been asked about; `done` is the answer, and is returned.
+///
+/// # Safety
+/// The arguments and the answer of the real function, on its thread.
+unsafe fn ended(done: i32, handle: HANDLE, overlapped: *const OVERLAPPED, got: *mut u32) -> i32 {
     // On a failure nothing is touched: the caller asks for the last error next.
     if done == 0 || got.is_null() {
         return done;
@@ -246,16 +262,24 @@ unsafe extern "system" fn result(handle: HANDLE, overlapped: *const OVERLAPPED, 
     done
 }
 
-/// Points the running program's imports of the two functions here. Without
+/// Points the running program's imports of the functions here. Without
 /// them (another layer) PlayStation pads are left to ViceHook.
 pub(crate) fn install() -> bool {
     static DONE: OnceLock<bool> = OnceLock::new();
     *DONE.get_or_init(|| {
         let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        let (Some(read), Some(res)) = (unsafe { import(exe, b"ReadFile") }, unsafe { import(exe, b"GetOverlappedResultEx") }) else {
-            return false;
-        };
-        unsafe { redirect(read, read_file as *const () as usize, &READ_FILE) && redirect(res, result as *const () as usize, &RESULT) }
+        // SAFETY: the running program; each stand-in has its function's signature
+        // and this module stays loaded.
+        unsafe {
+            let Some(read) = import(exe, b"ReadFile") else { return false };
+            let (timed, untimed) = (import(exe, b"GetOverlappedResultEx"), import(exe, b"GetOverlappedResult"));
+            if timed.is_none() && untimed.is_none() {
+                return false;
+            }
+            redirect(read, read_file as *const () as usize, &READ_FILE)
+                && timed.is_none_or(|at| redirect(at, result as *const () as usize, &RESULT))
+                && untimed.is_none_or(|at| redirect(at, plain as *const () as usize, &PLAIN))
+        }
     })
 }
 

@@ -2242,7 +2242,7 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
         let _ = unsafe { crate::loader::patch(site, patch.new, patch.old) };
         return Err(Problem::Failed);
     }
-    tracing::info!("install: weather and seasons running{}", if beside { " beside VODKA's rain fix" } else { "" });
+    tracing::info!("install: weather and seasons running{}", if beside { " beside the launcher's rain fix" } else { "" });
     Ok(())
 }
 
