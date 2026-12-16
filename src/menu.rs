@@ -38,6 +38,7 @@ enum Page {
     Main,
     Seasons,
     Preview,
+    Chances,
     Menu,
 }
 
@@ -65,15 +66,20 @@ const PARTS: [(&str, &[Row]); 4] = [
     ]),
     ("WEATHER", &[
         Row::Choice(s::RAIN_LENGTH),
-        Row::Choice(s::WET),
-        Row::Choice(s::HURRICANES),
-        Row::Choice(s::FOG),
-        Row::Choice(s::CLOUDS),
+        Row::Open(Page::Chances),
         Row::Choice(s::RAIN_FIX),
         Row::Open(Page::Preview),
     ]),
     ("TIME", &[Row::Choice(s::DAY), Row::Choice(s::NIGHT)]),
     ("MENU", &[Row::Open(Page::Menu)]),
+];
+const CHANCES: [Row; 6] = [
+    Row::Choice(s::RAIN),
+    Row::Choice(s::STORMS),
+    Row::Choice(s::FOG),
+    Row::Choice(s::CLOUDS),
+    Row::Choice(s::HURRICANES),
+    Row::Choice(s::WET),
 ];
 const MENU_ROWS: [Row; 7] =
     [Row::Choice(s::COLOURS), Row::Choice(s::SIZE), Row::Choice(s::PLACE), Row::Choice(s::OPACITY), Row::Key, Row::Pad, Row::Reset];
@@ -81,7 +87,7 @@ const MENU_ROWS: [Row; 7] =
 const ROW: f32 = 0.028;
 const HEADING: f32 = 0.026;
 /// The list's height on every page, so nothing jumps: the main page's.
-const BODY: f32 = ROW * 15.0 + HEADING * 4.0;
+const BODY: f32 = ROW * 12.0 + HEADING * 4.0;
 /// Rows on screen at once where there are no headings; a longer list scrolls.
 const VISIBLE: usize = (BODY / ROW) as usize;
 
@@ -132,7 +138,8 @@ impl Menu {
         match self.page {
             Page::Main => PARTS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect(),
             Page::Menu => MENU_ROWS.to_vec(),
-            Page::Seasons => (0..8).map(Row::Season).collect(),
+            Page::Chances => CHANCES.to_vec(),
+            Page::Seasons => (0..8).map(Row::Season).chain([Row::Shuffle]).collect(),
             Page::Preview => {
                 std::iter::once(Row::PreviewOff).chain(settings::kinds().into_iter().map(|(k, n)| Row::Kind(k, n))).collect()
             }
@@ -151,7 +158,7 @@ impl Menu {
             Page::Preview => settings::preview_kind()
                 .and_then(|k| self.rows().iter().position(|r| matches!(r, Row::Kind(kind, _) if *kind == k)))
                 .unwrap_or(0),
-            Page::Seasons | Page::Menu => 0,
+            Page::Seasons | Page::Chances | Page::Menu => 0,
         };
     }
 
@@ -187,7 +194,7 @@ impl Menu {
                     Row::Choice(i) => settings::to_default(i),
                     Row::Key => inputs::set_key(inputs::defaults().0),
                     Row::Pad => inputs::set_pad(inputs::defaults().1),
-                    Row::Season(rank) => settings::seasons_allowed() & (1 << rank) == 0 && settings::toggle_season(rank),
+                    Row::Season(rank) => settings::season_to_default(rank),
                     _ => return,
                 };
                 self.dirty |= changed;
@@ -204,15 +211,14 @@ impl Menu {
                     self.dirty = true;
                 }
                 Row::Season(rank) => {
-                    if settings::toggle_season(rank) {
-                        self.dirty = true;
-                    } else {
+                    self.dirty = true;
+                    if !settings::step_season(rank, by) {
                         self.said = "One season has to stay on.";
                     }
                 }
                 Row::Shuffle if what == Do::Ok => {
                     if settings::value(s::MODE) == 0 {
-                        self.said = "Vanilla keeps the story's season: choose another mode first.";
+                        self.said = "Season mode is off: choose another one first.";
                     } else {
                         settings::shuffle();
                         self.said = "A new season is on its way.";
@@ -304,7 +310,13 @@ impl Menu {
             Row::Shuffle => ("Shuffle season".into(), "Enter".into(), "Draws a new season now.", false),
             Row::Open(Page::Seasons) => {
                 let on = settings::seasons_allowed().count_ones();
-                ("Seasons".into(), format!("{on} of 8 on   >"), "Which seasons may be drawn.", on != 8)
+                let changed = (0..8).any(|r| settings::season(r) != 0);
+                ("Season chances".into(), format!("{on} of 8 on   >"), "How often each season comes.", changed)
+            }
+            Row::Open(Page::Chances) => {
+                let set = CHANCES.iter().filter(|r| matches!(r, Row::Choice(i) if settings::value(*i) != CHOICES[*i].default)).count();
+                let value = if set == 0 { ">".into() } else { format!("{set} set   >") };
+                ("Weather chances".into(), value, "Rain, storms, fog, clouds and hurricanes in %.", set != 0)
             }
             Row::Open(Page::Menu) => ("Menu settings".into(), ">".into(), "Colours, size, place, keys, reset.", false),
             Row::Reset => ("Reset everything".into(), "Enter".into(), "All settings of this mod back to their defaults.", false),
@@ -313,8 +325,8 @@ impl Menu {
                 ("Weather preview".into(), if shown { "on   >" } else { ">" }.into(), "Pick a weather and see it now.", shown)
             }
             Row::Season(rank) => {
-                let on = settings::seasons_allowed() & (1 << rank) != 0;
-                (SEASONS[usize::from(rank)].into(), if on { "on" } else { "off" }.into(), ABOUT[usize::from(rank)], !on)
+                let v = settings::season(rank);
+                (SEASONS[usize::from(rank)].into(), settings::SEASON_CHANCES[usize::from(v)].into(), ABOUT[usize::from(rank)], v != 0)
             }
             Row::PreviewOff => {
                 let off = settings::preview_kind().is_none();
@@ -510,8 +522,9 @@ fn draw(menu: &mut Menu, api: &Api) {
     }
     let title = match menu.page {
         Page::Main => "DYNAMIC WEATHER & SEASONS",
-        Page::Seasons => "SEASONS",
+        Page::Seasons => "SEASON CHANCES",
         Page::Preview => "WEATHER PREVIEW",
+        Page::Chances => "WEATHER CHANCES",
         Page::Menu => "MENU SETTINGS",
     };
     pen.text(title, P, 0.014, 0.024, WHITE, 0);
@@ -604,9 +617,14 @@ mod tests {
         assert_eq!(settings::season_days(), Some(3));
         press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
         assert_eq!(settings::season_shuffles(), 1);
-        press(&[VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_LEFT]);
+        press(&[VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::seasons_allowed(), !0b10_1000, "Spring 2 and Summer 2 off");
-        assert!(shot("seasons").contains("Summer 2"));
+        press(&[VK_DOWN, VK_LEFT, VK_LEFT, VK_LEFT, VK_DOWN, VK_RIGHT, VK_DELETE]);
+        assert_eq!(settings::season_shares()[6], Some(50));
+        assert!(shot("seasons").contains("< on >"));
+        press(&[VK_DOWN, VK_RETURN]);
+        assert_eq!(settings::season_shuffles(), 2);
+        press(&[VK_UP, VK_UP, VK_DELETE]);
         press(&[VK_BACK]);
         assert!(shot("back").contains("6 of 8 on"));
         assert_eq!(MENU.lock().unwrap().sel, 3, "back where it was left");
@@ -619,7 +637,13 @@ mod tests {
         // With the pad: up three times round the end, open, down to Rain (held).
         let t0 = Instant::now();
         let pad_press = |bits: u32, ms: u64| MENU.lock().unwrap().pad(bits, bits, t0 + Duration::from_millis(ms));
-        MENU.lock().unwrap().sel = 11;
+        MENU.lock().unwrap().sel = 6;
+        press(&[VK_RETURN, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_LEFT]);
+        assert_eq!((settings::weather_types().rain, settings::hurricanes()), (Some(25), settings::Hurricanes::Chance(100)));
+        assert!(shot("chances").contains("Thunderstorms"));
+        press(&[VK_BACK]);
+        assert!(shot("main2").contains("2 set"));
+        MENU.lock().unwrap().sel = 8;
         pad_press(pad::A, 0);
         pad_press(pad::DOWN, 10);
         for ms in (50..1700).step_by(37) {
@@ -645,9 +669,9 @@ mod tests {
         press(&[F12]);
         MENU.lock().unwrap().sel = 0;
         press(&[VK_LEFT, VK_UP, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
-        assert_eq!((settings::weather_seasons(), settings::season_shuffles()), (Some(1), 1));
-        assert!(shot("vanilla").contains("Vanilla keeps"));
-        MENU.lock().unwrap().sel = 10;
+        assert_eq!((settings::weather_seasons(), settings::season_shuffles()), (Some(1), 2));
+        assert!(shot("vanilla").contains("Season mode is off"));
+        MENU.lock().unwrap().sel = 7;
         press(&[VK_RIGHT, VK_DELETE]);
         assert!(settings::rain_fix());
         // The menu's own page: keys, size and place.
@@ -677,7 +701,7 @@ mod tests {
         }
         assert_eq!((mix(0, 0xFF8040, 0.0), mix(0, 0xFF8040, 1.0), mix(0, 0xFF8040, 0.5)), (0, 0xFF8040, 0x804020));
         press(&[VK_BACK]);
-        MENU.lock().unwrap().sel = 12;
+        MENU.lock().unwrap().sel = 9;
         press(&[VK_LEFT, VK_LEFT]);
         assert_eq!(settings::day_night_length(), (0.5, 1.0));
         shot("half");
@@ -690,6 +714,7 @@ mod tests {
         assert_eq!(settings::weather_seasons(), Some(1), "moving away takes the first press back");
         press(&[VK_RETURN]);
         assert_eq!((settings::weather_seasons(), settings::seasons_allowed(), settings::season_days()), (Some(2), 0xFF, Some(2)));
+        assert_eq!((settings::weather_types(), settings::hurricanes()), (settings::Types::default(), settings::Hurricanes::Off));
         press(&[VK_BACK]);
         set_problem(Some(Problem::Taken));
         assert!(shot("taken").contains("another weather fix"));

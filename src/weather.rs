@@ -361,20 +361,21 @@ fn vanilla_chosen() -> bool {
 
 /// What F10 changed since the last call (nothing on the first): `.0` the
 /// season mode or the shuffle choice (a new season now), `.1` the seasons
-/// switched on or off (a new season only if the current one is now off). A new
+/// switched on or off or given a chance (a new season only if the current one is now off). A new
 /// rainy season chance counts from the next change on.
 fn menu_choice_changed() -> (bool, bool) {
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let mode = u64::from(crate::settings::weather_seasons().unwrap_or(0));
     let shuffles = u64::from(crate::settings::season_shuffles());
-    let allowed = u64::from(crate::settings::seasons_allowed());
-    let key = (mode << 16) | (allowed << 8) | shuffles;
+    // Three bits a season.
+    let seasons = (0..8).fold(0u64, |all, r| all << 3 | u64::from(crate::settings::season(r)));
+    let key = (mode << 32) | (seasons << 8) | shuffles;
     let last = LAST.swap(key, Ordering::AcqRel);
     if last == u64::MAX {
         return (false, false);
     }
-    let draw = (last >> 16) != (key >> 16) || (last & 0xFF) != (key & 0xFF);
-    let mask = ((last >> 8) & 0xFF) != ((key >> 8) & 0xFF);
+    let draw = (last >> 32) != (key >> 32) || (last & 0xFF) != (key & 0xFF);
+    let mask = ((last >> 8) & 0xFF_FFFF) != ((key >> 8) & 0xFF_FFFF);
     (draw, mask)
 }
 
@@ -424,6 +425,11 @@ struct SeasonPlan {
     bag: Vec<i32>,
     /// The seasons it may pick (bit = rank; the F10 season switches).
     allowed: u8,
+    /// The seasons that come exactly this often, in 100.
+    shares: [Option<u32>; MAX_SUBSEASONS],
+    /// A shuffle or another choice asked for this draw: not the season now, if
+    /// there is another.
+    asked: bool,
     current: i32,
     last_day: i32,
     rng: u64,
@@ -436,6 +442,8 @@ impl SeasonPlan {
         Self {
             bag: Vec::new(),
             allowed: ALL_SEASONS,
+            shares: [None; MAX_SUBSEASONS],
+            asked: false,
             current: -1,
             last_day: i32::MIN,
             rng: seed | 1,
@@ -510,6 +518,46 @@ impl SeasonPlan {
         self.current = -1;
         self.last_day = i32::MIN;
         self.bag.clear();
+        self.asked = true;
+    }
+
+    /// One of the seasons with a chance of their own; `None`: the mode draws,
+    /// among the others.
+    fn share_next(&mut self, from: i32) -> Option<i32> {
+        let asked = std::mem::take(&mut self.asked);
+        if self.shares.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut shares = self.shares.map(|s| s.unwrap_or(0));
+        // What is left of 100 goes to the others, if there are any.
+        let mut rest = 100u32.saturating_sub(shares.iter().sum());
+        if (0..8).all(|r| self.allowed & (1 << r) == 0 || self.shares[r].is_some()) {
+            rest = 0;
+        }
+        if asked && let Some(now) = usize::try_from(from).ok().filter(|&r| r < MAX_SUBSEASONS) {
+            let others = rest + shares.iter().enumerate().filter(|s| s.0 != now).map(|s| s.1).sum::<u32>();
+            if others > 0 {
+                shares[now] = 0;
+            }
+        }
+        let total = rest + shares.iter().sum::<u32>();
+        if total == 0 {
+            return None;
+        }
+        let mut x = self.next_u32() % total;
+        for (rank, &share) in shares.iter().enumerate() {
+            if x < share {
+                return Some(rank as i32);
+            }
+            x -= share;
+        }
+        None
+    }
+
+    /// The seasons the mode may draw: the allowed ones without a chance of their own.
+    fn others(&self) -> u8 {
+        let others = (0..8).filter(|&r| self.shares[r].is_none()).fold(0, |m, r| m | 1 << r) & self.allowed;
+        if others == 0 { self.allowed } else { others }
     }
 
     /// The season wanted on `weather_day` (days counted from the change hour), changing
@@ -543,11 +591,17 @@ impl SeasonPlan {
         if due {
             let first = self.current < 0;
             let avoid = if first { cur_rank } else { self.current };
-            self.current = match chooser {
-                Chooser::Bag(source) => self.draw(avoid, source),
-                Chooser::Jump(chance) => self.florida_next(avoid, chance, true),
-                Chooser::Florida(chance) => self.florida_next(avoid, chance, first),
-            };
+            self.current = self.share_next(avoid).unwrap_or_else(|| {
+                let others = self.others();
+                let allowed = std::mem::replace(&mut self.allowed, others);
+                let next = match chooser {
+                    Chooser::Bag(source) => self.draw(avoid, source),
+                    Chooser::Jump(chance) => self.florida_next(avoid, chance, true),
+                    Chooser::Florida(chance) => self.florida_next(avoid, chance, first),
+                };
+                self.allowed = allowed;
+                next
+            });
             self.last_day = weather_day;
         } else if weather_day < self.last_day {
             // Back by one day (e.g. the hour stepped back over the change hour): keep
@@ -1511,10 +1565,12 @@ unsafe fn fade_to_schedule(t: &At, clk: &DateTime, fade_sec: f32, lock: bool) ->
         let mut eval_out = WeatherEvalOut::default();
         t.eval_dynamic_at_date(&mut probe_copy, &mut sd_state, &mut eval_out);
 
+        // What the menu's choices show it as, so the fade ends where it stays.
+        let shown = climate::shown_as(t, eval_out.next_type);
         if lock {
             t.lock_mutex();
         }
-        t.start_overtime_weather(eval_out.next_type, fade_sec, 0);
+        t.start_overtime_weather(shown, fade_sec, 0);
         if lock {
             t.unlock_mutex();
         }
@@ -1833,6 +1889,7 @@ extern "system" fn hook_update_dynamic() {
             SeasonMode::Random { days, bag } => season_plan().lock().ok().map(|mut plan| {
                 // A new season mode or a shuffle in F10: a new season at once.
                 plan.allowed = crate::settings::seasons_allowed();
+                plan.shares = crate::settings::season_shares();
                 let now_off = |r: i32| (0..8).contains(&r) && plan.allowed & (1 << r) == 0;
                 if draw || (mask && (now_off(cur_rank) || now_off(plan.current))) {
                     plan.redraw();
@@ -1853,7 +1910,9 @@ extern "system" fn hook_update_dynamic() {
                 // Nothing drawn yet: hold the current season (and keep the story sync off).
                 let r = if r < 0 { cur_rank } else { r };
                 if changed {
+                    let own = usize::try_from(r).ok().and_then(|i| plan.shares.get(i).copied().flatten());
                     let how = match chooser {
+                        _ if own.is_some() => format!("its own chance {}%", own.unwrap_or(0)),
                         Chooser::Bag(_) => "from the bag".to_owned(),
                         Chooser::Florida(c) | Chooser::Jump(c) => format!("rain chance {:.0}%", c * 100.0),
                     };
@@ -2306,6 +2365,47 @@ mod tests {
         assert!(seen[5] > 2 * seen[0] && seen[6] > 2 * seen[7]);
         let wet = seen[5] + seen[6];
         assert!(wet * 100 / 1000 >= 40, "wet seasons only {wet} of 1000");
+    }
+
+    /// Seasons with a chance of their own come that often; the mode draws the rest.
+    #[test]
+    fn seasons_come_as_often_as_asked() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let run = |allowed: u8, set: &[(usize, u32)], chooser: Chooser, shuffle: bool| {
+            let mut plan = SeasonPlan::new(99);
+            plan.allowed = allowed;
+            set.iter().for_each(|&(r, n)| plan.shares[r] = Some(n));
+            let (mut seen, mut same, mut prev) = ([0.0f32; 8], 0, 3);
+            for day in 0..8000 {
+                if shuffle {
+                    plan.redraw();
+                }
+                let t = t0 + Duration::from_secs(100 * day as u64);
+                plan.wanted(day, 1, prev, t, chooser);
+                let (r, changed) = plan.wanted(day, 1, prev, t + Duration::from_secs(6), chooser);
+                assert!(changed);
+                same += i32::from(r == prev);
+                prev = r;
+                seen[r as usize] += 100.0 / 8000.0;
+            }
+            (seen, same)
+        };
+        for chooser in [Chooser::Bag(&SEASON_BAG), Chooser::Florida(0.35), Chooser::Jump(0.5)] {
+            let (seen, _) = run(0xFF, &[(5, 50), (0, 10)], chooser, false);
+            assert!((seen[5] - 50.0).abs() < 2.5 && (seen[0] - 10.0).abs() < 2.5, "{seen:?}");
+            assert!((1..5).all(|r| seen[r] > 0.0));
+            let (seen, _) = run(0xFF, &[(5, 100)], chooser, false);
+            assert!(seen[5] > 99.9, "{seen:?}");
+            let (seen, _) = run(0xFF, &[(5, 100), (6, 100)], chooser, false);
+            assert!((seen[5] - 50.0).abs() < 2.5 && (seen[6] - 50.0).abs() < 2.5);
+            // The others off: shared out between the two.
+            let (seen, _) = run(0b0110_0000, &[(5, 10), (6, 10)], chooser, false);
+            assert!((seen[5] - 50.0).abs() < 2.5 && seen[5] + seen[6] > 99.9);
+            // A shuffle never gives the season there is, while there is another.
+            assert_eq!(run(0xFF, &[(5, 75), (6, 25)], chooser, true).1, 0);
+            assert!(run(0xFF, &[(5, 100)], chooser, true).0[5] > 99.9);
+        }
     }
 
     /// A clock flickering between two days never draws; days and older saves do.

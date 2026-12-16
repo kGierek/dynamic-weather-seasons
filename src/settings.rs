@@ -18,7 +18,9 @@ const fn choice(key: &'static str, label: &'static str, choices: &'static [&'sta
 }
 
 const SWITCH: &[&str] = &["off", "on"];
-const LESS: &[&str] = &["vanilla", "less", "none"];
+/// How much of the weather is of a kind: the game's, or this part of it.
+const SHARE: &[&str] = &["default", "0%", "10%", "25%", "50%", "75%", "100%"];
+const SHARE_LESS: &[&str] = &["default", "less", "0%", "10%", "25%", "50%", "75%", "100%"];
 const TIMES: &[&str] = &["50%", "75%", "100%", "125%", "150%", "175%", "200%", "250%", "300%", "400%"];
 
 pub(crate) const MODE: usize = 0;
@@ -39,20 +41,24 @@ pub(crate) const OPACITY: usize = 13;
 
 pub(crate) const COLOURS: usize = 14;
 
-pub(crate) const CHOICES: [Choice; 15] = [
-    choice("season_mode", "Season mode", &["vanilla", "florida overhaul", "random jumps"], 1,
-        "Florida: month to month. Random: any. Vanilla: the story's."),
+pub(crate) const RAIN: usize = 15;
+pub(crate) const STORMS: usize = 16;
+
+pub(crate) const CHOICES: [Choice; 17] = [
+    choice("season_mode", "Season mode", &["off", "florida overhaul", "random jumps"], 1,
+        "Florida: month to month. Random: any. Off: no changes."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
         "In-game days each season lasts. Drawn at 06:00."),
     choice("rain_chance", "Rainy season chance",
-        &["normal", "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 0,
+        &["default", "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 0,
         "The chance that a new season is Summer 2 or Autumn 1."),
     choice("rain_length", "Rain length", &["x1", "x1.5", "x2", "x3"], 0, "Once rain comes, it lasts this many times longer."),
-    choice("hurricanes", "Hurricanes", SWITCH, 0, "Now and then a hurricane, only in Summer 2 and Autumn 1."),
-    choice("fog", "Fog", LESS, 0, "Less: about half the days keep it. None: clear instead."),
-    choice("clouds", "Clouds", LESS, 0, "Less: about half the days keep them. None: clear instead."),
-    choice("wet_season_rain", "Wet season rain", &["vanilla", "more", "all day"], 0,
-        "Only in Summer 2 and Autumn 1: dry spells turn to showers."),
+    choice("hurricanes", "Hurricanes", &["off", "rare", "10%", "25%", "50%", "75%", "100%"], 0,
+        "Rare: Summer 2 and Autumn 1. %: chance a day, any season."),
+    choice("fog", "Fog", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
+    choice("clouds", "Cloudy", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
+    choice("wet_season_rain", "Extra rain in rainy seasons", &["off", "more", "all day"], 0,
+        "Summer 2 and Autumn 1 only. Not used once Rain has a %."),
     choice("day_length", "Day length", TIMES, 2, "How long 06:00 to 20:00 lasts. 50%: twice as fast."),
     choice("night_length", "Night length", TIMES, 2, "How long 20:00 to 06:00 lasts. 50%: twice as fast."),
     choice("rain_fix", "Rain fix", SWITCH, 1, "Wet weather that only had clouds really rains."),
@@ -60,6 +66,8 @@ pub(crate) const CHOICES: [Choice; 15] = [
     choice("menu_place", "Place", &["top left", "bottom left", "middle", "top right", "bottom right"], 0, "Where this menu is on the screen."),
     choice("menu_opacity", "Background", &["40%", "60%", "75%", "90%", "100%"], 3, "How solid the menu's background is."),
     choice("menu_colours", "Colours", &["vice city", "sunset", "ocean", "palm", "plain"], 0, "The menu's colours."),
+    choice("rain", "Rain", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
+    choice("storms", "Thunderstorms", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -71,8 +79,11 @@ static VALUES: [AtomicU8; CHOICES.len()] = {
     }
     v
 };
-/// Seasons (bit = rank) switched off.
-static SEASONS_OFF: AtomicU8 = AtomicU8::new(0);
+/// How often a season comes: as the season mode has it, never, or this often.
+pub(crate) const SEASON_CHANCES: [&str; 7] = ["on", "off", "10%", "25%", "50%", "75%", "100%"];
+const SEASON_OFF: u8 = 1;
+/// By rank, which of [`SEASON_CHANCES`].
+static SEASONS: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
 static SHUFFLES: AtomicU8 = AtomicU8::new(0);
 static NEXT_SEASON: AtomicI8 = AtomicI8::new(-1);
 static OWN_RAIN_FIX: AtomicBool = AtomicBool::new(false);
@@ -95,7 +106,7 @@ pub(crate) fn reset() {
     (0..CHOICES.len()).for_each(|i| {
         to_default(i);
     });
-    SEASONS_OFF.store(0, Relaxed);
+    SEASONS.iter().for_each(|s| s.store(0, Relaxed));
     set_preview_kind(None);
     let (key, pad) = crate::inputs::defaults();
     crate::inputs::set_key(key);
@@ -138,16 +149,53 @@ pub(crate) fn rain_length() -> f32 {
     [1.0, 1.5, 2.0, 3.0][usize::from(value(RAIN_LENGTH)).min(3)]
 }
 
-pub(crate) fn hurricanes() -> bool {
-    value(HURRICANES) == 1
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hurricanes {
+    Off,
+    /// A few days of the wet season.
+    Rare,
+    /// This many days in 100, in any season.
+    Chance(u32),
+}
+
+pub(crate) fn hurricanes() -> Hurricanes {
+    match value(HURRICANES) {
+        0 => Hurricanes::Off,
+        1 => Hurricanes::Rare,
+        v => Hurricanes::Chance([10, 25, 50, 75, 100][usize::from(v - 2).min(4)]),
+    }
 }
 
 pub(crate) fn rain_fix() -> bool {
     value(RAIN_FIX) == 1
 }
 
-pub(crate) fn weather_types() -> (u8, u8, u8) {
-    (value(FOG), value(CLOUDS), value(WET))
+/// What the weather types are to be like; the default leaves them to the game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Types {
+    /// Parts in 100 of the weather (`None`: the game's).
+    pub storms: Option<u32>,
+    pub rain: Option<u32>,
+    pub fog: Option<u32>,
+    pub clouds: Option<u32>,
+    /// About half of the game's own.
+    pub less_fog: bool,
+    pub less_clouds: bool,
+    /// In the wet season, dry spells turn to showers: 1 about half, 2 all.
+    pub wet: u8,
+}
+
+pub(crate) fn weather_types() -> Types {
+    let share = |i: usize| CHOICES[i].choices[usize::from(value(i))].strip_suffix('%').and_then(|n| n.parse().ok());
+    Types {
+        storms: share(STORMS),
+        rain: share(RAIN),
+        fog: share(FOG),
+        clouds: share(CLOUDS),
+        less_fog: value(FOG) == 1,
+        less_clouds: value(CLOUDS) == 1,
+        wet: value(WET),
+    }
 }
 
 pub(crate) fn day_night_length() -> (f32, f32) {
@@ -165,17 +213,36 @@ pub(crate) fn shuffle() {
 
 /// The seasons (bit = rank) that may be drawn: never none.
 pub(crate) fn seasons_allowed() -> u8 {
-    !SEASONS_OFF.load(Relaxed)
+    (0..8).filter(|&r| season(r) != SEASON_OFF).fold(0, |m, r| m | 1 << r)
 }
 
-/// Switches a season on or off; false when it is the last one on.
-pub(crate) fn toggle_season(rank: u8) -> bool {
-    let off = SEASONS_OFF.load(Relaxed) ^ (1 << (rank & 7));
-    if off == 0xFF {
-        return false;
+/// Which of [`SEASON_CHANCES`] season `rank` has.
+pub(crate) fn season(rank: u8) -> u8 {
+    SEASONS[usize::from(rank & 7)].load(Relaxed)
+}
+
+/// The seasons that come exactly this often, in 100 (`None`: as the mode has it).
+pub(crate) fn season_shares() -> [Option<u32>; 8] {
+    std::array::from_fn(|r| SEASON_CHANCES[usize::from(season(r as u8))].strip_suffix('%').and_then(|n| n.parse().ok()))
+}
+
+/// The next choice for a season; false when "off" was passed over, because it
+/// is the last one on.
+pub(crate) fn step_season(rank: u8, by: i32) -> bool {
+    let n = SEASON_CHANCES.len() as i32;
+    let step = |v: u8| (i32::from(v) + by).rem_euclid(n) as u8;
+    let mut to = step(season(rank));
+    let last = to == SEASON_OFF && seasons_allowed() & !(1 << rank) == 0;
+    if last {
+        to = step(to);
     }
-    SEASONS_OFF.store(off, Relaxed);
-    true
+    SEASONS[usize::from(rank & 7)].store(to, Relaxed);
+    !last
+}
+
+/// Back to "on"; whether that changed it.
+pub(crate) fn season_to_default(rank: u8) -> bool {
+    SEASONS[usize::from(rank & 7)].swap(0, Relaxed) != 0
 }
 
 pub(crate) fn preview_kind() -> Option<u32> {
@@ -247,9 +314,8 @@ fn text() -> String {
     for (i, c) in CHOICES.iter().enumerate() {
         out.push_str(&format!("{} = {}\r\n", c.key, c.choices[usize::from(value(i))]));
     }
-    let off = SEASONS_OFF.load(Relaxed);
     for rank in 0..8 {
-        out.push_str(&format!("{} = {}\r\n", season_key(rank), if off & (1 << rank) == 0 { "on" } else { "off" }));
+        out.push_str(&format!("{} = {}\r\n", season_key(rank), SEASON_CHANCES[usize::from(season(rank as u8))]));
     }
     out
 }
@@ -261,7 +327,7 @@ fn season_key(rank: usize) -> String {
 
 /// Takes over what `text` chooses; anything unknown is left at its default.
 fn read(text: &str) {
-    let mut off = 0u8;
+    SEASONS.iter().for_each(|s| s.store(0, Relaxed));
     for line in text.lines().map(str::trim).filter(|l| !l.starts_with([';', '#'])) {
         let Some((key, val)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
         if key == "menu_key" || key == "menu_pad" {
@@ -270,16 +336,26 @@ fn read(text: &str) {
                 tracing::warn!("settings: {key} = {val} is not known; kept the default");
             }
         } else if let Some(i) = CHOICES.iter().position(|c| c.key == key) {
+            // As versions before 0.4 wrote them.
+            let val = match (i, val) {
+                (FOG | CLOUDS, "none") => "0%",
+                (HURRICANES, "on") => "rare",
+                (MODE | WET, "vanilla") => "off",
+                (_, "vanilla" | "normal") => "default",
+                _ => val,
+            };
             if let Some(v) = CHOICES[i].choices.iter().position(|&c| c == val) {
                 VALUES[i].store(v as u8, Relaxed);
             }
         } else if let Some(rank) = (0..8).find(|&r| season_key(r) == key)
-            && val == "off"
+            && let Some(v) = SEASON_CHANCES.iter().position(|&c| c == val)
         {
-            off |= 1 << rank;
+            SEASONS[rank].store(v as u8, Relaxed);
         }
     }
-    SEASONS_OFF.store(if off == 0xFF { 0 } else { off }, Relaxed);
+    if seasons_allowed() == 0 {
+        SEASONS.iter().for_each(|s| s.store(0, Relaxed));
+    }
 }
 
 /// Reads `path`, or the test versions' `.cfg` beside it when there is none yet.
@@ -317,7 +393,7 @@ mod tests {
         read("");
         step(DAYS, 2);
         step(CHANCE, -1);
-        assert!(toggle_season(3) && toggle_season(5));
+        assert!(step_season(3, 1) && step_season(5, 1));
         let kept = text();
         assert!(kept.contains("season_spring_2 = off\r\n") && kept.contains("season_winter_1 = on\r\n"), "{kept}");
         step(DAYS, 1);
@@ -327,13 +403,30 @@ mod tests {
         assert_eq!((season_days(), rain_chance(), seasons_allowed()), (Some(5), Some(1.0), !0b10_1000));
         // The last season cannot go.
         read("");
-        assert_eq!((0..8).filter(|&r| toggle_season(r)).count(), 7);
-        assert_eq!(seasons_allowed().count_ones(), 1);
-        assert!(toggle_season(0), "and one comes back");
+        assert_eq!((0..8).filter(|&r| step_season(r, 1)).count(), 7);
+        assert_eq!((seasons_allowed(), season_shares()[7]), (1 << 7, Some(10)), "off is passed over");
+        assert!(season_to_default(0) && !season_to_default(0), "and one comes back");
+        assert!(step_season(7, -1) && seasons_allowed() == 1);
+        read("season_summer_2 = 75%\r\nseason_autumn_1 = 25%\r\nseason_winter_1 = off\r\nseason_winter_2 = 33%\r\n");
+        assert_eq!(season_shares(), [None, None, None, None, None, Some(75), Some(25), None]);
+        assert_eq!(seasons_allowed(), 0xFE);
+        assert!(text().contains("season_summer_2 = 75%\r\n"));
         read("menu_key = k\r\nmenu_pad = lt + Square\r\n; menu_key = F5\r\n");
         assert!(text().contains("menu_key = k\r\nmenu_pad = lt + Square\r\n"));
         read("menu_key = nonsense\r\nday_length = 50%\r\n");
         assert_eq!((crate::inputs::key().1, day_night_length()), (0x4B, (0.5, 1.0)));
+        assert_eq!((hurricanes(), weather_types()), (Hurricanes::Off, Types::default()));
+        read("hurricanes = on\r\nfog = none\r\nclouds = less\r\nrain = 25%\r\n");
+        assert_eq!(hurricanes(), Hurricanes::Rare);
+        assert_eq!(weather_types(), Types { fog: Some(0), less_clouds: true, rain: Some(25), ..Types::default() });
+        assert!(text().contains("\r\nfog = 0%\r\n"));
+        read("season_mode = vanilla\r\nwet_season_rain = vanilla\r\nrain_chance = normal\r\n");
+        assert_eq!((value(MODE), value(WET)), (0, 0));
+        assert!(text().contains("season_mode = off\r\n") && text().contains("rain_chance = default\r\n") && !text().contains("vanilla"));
+        read("hurricanes = 100%\r\nfog = 100%\r\nclouds = vanilla\r\nrain = vanilla\r\nstorms = 0%\r\n");
+        assert_eq!(hurricanes(), Hurricanes::Chance(100));
+        assert_eq!(weather_types(), Types { fog: Some(100), storms: Some(0), ..Types::default() });
+        reset();
         let all_off: String = (0..8).map(|r| format!("{} = off\n", season_key(r))).collect();
         read(&all_off);
         assert_eq!(seasons_allowed(), 0xFF);

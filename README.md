@@ -3,6 +3,19 @@
 Dynamic weather and changing seasons for GTA VI free roam, with an in-game menu.
 A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 
+## Features
+
+- **Season modes:** Florida Overhaul (drifts between neighbouring seasons), random jumps, or off
+- **Season chances:** 8 seasons, each on, off or with its own chance from 10% to 100%, plus how long seasons last
+- **Weather chances:** set how often it rains, storms, or is foggy or cloudy, from 0% to 100%, in any season
+- **Hurricanes:** off, rare, or a daily chance up to 100%
+- **Unseen season changes:** a new season is drawn at 06:00 and waits until you are inside a building, asleep, loading a save, or until late at night, so you don't see the light jump
+- **Rain length:** up to 3 times longer, with optional extra rain in the rainy seasons
+- **Weather preview:** pick a weather type and see it right away
+- **Day and night length:** 50% to 400%, set separately
+- **Rain Fix built in:** it steps aside if your launcher's own Rain Fix is on
+- **Menu for keyboard and controller:** 5 colour themes, adjustable size, position and background
+
 ## Install
 
 Made for every layer that runs ViceHook: **VODKA, larp, VIctory, darner** and their forks. So far it has been tested in game on VODKA 0.7.6 only; reports from other layers are welcome.
@@ -44,7 +57,7 @@ Copy the log **before starting the game again**: each start overwrites it.
 - **ViceHook** and **MinHook** authors
 
 This is a modified version of [larp-weather-fix](https://github.com/sov87/larp-weather-fix) by sov87 (GPL-3.0-or-later),
-changed by lagman in December 2026: rebuilt as a ViceHook plugin, with season modes, unseen season changes, weather
-and time options, a weather preview, a built-in Rain Fix and an in-game menu.
+changed by lagman in December 2026: rebuilt as a ViceHook plugin, with season modes and chances, unseen season changes,
+weather chances and time options, a weather preview, a built-in Rain Fix and an in-game menu.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.

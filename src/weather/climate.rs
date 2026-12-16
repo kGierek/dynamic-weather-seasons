@@ -16,10 +16,11 @@
 //!   own overtime weather (as a script would), and handed back to the
 //!   schedule after. Missions and scripts keep their own weather.
 //! - **Weather types.** Right after the title's update has picked the two
-//!   current weathers, fog and clouds can give way to a clear sky, and in the
-//!   wet season dry spells to showers ([`remap_types`]), the way the title
-//!   itself puts a script's override there. "Less" and "more" go by the day:
-//!   the same weather type keeps or loses its look for the whole in-game day.
+//!   current weathers, another can be shown in its place ([`remap_types`]), the
+//!   way the title itself puts a script's override there: so much of the
+//!   weather is storms, rain, fog or clouds, and in the wet season dry spells
+//!   turn to showers. It is drawn once per weather type and day, and stays for
+//!   as long as that type is on; a new choice fades in.
 
 use std::sync::Mutex;
 
@@ -27,6 +28,7 @@ use super::{
     At, DateTime, SeasonDayState, WeatherEvalOut, add_shifted_offset, clock_is_valid, get, get_active_preset_count,
     get_f32_atomic, put, put_f32_atomic,
 };
+use crate::settings::{Hurricanes, Types};
 use crate::sky::Look;
 
 /// Shown in the F10 weather line.
@@ -71,6 +73,10 @@ struct Climate {
     /// The preview: the type it shows and its kind.
     preview: Option<i32>,
     preview_kind: u32,
+    /// The choices the weather types follow now (`None`: not yet).
+    types: Option<Types>,
+    /// What was drawn for the types on now: (type, season, shown instead).
+    drawn: Vec<(i32, i32, Option<Look>)>,
     /// Whether the menu has the list of kinds.
     listed: bool,
 }
@@ -113,16 +119,10 @@ pub(super) fn status() -> String {
     if (day - 1.0).abs() > 0.001 || (night - 1.0).abs() > 0.001 {
         out.push_str(&format!("   Day {:.0}% Night {:.0}%", day * 100.0, night * 100.0));
     }
-    let (fog, clouds, wet) = crate::settings::weather_types();
-    let level = |v: u8, a: &'static str, b: &'static str| match v {
-        1 => a,
-        2 => b,
-        _ => "",
-    };
-    for (name, v, a, b) in [("Fog", fog, "less", "none"), ("Clouds", clouds, "less", "none"), ("Wet rain", wet, "more", "all day")] {
-        let l = level(v, a, b);
-        if !l.is_empty() {
-            out.push_str(&format!("   {name} {l}"));
+    for i in [crate::settings::STORMS, crate::settings::RAIN, crate::settings::FOG, crate::settings::CLOUDS, crate::settings::WET] {
+        if crate::settings::value(i) != 0 {
+            let c = &crate::settings::CHOICES[i];
+            out.push_str(&format!("   {} {}", c.label, c.choices[usize::from(crate::settings::value(i))]));
         }
     }
     let allowed = crate::settings::seasons_allowed();
@@ -131,7 +131,7 @@ pub(super) fn status() -> String {
         let off: Vec<&str> = (0..8).filter(|r| allowed & (1 << r) == 0).map(|r| NAMES[r]).collect();
         out.push_str(&format!("   Off: {}", off.join(", ")));
     }
-    if crate::settings::hurricanes() {
+    if crate::settings::hurricanes() != Hurricanes::Off {
         out.push_str(if with(|c| c.hurricane.is_some()) { "   Hurricane!" } else { "   Hurricanes on" });
     }
     out
@@ -158,6 +158,7 @@ pub(super) unsafe fn tick(t: &At, now: &Now) {
         longer_rain(t, now);
         preview(t, now);
         hurricanes(t, now);
+        new_types(t, now);
     }
 }
 
@@ -224,10 +225,11 @@ unsafe fn back_to_schedule(t: &At, clk: &DateTime, fade_sec: f32) -> u32 {
         let mut sd = SeasonDayState::default();
         let mut out = WeatherEvalOut::default();
         t.eval_dynamic_at_date(&mut probe, &mut sd, &mut out);
+        let to = shown_as(t, out.next_type);
         t.lock_mutex();
-        t.start_overtime_weather(out.next_type, fade_sec, 0);
+        t.start_overtime_weather(to, fade_sec, 0);
         t.unlock_mutex();
-        out.next_type
+        to
     }
 }
 
@@ -367,34 +369,115 @@ pub(super) fn on_load() {
         c.hurricane = None;
         c.preview = None;
         c.listed = false;
+        c.types = None;
+        c.drawn.clear();
     });
 }
 
-/// A coin for "less" and "more": the same for one weather type all day.
-fn coin(day: i32, ty: i32, salt: u64) -> bool {
+/// A number for one weather type on one day.
+fn dice(day: i32, ty: i32, salt: u64) -> u32 {
     let mut x = (day as u64) << 32 ^ (ty as u32 as u64) ^ salt;
     x = (x ^ (x >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     x = (x ^ (x >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-    (x ^ (x >> 33)) & 1 == 1
+    ((x ^ (x >> 33)) >> 32) as u32
 }
 
-/// What the F10 weather type choices make of a weather of look `look` (type
-/// `ty`) on `day` in season `rank`: the base type to show instead, if any.
-fn replacement(look: Look, ty: i32, day: i32, rank: i32, (fog, clouds, wet): (u8, u8, u8)) -> Option<&'static str> {
-    let gone = |level: u8, salt| level == 2 || (level == 1 && coin(day, ty, salt));
-    let look_now = match look {
-        Look::Fog if gone(fog, 0xF06) => Look::Dry,
-        Look::Clouds if gone(clouds, 0xC10D) => Look::Dry,
-        other => other,
-    };
-    // Every weather that does not rain, whatever its kind (the wet season's own
-    // kinds are not all known by name).
-    // Never a hurricane the game's own schedule brings.
-    let wet_season = rank == 5 || rank == 6;
-    if wet_season && !matches!(look_now, Look::Wet | Look::Hurricane) && gone(wet, 0x5A1) {
-        return Some("shower");
+/// What to show in place of a weather of look `look` (type `ty`) first seen on
+/// `day` in season `rank`, if anything.
+fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Look> {
+    // Never the game's own hurricane.
+    if look == Look::Hurricane {
+        return None;
     }
-    (look_now != look).then_some("clear")
+    let coin = |salt| dice(day, ty, salt) & 1 == 1;
+    let shares = [(Look::Storm, c.storms), (Look::Wet, c.rain), (Look::Fog, c.fog), (Look::Clouds, c.clouds)];
+    let sum: u32 = shares.iter().filter_map(|s| s.1).sum();
+    // More than everything: each gets its part.
+    let mut at = dice(day, ty, 0x57A7) % sum.max(100);
+    for (to, share) in shares {
+        let share = share.unwrap_or(0);
+        if at < share {
+            return (to != look).then_some(to);
+        }
+        at -= share;
+    }
+    // A kind with a share of its own is only there when drawn.
+    let gone = shares.iter().any(|s| s.0 == look && s.1.is_some())
+        || (look == Look::Fog && c.less_fog && coin(0xF06))
+        || (look == Look::Clouds && c.less_clouds && coin(0xC10D));
+    let now = if gone { Look::Dry } else { look };
+    // Every weather that does not rain, whatever its kind (the wet season's own
+    // kinds are not all known by name). A share for rain says it all already.
+    let wet_season = rank == 5 || rank == 6;
+    if wet_season && c.rain.is_none() && !matches!(now, Look::Wet | Look::Storm) && (c.wet == 2 || (c.wet == 1 && coin(0x5A1))) {
+        return Some(Look::Wet);
+    }
+    (now != look).then_some(now)
+}
+
+/// The type shown for the schedule's type `ty` with the choices followed now;
+/// drawn once, then kept while `ty` is on (so nothing jumps at midnight).
+///
+/// # Safety
+/// On the title's thread, with the weather tables loaded.
+unsafe fn shown_in(t: &At, c: &mut Climate, ty: i32) -> i32 {
+    let choices = *c.types.get_or_insert_with(crate::settings::weather_types);
+    if ty < 0 || choices == Types::default() {
+        return ty;
+    }
+    unsafe {
+        let g = &t.w.globals;
+        let rank = (get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx))) as i32;
+        let known = c.drawn.iter().find(|d| (d.0, d.1) == (ty, rank)).map(|d| d.2);
+        let to = known.unwrap_or_else(|| {
+            let Some(look) = crate::sky::look_of(t.base, ty) else { return None };
+            let day = t.days_since_year(&get::<DateTime>(t.g(g.clock)), 1970);
+            let to = replacement(look, ty, day, rank, choices);
+            c.drawn.push((ty, rank, to));
+            if let Some(to) = to {
+                tracing::info!("weather: type #{ty} ({look:?}) shown as {to:?} (menu)");
+            }
+            to
+        });
+        to.and_then(|look| crate::sky::type_for(t.base, look)).map_or(ty, |i| i as i32)
+    }
+}
+
+/// [`shown_in`] for a change to the schedule's weather `ty`: fading straight to
+/// what will be shown.
+///
+/// # Safety
+/// As [`shown_in`], and the clock is valid.
+pub(super) unsafe fn shown_as(t: &At, ty: u32) -> u32 {
+    with(|c| unsafe { shown_in(t, c, ty as i32) }) as u32
+}
+
+/// Follows a new choice in the menu: fades to what the schedule's weather is
+/// shown as with it.
+///
+/// # Safety
+/// As [`tick`].
+unsafe fn new_types(t: &At, now: &Now) {
+    let want = crate::settings::weather_types();
+    // Read again: the preview or a hurricane may have just begun.
+    let g = &t.w.globals;
+    let free = now.quiet && unsafe { get::<i32>(t.g(g.over_type_idx)) == -1 && get::<i32>(t.g(g.force_type_idx)) < 0 };
+    let fade = with(|c| match c.types {
+        None => {
+            c.types = Some(want);
+            false
+        }
+        Some(was) if was != want && free => {
+            c.types = Some(want);
+            c.drawn.clear();
+            true
+        }
+        _ => false,
+    });
+    if fade {
+        let to = unsafe { super::fade_to_schedule(t, &now.clk, 5.0, true) };
+        tracing::info!("weather: new choices, fading to type #{to}");
+    }
 }
 
 /// Right after the title's weather update (before the rain fix reads it):
@@ -404,8 +487,7 @@ fn replacement(look: Look, ty: i32, day: i32, rank: i32, (fog, clouds, wet): (u8
 /// # Safety
 /// On the title's thread, right after its dynamic weather update.
 pub(super) unsafe fn remap_types(t: &At) {
-    let choices = crate::settings::weather_types();
-    if choices == (0, 0, 0) {
+    if with(|c| *c.types.get_or_insert_with(crate::settings::weather_types)) == Types::default() {
         return;
     }
     unsafe {
@@ -422,38 +504,26 @@ pub(super) unsafe fn remap_types(t: &At) {
             return;
         }
         let Some(looks) = crate::sky::current_looks(t.base) else { return };
-        let day = t.days_since_year(&clk, 1970);
-        let rank = (get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx))) as i32;
-        for (slot, (ty, look)) in looks.into_iter().enumerate() {
-            if ty < 0 {
-                continue;
+        with(|c| {
+            for (slot, &(ty, _)) in looks.iter().enumerate() {
+                let to = shown_in(t, c, ty);
+                if to != ty {
+                    crate::sky::replace_current(t.base, slot, to as usize);
+                }
             }
-            let Some(name) = replacement(look, ty, day, rank, choices) else { continue };
-            if let Some(to) = crate::sky::base_type_named(t.base, name) {
-                crate::sky::replace_current(t.base, slot, to);
-                note_replaced(slot, ty, name);
-            }
-        }
-    }
-}
-
-/// Logs a replacement when it is new for its slot (not every frame).
-fn note_replaced(slot: usize, ty: i32, name: &'static str) {
-    static LAST: Mutex<[(i32, &str); 2]> = Mutex::new([(-1, ""), (-1, "")]);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last[slot] != (ty, name) {
-        last[slot] = (ty, name);
-        tracing::info!("weather: type #{ty} shown as {name} (menu)");
+            c.drawn.retain(|d| looks.iter().any(|l| l.0 == d.0));
+        });
     }
 }
 
 /// Whether the hurricane day `day` (days since 1970) in season `rank` has a
 /// hurricane, and from which hour to which.
-fn hurricane_window(day: i32, rank: i32) -> Option<std::ops::Range<i32>> {
+fn hurricane_window(day: i32, rank: i32, how: Hurricanes) -> Option<std::ops::Range<i32>> {
     // In 1000: September and October (6) most, July and August (5) less.
-    let per_mille = match rank {
-        6 => 120,
-        5 => 50,
+    let per_mille = match (how, rank) {
+        (Hurricanes::Chance(n), _) => n as i32 * 10,
+        (Hurricanes::Rare, 6) => 120,
+        (Hurricanes::Rare, 5) => 50,
         _ => return None,
     };
     let mut x = (day as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -470,9 +540,10 @@ fn hurricane_window(day: i32, rank: i32) -> Option<std::ops::Range<i32>> {
 
 /// Brings a hurricane in on a hurricane day, and hands the weather back after.
 unsafe fn hurricanes(t: &At, now: &Now) {
-    let on = crate::settings::hurricanes();
+    let how = crate::settings::hurricanes();
+    let on = how != Hurricanes::Off;
     let day = unsafe { t.days_since_year(&now.clk, 1970) };
-    let window = hurricane_window(day, now.cur_rank);
+    let window = hurricane_window(day, now.cur_rank, how);
     let hour = now.clk.hour;
     let mut release = false;
     let mut start: Option<i32> = None;
@@ -530,40 +601,65 @@ mod tests {
 
     #[test]
     fn weather_types_follow_the_choices() {
-        let none = (0, 0, 0);
-        assert_eq!(replacement(Look::Fog, 30, 100, 1, none), None);
-        assert_eq!(replacement(Look::Fog, 30, 100, 1, (2, 0, 0)), Some("clear"));
-        assert_eq!(replacement(Look::Clouds, 31, 100, 1, (0, 2, 0)), Some("clear"));
-        assert_eq!(replacement(Look::Wet, 32, 100, 5, (2, 2, 2)), None, "rain stays rain");
-        // All day rain: only in the wet season, dry and cloudy spells alike.
-        assert_eq!(replacement(Look::Dry, 33, 100, 5, (0, 0, 2)), Some("shower"));
-        assert_eq!(replacement(Look::Clouds, 34, 100, 6, (0, 0, 2)), Some("shower"));
-        assert_eq!(replacement(Look::Fog, 35, 100, 6, (2, 0, 2)), Some("shower"));
-        assert_eq!(replacement(Look::Dry, 33, 100, 1, (0, 0, 2)), None, "not in the dry season");
-        assert_eq!(replacement(Look::Other, 36, 100, 5, (0, 0, 2)), Some("shower"), "unknown kinds rain too");
-        assert_eq!(replacement(Look::Other, 36, 100, 1, (2, 2, 2)), None, "unknown kinds are left otherwise");
-        assert_eq!(replacement(Look::Hurricane, 37, 100, 6, (2, 2, 2)), None, "the game's hurricanes stay");
-        // Less / more: about half, the same all day.
-        let kept = (0..2000).filter(|&d| replacement(Look::Fog, 30, d, 1, (1, 0, 0)).is_none()).count();
-        assert!((800..1200).contains(&kept), "{kept}");
-        for d in 0..50 {
-            assert_eq!(replacement(Look::Fog, 30, d, 1, (1, 0, 0)), replacement(Look::Fog, 30, d, 1, (1, 0, 0)));
+        use Look::*;
+        let vanilla = Types::default();
+        let all = [Fog, Clouds, Dry, Wet, Storm, Hurricane, Other];
+        for look in all {
+            for (d, rank) in (0..200).flat_map(|d| (0..8).map(move |r| (d, r))) {
+                assert_eq!(replacement(look, 30, d, rank, vanilla), None);
+            }
         }
+        let none = Types { fog: Some(0), clouds: Some(0), rain: Some(0), storms: Some(0), ..vanilla };
+        for look in [Fog, Clouds, Wet, Storm] {
+            assert_eq!(replacement(look, 30, 100, 1, none), Some(Dry));
+        }
+        assert_eq!((replacement(Dry, 30, 1, 1, none), replacement(Other, 30, 1, 1, none)), (None, None));
+        // All day rain: only in the wet season, dry and cloudy spells alike.
+        let wet = Types { wet: 2, ..vanilla };
+        for look in [Dry, Clouds, Fog, Other] {
+            assert_eq!(replacement(look, 33, 100, 5, wet), Some(Wet));
+            assert_eq!(replacement(look, 33, 100, 1, wet), None, "not in the dry season");
+        }
+        assert_eq!((replacement(Wet, 33, 100, 5, wet), replacement(Storm, 33, 100, 5, wet)), (None, None));
+        assert_eq!(replacement(Dry, 33, 100, 5, Types { rain: Some(0), ..wet }), None, "no rain means none");
+        // What is on the screen over many days, for every look of the schedule's.
+        let seen = |look: Look, c: Types, what: Look| {
+            (0..20_000).filter(|&d| replacement(look, 30 + d % 7, d / 7, 1, c).unwrap_or(look) == what).count() as f32 / 200.0
+        };
+        for look in [Fog, Clouds, Dry, Wet, Storm, Other] {
+            for n in [10u32, 25, 50, 75, 100] {
+                let got = seen(look, Types { storms: Some(n), ..vanilla }, Storm);
+                assert!((got - n as f32).abs() < 2.0, "{look:?} {n}: {got}");
+            }
+            let mix = Types { rain: Some(25), fog: Some(50), ..vanilla };
+            assert!((seen(look, mix, Wet) - 25.0).abs() < 2.0 && (seen(look, mix, Fog) - 50.0).abs() < 2.0);
+            // More than 100 in all: shared out.
+            let much = Types { rain: Some(100), storms: Some(100), ..vanilla };
+            assert!((seen(look, much, Wet) - 50.0).abs() < 2.0 && (seen(look, much, Storm) - 50.0).abs() < 2.0);
+        }
+        assert_eq!(seen(Hurricane, Types { rain: Some(100), ..vanilla }, Hurricane), 100.0, "the game's hurricanes stay");
+        let less = seen(Fog, Types { less_fog: true, ..vanilla }, Fog);
+        assert!((40.0..60.0).contains(&less), "{less}");
     }
 
     #[test]
     fn hurricanes_are_rare_and_only_in_the_wet_season() {
         for rank in [0, 1, 2, 3, 4, 7] {
-            assert!((0..3650).all(|d| hurricane_window(d, rank).is_none()));
+            assert!((0..3650).all(|d| hurricane_window(d, rank, Hurricanes::Rare).is_none()));
         }
-        let sept = (0..10_000).filter(|&d| hurricane_window(d, 6).is_some()).count();
-        let summer = (0..10_000).filter(|&d| hurricane_window(d, 5).is_some()).count();
+        let sept = (0..10_000).filter(|&d| hurricane_window(d, 6, Hurricanes::Rare).is_some()).count();
+        let summer = (0..10_000).filter(|&d| hurricane_window(d, 5, Hurricanes::Rare).is_some()).count();
         assert!((900..1500).contains(&sept), "{sept}");
         assert!((300..700).contains(&summer), "{summer}");
+        for rank in 0..8 {
+            let n = |how| (0..10_000).filter(|&d| hurricane_window(d, rank, how).is_some()).count();
+            assert_eq!((n(Hurricanes::Off), n(Hurricanes::Chance(100))), (0, 10_000));
+            assert!((2300..2700).contains(&n(Hurricanes::Chance(25))));
+        }
         for d in 0..10_000 {
-            if let Some(w) = hurricane_window(d, 6) {
+            if let Some(w) = hurricane_window(d, 6, Hurricanes::Rare) {
                 assert!(w.start >= 10 && w.end <= 22 && w.end - w.start >= 4, "{w:?}");
-                assert_eq!(hurricane_window(d, 6), Some(w), "the same day, the same hurricane");
+                assert_eq!(hurricane_window(d, 6, Hurricanes::Rare), Some(w), "the same day, the same hurricane");
             }
         }
     }

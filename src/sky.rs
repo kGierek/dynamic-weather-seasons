@@ -214,6 +214,8 @@ pub(crate) enum Look {
     /// Sun, clear sky, light clouds.
     Dry,
     Wet,
+    /// Thunder.
+    Storm,
     /// The game's own hurricane: left as it is.
     Hurricane,
     Other,
@@ -240,9 +242,40 @@ fn look_of_kind(kind: u32) -> Look {
         m
     });
     if rainy_base(kind).is_some() {
-        return Look::Wet;
+        let storm = ["thunder", "thunderstorm", "thunder_storm", "thunderlightning", "tropicalstorm"];
+        return if storm.iter().any(|n| joaat(n) == kind) { Look::Storm } else { Look::Wet };
     }
     looks.get(&kind).copied().unwrap_or(Look::Other)
+}
+
+/// The look of weather type `idx`.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn look_of(base: usize, idx: i32) -> Option<Look> {
+    let types = unsafe { Types::now(base) }?;
+    let i = usize::try_from(idx).ok().filter(|&i| i < types.count)?;
+    Some(look_of_kind(unsafe { types.kind(i) }))
+}
+
+/// The type to show for `look`: a base type, as a script would choose, else the
+/// first of that kind in the cycle.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn type_for(base: usize, look: Look) -> Option<usize> {
+    let names: &[&str] = match look {
+        Look::Storm => &["thunderstorm", "thunderlightning"],
+        Look::Wet => &["shower", "rain"],
+        Look::Fog => &["fog", "foggy", "misty", "mist"],
+        Look::Clouds => &["overcast", "cloudy", "clouds", "overcast_light"],
+        _ => &["clear", "sunny", "extrasunny"],
+    };
+    let types = unsafe { Types::now(base) }?;
+    let find = |range: std::ops::Range<usize>| {
+        names.iter().find_map(|n| range.clone().find(|&i| unsafe { types.kind(i) } == joaat(n)))
+    };
+    find(0..FIRST_CYCLE_TYPE.min(types.count)).or_else(|| find(FIRST_CYCLE_TYPE..types.count))
 }
 
 /// The two weathers on now (where the weather comes from and goes to) and
@@ -298,7 +331,7 @@ pub(crate) unsafe fn kinds_to_preview(base: usize) -> Vec<(usize, u32, Option<&'
             Look::Dry => 0,
             Look::Clouds => 1,
             Look::Fog => 2,
-            Look::Wet => 3,
+            Look::Wet | Look::Storm => 3,
             Look::Hurricane => 4,
             Look::Other => 5,
         };
@@ -494,7 +527,10 @@ mod tests {
         assert_eq!(look_of_kind(joaat("misty")), Look::Fog);
         assert_eq!(look_of_kind(joaat("overcastdark")), Look::Clouds);
         assert_eq!(look_of_kind(joaat("extrasunny")), Look::Dry);
-        assert_eq!(look_of_kind(joaat("thunder")), Look::Wet);
+        assert_eq!(look_of_kind(joaat("thunder")), Look::Storm);
+        assert_eq!(look_of_kind(0x606D_FA69), Look::Storm);
+        assert_eq!(look_of_kind(joaat("shower")), Look::Wet);
+        assert_eq!(look_of_kind(joaat("heavyrain")), Look::Wet);
         assert_eq!(look_of_kind(joaat("hurricane")), Look::Hurricane);
         assert_eq!(look_of_kind(0xD978_B73F), Look::Dry);
         assert_eq!(name_of_hash(0xE772_2212), Some("Fair"));
