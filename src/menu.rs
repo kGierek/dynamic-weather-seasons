@@ -61,6 +61,8 @@ const PARTS: [(&str, &[Row]); 4] = [
     ("Seasons", &[
         Row::Choice(s::MODE),
         Row::Choice(s::DAYS),
+        Row::Choice(s::AFTER),
+        Row::Choice(s::QUICK),
         Row::Choice(s::CHANCE),
         Row::Open(Page::Seasons),
         Row::Shuffle,
@@ -88,7 +90,7 @@ const MENU_ROWS: [Row; 8] =
 const ROW: f32 = 0.028;
 const HEADING: f32 = 0.026;
 /// The list's height on every page, so nothing jumps: the main page's.
-const BODY: f32 = ROW * 12.0 + HEADING * 4.0;
+const BODY: f32 = ROW * 14.0 + HEADING * 4.0;
 /// Rows on screen at once where there are no headings; a longer list scrolls.
 const VISIBLE: usize = (BODY / ROW) as usize;
 
@@ -202,6 +204,7 @@ impl Menu {
             }
             Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
                 Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {}
+                Row::Choice(s::QUICK) if settings::keep_season() => {}
                 Row::Choice(i) => {
                     settings::step(i, by);
                     self.dirty = true;
@@ -292,6 +295,7 @@ impl Menu {
             Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {
                 all(CHOICES[s::RAIN_WHERE].label, "-".into(), "Give Rain a % first.", false)
             }
+            Row::Choice(s::QUICK) if settings::keep_season() => all(CHOICES[s::QUICK].label, "-".into(), "Not needed: the season just goes on.", false),
             Row::Choice(i) => {
                 let c = &CHOICES[i];
                 let v = settings::value(i);
@@ -676,7 +680,7 @@ mod tests {
         // Season length, then the seasons page.
         press(&[VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::season_days(), Some(3));
-        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
         assert_eq!(settings::season_shuffles(), 1);
         press(&[VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::seasons_allowed(), !0b10_1000, "Spring 2 and Summer 2 off");
@@ -688,7 +692,7 @@ mod tests {
         press(&[VK_UP, VK_UP, VK_DELETE]);
         press(&[VK_BACK]);
         assert!(shot("back").contains("6 of 8 on"));
-        assert_eq!(MENU.lock().unwrap().sel, 3, "back where it was left");
+        assert_eq!(MENU.lock().unwrap().sel, 5, "back where it was left");
         // The preview, with more kinds than fit.
         let names = ["Clear", "Extra sunny", "Fair", "Partly cloudy", "Pastel sky", "Scattered clouds", "Sunny", "Cloudy", "Light overcast",
             "Overcast", "Fog", "Mist", "Drizzle", "Heavy rain", "Rain", "Shower", "Thunder", "Thunderstorm", "Tropical storm", "Hurricane"];
@@ -698,7 +702,7 @@ mod tests {
         // With the pad: up three times round the end, open, down to Rain (held).
         let t0 = Instant::now();
         let pad_press = |bits: u32, ms: u64| MENU.lock().unwrap().pad(bits, bits, t0 + Duration::from_millis(ms));
-        MENU.lock().unwrap().sel = 6;
+        MENU.lock().unwrap().sel = 8;
         press(&[VK_RETURN, VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::value(s::RAIN_WHERE), 0);
         assert!(shot("chances0").contains("< - >"));
@@ -709,7 +713,7 @@ mod tests {
         assert!(shot("chances").contains("Thunderstorms"));
         press(&[VK_BACK]);
         assert!(shot("main2").contains("2 set"));
-        MENU.lock().unwrap().sel = 8;
+        MENU.lock().unwrap().sel = 10;
         pad_press(pad::A, 0);
         pad_press(pad::DOWN, 10);
         for ms in (50..1700).step_by(37) {
@@ -734,10 +738,10 @@ mod tests {
         // Vanilla does not shuffle; the rain fix is VODKA's.
         press(&[F12]);
         MENU.lock().unwrap().sel = 0;
-        press(&[VK_LEFT, VK_UP, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
+        press(&[VK_LEFT, VK_UP, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
         assert_eq!((settings::weather_seasons(), settings::season_shuffles()), (Some(1), 2));
         assert!(shot("vanilla").contains("Season mode is off"));
-        MENU.lock().unwrap().sel = 7;
+        MENU.lock().unwrap().sel = 9;
         press(&[VK_RIGHT, VK_DELETE]);
         assert!(settings::rain_fix());
         // The menu's own page: keys, size and place.
@@ -772,6 +776,9 @@ mod tests {
         settings::step(s::RAIN, 1);
         for code in 0..lang::CODES.len() {
             lang::MISSING.lock().unwrap().clear();
+            // Nothing of the main page, which does not scroll, runs into the help below it.
+            let rows: usize = PARTS.iter().map(|p| p.1.len()).sum();
+            assert!(rows as f32 * ROW + PARTS.len() as f32 * HEADING <= BODY + 1e-4, "{rows} rows");
             for page in [Page::Main, Page::Seasons, Page::Preview, Page::Chances, Page::Menu] {
                 let n = { let mut m = MENU.lock().unwrap(); m.page = page; m.rows().len() };
                 for sel in 0..n {
@@ -799,7 +806,7 @@ mod tests {
         settings::step(s::RAIN, -1);
         MENU.lock().unwrap().page = Page::Menu;
         press(&[VK_BACK]);
-        MENU.lock().unwrap().sel = 9;
+        MENU.lock().unwrap().sel = 11;
         press(&[VK_LEFT, VK_LEFT]);
         assert_eq!(settings::day_night_length(), (0.5, 1.0));
         shot("half");

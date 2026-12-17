@@ -10,6 +10,7 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 - **Weather chances:** set how often it rains, storms, or is foggy or cloudy, from 0% to 100%; the rain chance can apply all year or only in the rainy seasons
 - **Hurricanes:** off, rare, or a daily chance up to 100%
 - **Unseen season changes:** a new season is drawn at 06:00 and waits until you are inside a building, asleep, loading a save, or until late at night, so you don't see the light jump
+- **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save) and whether the weather changes within seconds after a load instead of a minute
 - **Rain length:** up to 3 times longer
 - **Weather preview:** pick a weather type and see it right away
 - **Day and night length:** 50% to 400%, set separately
@@ -35,7 +36,7 @@ Made for every layer that runs ViceHook: **VODKA, larp, VIctory, darner** and th
 
 PlayStation controllers may not open the menu on every layer. The keyboard always works.
 
-To remove it, delete `DynamicWeatherSeasons.asi`, `.ini` and `.log`. It does not write to your saves.
+To remove it, delete `DynamicWeatherSeasons.asi`, `.ini`, `.season` and `.log`. It does not write to your saves.
 
 ## Settings
 

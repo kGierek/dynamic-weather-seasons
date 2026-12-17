@@ -44,8 +44,11 @@ pub(crate) const COLOURS: usize = 14;
 pub(crate) const RAIN: usize = 15;
 pub(crate) const STORMS: usize = 16;
 pub(crate) const LANGUAGE: usize = 17;
+/// When a new season is drawn out of turn; when one comes in fast.
+pub(crate) const AFTER: usize = 18;
+pub(crate) const QUICK: usize = 19;
 
-pub(crate) const CHOICES: [Choice; 18] = [
+pub(crate) const CHOICES: [Choice; 20] = [
     choice("season_mode", "Season mode", &["off", "florida overhaul", "random jumps"], 1,
         "Florida: month to month. Random: any. Off: no changes."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
@@ -70,6 +73,8 @@ pub(crate) const CHOICES: [Choice; 18] = [
     choice("rain", "Rain", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
     choice("storms", "Thunderstorms", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
     choice("menu_language", "Language", crate::lang::CODES, 0, "The menu's language. Auto: as Windows."),
+    choice("new_season_after", "New season after", &["restart", "every load", "its days only"], 2, "Its days only: the season lasts through restarts and loads."),
+    choice("quick_change_after_load", "Quick change after loading", SWITCH, 1, "The weather is there in seconds, so you don't watch it change for a minute."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -165,6 +170,21 @@ pub(crate) fn hurricanes() -> Hurricanes {
         1 => Hurricanes::Rare,
         v => Hurricanes::Chance([10, 25, 50, 75, 100][usize::from(v - 2).min(4)]),
     }
+}
+
+/// The season of the last session goes on.
+pub(crate) fn keep_season() -> bool {
+    value(AFTER) == 2
+}
+
+/// Each load draws a new season.
+pub(crate) fn season_by_load() -> bool {
+    value(AFTER) == 1
+}
+
+/// Whether a season comes in fast after a load.
+pub(crate) fn quick_after_load() -> bool {
+    keep_season() || value(QUICK) != 0
 }
 
 pub(crate) fn rain_fix() -> bool {

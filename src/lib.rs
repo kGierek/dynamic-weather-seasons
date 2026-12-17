@@ -62,6 +62,7 @@ fn start(api: &vh::Api) {
             let _ = tracing_subscriber::fmt().with_writer(Mutex::new(file)).with_ansi(false).with_target(false).try_init();
         }
         settings::load(dir.join(format!("{NAME}.ini")));
+        weather::keep_season_in(dir.join(format!("{NAME}.season")));
     }
     let v = api.hook_version();
     tracing::info!("{NAME} {} on ViceHook {}.{}.{}", env!("CARGO_PKG_VERSION"), v >> 16 & 255, v >> 8 & 255, v & 255);
