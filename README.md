@@ -5,17 +5,19 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 
 ## Features
 
-- **Season modes:** Florida Overhaul (drifts between neighbouring seasons), random jumps, or off
+- **Season modes:** Vanilla seasons (as the game has them), Florida Overhaul (seasons one after another, and every season can rain), or Random seasons
+- **Florida Overhaul weather:** rain and storms in the dry seasons too, least in winter, with a 48-hour pause after winter rain; set how much with *Dry season rain*
 - **Season chances:** 8 seasons, each on, off or with its own chance from 10% to 100%, plus how long seasons last
 - **Weather chances:** set how often it rains, storms, or is foggy or cloudy, from 0% to 100%; the rain chance can apply all year or only in the rainy seasons
-- **Hurricanes:** off, rare, or a daily chance up to 100%
-- **Unseen season changes:** a new season is drawn at 06:00 and waits until you are inside a building, asleep, loading a save, or until late at night, so you don't see the light jump
-- **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save) and whether the weather changes within seconds after a load instead of a minute
+- **Hurricanes:** off, rare (the default), or a daily chance up to 100%
+- **Unseen season changes:** a new season is drawn at 06:00 and only comes in the dark of the night (22:00 to 04:50), behind the black screen as you wake from a sleep through the night, or behind a loading screen, so you don't see the light jump
+- **Shuffle:** a new season at once from the menu, with another day's weather
+- **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save)
 - **Rain length:** up to 3 times longer
 - **Weather preview:** pick a weather type and see it right away
 - **Day and night length:** 50% to 400%, set separately
 - **Rain Fix built in:** works with your launcher's own Rain Fix on or off
-- **Menu for keyboard and controller:** 5 colour themes, adjustable size, position and background
+- **Menu for keyboard and controller:** 5 colour themes, adjustable size, position and background, and a clock (in game, real time, or both)
 - **16 languages:** English, French, German, Spanish, Portuguese (Brazil), Italian, Polish, Czech, Hungarian, Ukrainian, Russian, Turkish, Arabic, Chinese, Japanese and Korean
 
 ## Install
@@ -42,6 +44,9 @@ To remove it, delete `DynamicWeatherSeasons.asi`, `.ini`, `.season` and `.log`. 
 
 The menu saves to `DynamicWeatherSeasons.ini`, next to the mod. To use another key or pad
 combination, close the game and edit `menu_key` and `menu_pad`. The names are listed at the top of the file.
+
+`sleep_delay_seconds` (default `3.94`) is how long after the clock jumps in a sleep the new season
+and weather come in, to land on the dark moment as you wake. Change it if you see the change happen.
 
 ## Translations
 

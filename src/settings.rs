@@ -2,7 +2,7 @@
 //! weather code on the title's own threads, kept in `DynamicWeatherSeasons.ini`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI8, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI8, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) struct Choice {
@@ -44,20 +44,23 @@ pub(crate) const COLOURS: usize = 14;
 pub(crate) const RAIN: usize = 15;
 pub(crate) const STORMS: usize = 16;
 pub(crate) const LANGUAGE: usize = 17;
-/// When a new season is drawn out of turn; when one comes in fast.
+/// When a new season is drawn out of turn.
 pub(crate) const AFTER: usize = 18;
-pub(crate) const QUICK: usize = 19;
+/// The clock under the menu's title: off, in game, real, both.
+pub(crate) const CLOCK: usize = 19;
+/// Florida overhaul: how much the dry seasons rain, against the mod's own.
+pub(crate) const DRY_RAIN: usize = 20;
 
-pub(crate) const CHOICES: [Choice; 20] = [
-    choice("season_mode", "Season mode", &["off", "florida overhaul", "random jumps"], 1,
-        "Florida: month to month. Random: any. Off: no changes."),
+pub(crate) const CHOICES: [Choice; 21] = [
+    choice("season_mode", "Season mode", &["vanilla seasons", "florida overhaul", "random seasons"], 1,
+        "Vanilla: as the game. Florida: one after another, any weather, rain rarer in winter. Random: any season."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
         "In-game days each season lasts. Drawn at 06:00."),
     choice("rain_chance", "Rainy season chance",
         &["default", "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 0,
         "The chance that a new season is Summer 2 or Autumn 1."),
     choice("rain_length", "Rain length", &["x1", "x1.5", "x2", "x3"], 0, "Once rain comes, it lasts this many times longer."),
-    choice("hurricanes", "Hurricanes", &["off", "rare", "10%", "25%", "50%", "75%", "100%"], 0,
+    choice("hurricanes", "Hurricanes", &["off", "rare", "10%", "25%", "50%", "75%", "100%"], 1,
         "Rare: Summer 2 and Autumn 1. %: chance a day, any season."),
     choice("fog", "Fog", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
     choice("clouds", "Cloudy", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
@@ -74,7 +77,9 @@ pub(crate) const CHOICES: [Choice; 20] = [
     choice("storms", "Thunderstorms", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
     choice("menu_language", "Language", crate::lang::CODES, 0, "The menu's language. Auto: as Windows."),
     choice("new_season_after", "New season after", &["restart", "every load", "its days only"], 2, "Its days only: the season lasts through restarts and loads."),
-    choice("quick_change_after_load", "Quick change after loading", SWITCH, 1, "The weather is there in seconds, so you don't watch it change for a minute."),
+    choice("menu_clock", "Clock", &["off", "game", "real life", "both"], 1, "Time under the menu's title: in game, on your PC, or both."),
+    choice("dry_season_rain", "Dry season rain", &["0%", "50%", "100%", "150%", "200%", "300%"], 2,
+        "Florida overhaul: rain outside the rainy seasons. 100%: winter 5%, spring 7-10%, summer 15% of the time."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -97,6 +102,16 @@ static NEXT_SEASON: AtomicI8 = AtomicI8::new(-1);
 static PREVIEW: AtomicU64 = AtomicU64::new(0);
 static KINDS: Mutex<Vec<(u32, Option<&'static str>)>> = Mutex::new(Vec::new());
 static WORLD: Mutex<String> = Mutex::new(String::new());
+/// After a sleep through the night, how long after the clock jumps the season
+/// and the new weather show (the dark moment as he wakes), in ms. In the ini as
+/// `sleep_delay_seconds`.
+pub(crate) const SLEEP_DELAY_DEFAULT_MS: u32 = 3940;
+pub(crate) const SLEEP_DELAY_MAX_MS: u32 = 20_000;
+static SLEEP_DELAY_MS: AtomicU32 = AtomicU32::new(SLEEP_DELAY_DEFAULT_MS);
+
+pub(crate) fn sleep_delay_ms() -> u32 {
+    SLEEP_DELAY_MS.load(Relaxed)
+}
 
 pub(crate) fn value(i: usize) -> u8 {
     VALUES[i].load(Relaxed)
@@ -113,6 +128,7 @@ pub(crate) fn reset() {
         to_default(i);
     });
     SEASONS.iter().for_each(|s| s.store(0, Relaxed));
+    SLEEP_DELAY_MS.store(SLEEP_DELAY_DEFAULT_MS, Relaxed);
     set_preview_kind(None);
     let (key, pad) = crate::inputs::defaults();
     crate::inputs::set_key(key);
@@ -182,11 +198,6 @@ pub(crate) fn season_by_load() -> bool {
     value(AFTER) == 1
 }
 
-/// Whether a season comes in fast after a load.
-pub(crate) fn quick_after_load() -> bool {
-    keep_season() || value(QUICK) != 0
-}
-
 pub(crate) fn rain_fix() -> bool {
     value(RAIN_FIX) == 1
 }
@@ -204,6 +215,12 @@ pub(crate) struct Types {
     pub less_clouds: bool,
     /// `rain` is for the wet season only.
     pub rain_wet_season: bool,
+    /// Florida overhaul: every season can rain and storm (`florida_shares`),
+    /// where the menu leaves rain or storms at the game's.
+    pub florida: bool,
+    /// Florida overhaul: the dry seasons' rain in percent of the mod's own
+    /// (`None`: 100%).
+    pub dry_rain: Option<u32>,
 }
 
 pub(crate) fn weather_types() -> Types {
@@ -217,6 +234,8 @@ pub(crate) fn weather_types() -> Types {
         less_clouds: value(CLOUDS) == 1,
         // Without a share for rain it says nothing.
         rain_wet_season: value(RAIN_WHERE) == 1 && share(RAIN).is_some(),
+        florida: value(MODE) == 1,
+        dry_rain: share(DRY_RAIN).filter(|&p| p != 100),
     }
 }
 
@@ -331,6 +350,7 @@ fn text() -> String {
     for rank in 0..8 {
         out.push_str(&format!("{} = {}\r\n", season_key(rank), SEASON_CHANCES[usize::from(season(rank as u8))]));
     }
+    out.push_str(&format!("sleep_delay_seconds = {:.2}\r\n", f64::from(sleep_delay_ms()) / 1000.0));
     out
 }
 
@@ -342,6 +362,7 @@ fn season_key(rank: usize) -> String {
 /// Takes over what `text` chooses; anything unknown is left at its default.
 fn read(text: &str) {
     SEASONS.iter().for_each(|s| s.store(0, Relaxed));
+    SLEEP_DELAY_MS.store(SLEEP_DELAY_DEFAULT_MS, Relaxed);
     for line in text.lines().map(str::trim).filter(|l| !l.starts_with([';', '#'])) {
         let Some((key, val)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
         if key == "menu_key" || key == "menu_pad" {
@@ -352,14 +373,24 @@ fn read(text: &str) {
         } else if let Some(i) = CHOICES.iter().position(|c| c.key == key) {
             // As versions before 0.4 wrote them.
             let val = match (i, val) {
+                // As versions before 0.6 named the season modes.
+                (MODE, "off" | "vanilla") => "vanilla seasons",
+                (MODE, "random jumps") => "random seasons",
                 (FOG | CLOUDS, "none") => "0%",
                 (HURRICANES, "on") => "rare",
-                (MODE, "vanilla") => "off",
                 (_, "vanilla" | "normal") => "default",
                 _ => val,
             };
             if let Some(v) = CHOICES[i].choices.iter().position(|&c| c == val) {
                 VALUES[i].store(v as u8, Relaxed);
+            }
+        } else if key == "sleep_delay_seconds" {
+            match val.parse::<f64>() {
+                Ok(s) if s.is_finite() => {
+                    let ms = (s * 1000.0).round().clamp(0.0, f64::from(SLEEP_DELAY_MAX_MS));
+                    SLEEP_DELAY_MS.store(ms as u32, Relaxed);
+                }
+                _ => tracing::warn!("settings: {key} = {val} is not a number of seconds; kept the default"),
             }
         } else if let Some(rank) = (0..8).find(|&r| season_key(r) == key)
             && let Some(v) = SEASON_CHANCES.iter().position(|&c| c == val)
@@ -429,20 +460,26 @@ mod tests {
         assert!(text().contains("menu_key = k\r\nmenu_pad = lt + Square\r\n"));
         read("menu_key = nonsense\r\nday_length = 50%\r\n");
         assert_eq!((crate::inputs::key().1, day_night_length()), (0x4B, (0.5, 1.0)));
-        assert_eq!((hurricanes(), weather_types()), (Hurricanes::Off, Types::default()));
+        // The Florida overhaul (the default mode) says so in the weather types.
+        let fl = |t: Types| Types { florida: value(MODE) == 1, ..t };
+        assert_eq!((hurricanes(), weather_types()), (Hurricanes::Rare, fl(Types::default())));
         read("hurricanes = on\r\nfog = none\r\nclouds = less\r\nrain = 25%\r\n");
         assert_eq!(hurricanes(), Hurricanes::Rare);
-        assert_eq!(weather_types(), Types { fog: Some(0), less_clouds: true, rain: Some(25), ..Types::default() });
+        assert_eq!(weather_types(), fl(Types { fog: Some(0), less_clouds: true, rain: Some(25), ..Types::default() }));
         assert!(text().contains("\r\nfog = 0%\r\n"));
         read("season_mode = vanilla\r\nwet_season_rain = all day\r\nrain_where = rainy seasons only\r\nrain_chance = normal\r\n");
         assert_eq!((value(MODE), value(RAIN_WHERE), weather_types()), (0, 1, Types { fog: Some(0), less_clouds: true, rain: Some(25), rain_wet_season: true, ..Types::default() }));
         read("rain = default\r\n");
         assert!(!weather_types().rain_wet_season);
         read("rain_where = all seasons\r\n");
-        assert!(text().contains("season_mode = off\r\n") && text().contains("rain_chance = default\r\n") && !text().contains("vanilla"));
+        assert!(text().contains("season_mode = vanilla seasons\r\n") && text().contains("rain_chance = default\r\n") && !text().contains("= normal"));
+        read("season_mode = random jumps\r\n");
+        assert!(text().contains("season_mode = random seasons\r\n"));
+        read("season_mode = off\r\n");
+        assert_eq!(value(MODE), 0);
         read("hurricanes = 100%\r\nfog = 100%\r\nclouds = vanilla\r\nrain = vanilla\r\nstorms = 0%\r\n");
         assert_eq!(hurricanes(), Hurricanes::Chance(100));
-        assert_eq!(weather_types(), Types { fog: Some(100), storms: Some(0), ..Types::default() });
+        assert_eq!(weather_types(), fl(Types { fog: Some(100), storms: Some(0), ..Types::default() }));
         reset();
         let all_off: String = (0..8).map(|r| format!("{} = off\n", season_key(r))).collect();
         read(&all_off);
@@ -450,5 +487,15 @@ mod tests {
         for (i, c) in CHOICES.iter().enumerate() {
             assert!(usize::from(c.default) < c.choices.len() && usize::from(value(i)) < c.choices.len());
         }
+        // The sleep delay (seconds in the file).
+        read("sleep_delay_seconds = 2.75\r\n");
+        assert_eq!(sleep_delay_ms(), 2750);
+        assert!(text().contains("sleep_delay_seconds = 2.75\r\n"));
+        read("sleep_delay_seconds = 99\r\n");
+        assert_eq!(sleep_delay_ms(), SLEEP_DELAY_MAX_MS);
+        read("sleep_delay_seconds = soon\r\n");
+        assert_eq!(sleep_delay_ms(), SLEEP_DELAY_DEFAULT_MS);
+        read("");
+        assert_eq!(sleep_delay_ms(), SLEEP_DELAY_DEFAULT_MS);
     }
 }

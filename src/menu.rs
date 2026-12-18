@@ -62,7 +62,6 @@ const PARTS: [(&str, &[Row]); 4] = [
         Row::Choice(s::MODE),
         Row::Choice(s::DAYS),
         Row::Choice(s::AFTER),
-        Row::Choice(s::QUICK),
         Row::Choice(s::CHANCE),
         Row::Open(Page::Seasons),
         Row::Shuffle,
@@ -76,16 +75,29 @@ const PARTS: [(&str, &[Row]); 4] = [
     ("Time", &[Row::Choice(s::DAY), Row::Choice(s::NIGHT)]),
     ("Menu", &[Row::Open(Page::Menu)]),
 ];
-const CHANCES: [Row; 6] = [
+const CHANCES: [Row; 7] = [
     Row::Choice(s::RAIN),
     Row::Choice(s::RAIN_WHERE),
+    Row::Choice(s::DRY_RAIN),
     Row::Choice(s::STORMS),
     Row::Choice(s::FOG),
     Row::Choice(s::CLOUDS),
     Row::Choice(s::HURRICANES),
 ];
-const MENU_ROWS: [Row; 8] =
-    [Row::Choice(s::LANGUAGE), Row::Choice(s::COLOURS), Row::Choice(s::SIZE), Row::Choice(s::PLACE), Row::Choice(s::OPACITY), Row::Key, Row::Pad, Row::Reset];
+const MENU_ROWS: [Row; 9] = [
+    Row::Choice(s::LANGUAGE),
+    Row::Choice(s::COLOURS),
+    Row::Choice(s::SIZE),
+    Row::Choice(s::PLACE),
+    Row::Choice(s::OPACITY),
+    Row::Choice(s::CLOCK),
+    Row::Key,
+    Row::Pad,
+    Row::Reset,
+];
+
+/// Shortest time between two Shuffles.
+const SHUFFLE_GAP: Duration = Duration::from_millis(1500);
 
 const ROW: f32 = 0.028;
 const HEADING: f32 = 0.026;
@@ -121,6 +133,8 @@ struct Menu {
     sure: bool,
     /// A pad direction held: since when it repeats.
     repeat: Option<(u32, Instant)>,
+    /// The last Shuffle: the next only after `SHUFFLE_GAP`.
+    shuffled: Option<Instant>,
 }
 
 static MENU: Mutex<Menu> = Mutex::new(Menu {
@@ -134,6 +148,7 @@ static MENU: Mutex<Menu> = Mutex::new(Menu {
     said: "",
     sure: false,
     repeat: None,
+    shuffled: None,
 });
 
 impl Menu {
@@ -204,7 +219,7 @@ impl Menu {
             }
             Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
                 Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {}
-                Row::Choice(s::QUICK) if settings::keep_season() => {}
+                Row::Choice(s::DRY_RAIN) if settings::value(s::MODE) != 1 || settings::value(s::RAIN) != 0 => {}
                 Row::Choice(i) => {
                     settings::step(i, by);
                     self.dirty = true;
@@ -222,7 +237,11 @@ impl Menu {
                 Row::Shuffle if what == Do::Ok => {
                     if settings::value(s::MODE) == 0 {
                         self.said = "Season mode is off: choose another one first.";
+                    } else if self.shuffled.is_some_and(|t| t.elapsed() < SHUFFLE_GAP) {
+                        // Each one switches the title's season tables: not many a second.
+                        self.said = "Wait a moment before the next shuffle.";
                     } else {
+                        self.shuffled = Some(Instant::now());
                         settings::shuffle();
                         self.said = "A new season is on its way.";
                     }
@@ -295,7 +314,12 @@ impl Menu {
             Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {
                 all(CHOICES[s::RAIN_WHERE].label, "-".into(), "Give Rain a % first.", false)
             }
-            Row::Choice(s::QUICK) if settings::keep_season() => all(CHOICES[s::QUICK].label, "-".into(), "Not needed: the season just goes on.", false),
+            Row::Choice(s::DRY_RAIN) if settings::value(s::MODE) != 1 => {
+                all(CHOICES[s::DRY_RAIN].label, "-".into(), "For the Florida overhaul season mode only.", false)
+            }
+            Row::Choice(s::DRY_RAIN) if settings::value(s::RAIN) != 0 => {
+                all(CHOICES[s::DRY_RAIN].label, "-".into(), "Rain has a % of its own: that goes.", false)
+            }
             Row::Choice(i) => {
                 let c = &CHOICES[i];
                 let v = settings::value(i);
@@ -414,6 +438,22 @@ fn now_lines() -> [String; 2] {
         .next()
         .and_then(|p| p.strip_prefix("Season: "))
         .map_or_else(String::new, |p| format!("{}: {}", tr("Season"), lang::season(p)));
+    // The clock (F10 > Menu settings): the in-game time ("Time: 01:30"), the PC's, or both.
+    let clock = settings::value(s::CLOCK);
+    if clock & 1 != 0
+        && let Some(time) = line.split(['\n']).flat_map(|l| l.split("   ")).find_map(|p| p.strip_prefix("Time: "))
+    {
+        season.push_str(&format!("   {}: {time}", tr("Time")));
+    }
+    if clock & 2 != 0 {
+        // SAFETY: fills the struct it is given.
+        let now = unsafe {
+            let mut st = std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+            st
+        };
+        season.push_str(&format!("   {}: {:02}:{:02}", tr("Real time"), now.wHour, now.wMinute));
+    }
     if let Some(next) = settings::next_season() {
         season.push_str(&format!("   {}", lang::fill("Next: {} (waits)", &[&lang::season(SEASONS[next])])));
     }
@@ -680,19 +720,23 @@ mod tests {
         // Season length, then the seasons page.
         press(&[VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::season_days(), Some(3));
-        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
         assert_eq!(settings::season_shuffles(), 1);
         press(&[VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::seasons_allowed(), !0b10_1000, "Spring 2 and Summer 2 off");
         press(&[VK_DOWN, VK_LEFT, VK_LEFT, VK_LEFT, VK_DOWN, VK_RIGHT, VK_DELETE]);
         assert_eq!(settings::season_shares()[6], Some(50));
         assert!(shot("seasons").contains("< on >"));
+        // A second shuffle so soon waits; after the gap it goes.
         press(&[VK_DOWN, VK_RETURN]);
+        assert_eq!(settings::season_shuffles(), 1);
+        MENU.lock().unwrap().shuffled = None;
+        press(&[VK_RETURN]);
         assert_eq!(settings::season_shuffles(), 2);
         press(&[VK_UP, VK_UP, VK_DELETE]);
         press(&[VK_BACK]);
         assert!(shot("back").contains("6 of 8 on"));
-        assert_eq!(MENU.lock().unwrap().sel, 5, "back where it was left");
+        assert_eq!(MENU.lock().unwrap().sel, 4, "back where it was left");
         // The preview, with more kinds than fit.
         let names = ["Clear", "Extra sunny", "Fair", "Partly cloudy", "Pastel sky", "Scattered clouds", "Sunny", "Cloudy", "Light overcast",
             "Overcast", "Fog", "Mist", "Drizzle", "Heavy rain", "Rain", "Shower", "Thunder", "Thunderstorm", "Tropical storm", "Hurricane"];
@@ -702,18 +746,23 @@ mod tests {
         // With the pad: up three times round the end, open, down to Rain (held).
         let t0 = Instant::now();
         let pad_press = |bits: u32, ms: u64| MENU.lock().unwrap().pad(bits, bits, t0 + Duration::from_millis(ms));
-        MENU.lock().unwrap().sel = 8;
+        MENU.lock().unwrap().sel = 7;
         press(&[VK_RETURN, VK_DOWN, VK_RIGHT]);
         assert_eq!(settings::value(s::RAIN_WHERE), 0);
         assert!(shot("chances0").contains("< - >"));
         press(&[VK_UP, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_DOWN, VK_RIGHT]);
         assert!(settings::weather_types().rain_wet_season && shot("chances1").contains("< rainy seasons only >"));
-        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_LEFT]);
+        // Dry season rain: Rain has a % of its own, so it does not move.
+        press(&[VK_DOWN, VK_RIGHT]);
+        assert_eq!(settings::value(s::DRY_RAIN), 2);
+        assert!(shot("chances_dry").contains("< - >"));
+        // Hurricanes from rare (the default): off, then round to 100%.
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_LEFT, VK_LEFT]);
         assert_eq!((settings::weather_types().rain, settings::hurricanes()), (Some(25), settings::Hurricanes::Chance(100)));
         assert!(shot("chances").contains("Thunderstorms"));
         press(&[VK_BACK]);
         assert!(shot("main2").contains("2 set"));
-        MENU.lock().unwrap().sel = 10;
+        MENU.lock().unwrap().sel = 9;
         pad_press(pad::A, 0);
         pad_press(pad::DOWN, 10);
         for ms in (50..1700).step_by(37) {
@@ -738,15 +787,15 @@ mod tests {
         // Vanilla does not shuffle; the rain fix is VODKA's.
         press(&[F12]);
         MENU.lock().unwrap().sel = 0;
-        press(&[VK_LEFT, VK_UP, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
+        press(&[VK_LEFT, VK_UP, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN]);
         assert_eq!((settings::weather_seasons(), settings::season_shuffles()), (Some(1), 2));
         assert!(shot("vanilla").contains("Season mode is off"));
-        MENU.lock().unwrap().sel = 9;
+        MENU.lock().unwrap().sel = 8;
         press(&[VK_RIGHT, VK_DELETE]);
         assert!(settings::rain_fix());
         // The menu's own page: keys, size and place.
-        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN]);
-        assert_eq!(MENU.lock().unwrap().rows()[5], Row::Key);
+        press(&[VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN]);
+        assert_eq!(MENU.lock().unwrap().rows()[6], Row::Key);
         press(&[VK_RIGHT, F12]);
         assert!(MENU.lock().unwrap().open, "F12 is not the key any more");
         assert!(shot("keys").contains("< F3 >"));
@@ -806,7 +855,7 @@ mod tests {
         settings::step(s::RAIN, -1);
         MENU.lock().unwrap().page = Page::Menu;
         press(&[VK_BACK]);
-        MENU.lock().unwrap().sel = 11;
+        MENU.lock().unwrap().sel = 10;
         press(&[VK_LEFT, VK_LEFT]);
         assert_eq!(settings::day_night_length(), (0.5, 1.0));
         shot("half");
@@ -819,7 +868,9 @@ mod tests {
         assert_eq!(settings::weather_seasons(), Some(1), "moving away takes the first press back");
         press(&[VK_RETURN]);
         assert_eq!((settings::weather_seasons(), settings::seasons_allowed(), settings::season_days()), (Some(2), 0xFF, Some(2)));
-        assert_eq!((settings::weather_types(), settings::hurricanes()), (settings::Types::default(), settings::Hurricanes::Off));
+        // After a reset: the Florida overhaul, its own weather in every season, rare hurricanes.
+        let florida = settings::Types { florida: true, ..settings::Types::default() };
+        assert_eq!((settings::weather_types(), settings::hurricanes()), (florida, settings::Hurricanes::Rare));
         press(&[VK_BACK]);
         set_problem(Some(Problem::Taken));
         assert!(shot("taken").contains("another weather fix"));

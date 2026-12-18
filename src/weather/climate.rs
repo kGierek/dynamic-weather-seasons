@@ -24,7 +24,7 @@
 use std::sync::Mutex;
 
 use super::{
-    At, DateTime, SeasonDayState, WeatherEvalOut, add_shifted_offset, clock_is_valid, get, get_active_preset_count,
+    At, DateTime, SeasonDayState, WeatherEvalOut, add_shifted_offset, clock_is_valid, get,
     get_f32_atomic, put, put_f32_atomic,
 };
 use crate::settings::{Hurricanes, Types};
@@ -78,6 +78,15 @@ struct Climate {
     drawn: Vec<(i32, i32, Option<Look>)>,
     /// Whether the menu has the list of kinds.
     listed: bool,
+    /// Florida overhaul, winter: the last in-game second (since 1970) a wet
+    /// weather was on; no new rain for `WINTER_DRY_SEC` after it.
+    last_winter_wet: Option<i64>,
+    /// A shuffle's move of the schedule by whole days, on top of the title's own
+    /// time offset (with the longer rain's; never in a save).
+    shuffle_days: i32,
+    /// A shuffle was just made: the title's offset put back to its own by the
+    /// season switch is expected, not a reason to drop the days.
+    shuffled: bool,
 }
 
 static CLIMATE: Mutex<Option<Climate>> = Mutex::new(None);
@@ -265,7 +274,8 @@ unsafe fn day_night(t: &At, now: &Now) {
     });
 }
 
-/// Holds the weather schedule back while it is wet (see the module's notes).
+/// Holds the weather schedule back while it is wet (see the module's notes),
+/// and moves it on by a shuffle's days: both on top of the title's own time offset.
 unsafe fn longer_rain(t: &At, now: &Now) {
     let g = &t.w.globals;
     let addr = t.g(g.time_offset);
@@ -282,33 +292,40 @@ unsafe fn longer_rain(t: &At, now: &Now) {
             if c.drift_sec > 0.0 {
                 tracing::debug!("weather: longer rain: the time offset was set elsewhere; starting over");
             }
+            if c.offset_mine.is_some() && c.shuffle_days != 0 && !c.shuffled {
+                tracing::info!("weather: shuffle: the time offset was set elsewhere; its {} day(s) dropped", c.shuffle_days);
+                c.shuffle_days = 0;
+                c.drawn.clear();
+            }
             c.own_offset = Some(cur);
             c.offset_mine = None;
             c.drift_sec = 0.0;
         }
+        c.shuffled = false;
         let step = c.last_clock.map_or(0, |last| unsafe { t.diff_seconds(&last, &now.clk) });
         c.last_clock = Some(now.clk);
-        if !(1..=MAX_STEP_SEC).contains(&step) || !now.quiet {
-            return;
-        }
-        let step = step as f32;
         let before = c.drift_sec;
-        if length > 1.0 && wet >= WET_FROM {
-            c.drift_sec = (c.drift_sec + step * (1.0 - 1.0 / length)).min(MAX_DRIFT_SEC);
-        } else if c.drift_sec > 0.0 && wet < WET_FROM {
-            c.drift_sec = (c.drift_sec - step * CATCH_UP).max(0.0);
-        }
-        if c.drift_sec == before {
-            return;
+        if (1..=MAX_STEP_SEC).contains(&step) && now.quiet {
+            let step = step as f32;
+            if length > 1.0 && wet >= WET_FROM {
+                c.drift_sec = (c.drift_sec + step * (1.0 - 1.0 / length)).min(MAX_DRIFT_SEC);
+            } else if c.drift_sec > 0.0 && wet < WET_FROM {
+                c.drift_sec = (c.drift_sec - step * CATCH_UP).max(0.0);
+            }
         }
         let own = c.own_offset.unwrap_or(cur);
-        let want = own - c.drift_sec / 86_400.0;
+        let want = own - c.drift_sec / 86_400.0 + c.shuffle_days as f32;
+        if want.to_bits() == cur.to_bits() {
+            return;
+        }
         unsafe { put_f32_atomic(addr, want) };
         c.offset_mine = Some(want);
-        if before == 0.0 {
-            tracing::info!(length, "weather: longer rain: holding the rain");
-        } else if c.drift_sec == 0.0 {
-            tracing::info!("weather: longer rain: the schedule has caught up");
+        if c.drift_sec != before {
+            if before == 0.0 {
+                tracing::info!(length, "weather: longer rain: holding the rain");
+            } else if c.drift_sec == 0.0 {
+                tracing::info!("weather: longer rain: the schedule has caught up");
+            }
         }
     });
 }
@@ -325,6 +342,7 @@ pub(super) unsafe fn before_save(t: &At) -> Option<f32> {
         if c.save_depth != 1 {
             return None;
         }
+        // The longer rain's and the shuffle's offset never go into a save: the title's own does.
         let mine = c.offset_mine?;
         let own = c.own_offset?;
         let cur = unsafe { get_f32_atomic(addr) };
@@ -356,6 +374,21 @@ pub(super) unsafe fn after_save(t: &At, mine: Option<f32>) {
     });
 }
 
+/// A shuffle: the weather schedule moves 1 to 28 days on from the title's own
+/// (by the time offset, from the next tick on, as the longer rain), so the new
+/// season shows another day's weather. Returns the days.
+pub(super) fn shift_day(seed: u64) -> i32 {
+    with(|c| {
+        let by = 1 + (dice(c.shuffle_days, 0, seed) % 28) as i32;
+        c.shuffle_days = by;
+        c.drawn.clear();
+        // The season switch right after puts the title's offset back to its own
+        // (his log): that is not someone else's, the days go on top of it.
+        c.shuffled = true;
+        by
+    })
+}
+
 /// A save was loaded: its offset and weather are the title's own.
 pub(super) fn on_load() {
     crate::settings::set_preview_kind(None);
@@ -363,6 +396,7 @@ pub(super) fn on_load() {
         // `scale_mine` stays: the minute scale is not in the save, ours lives on.
         c.offset_mine = None;
         c.own_offset = None;
+        c.shuffle_days = 0;
         c.drift_sec = 0.0;
         c.last_clock = None;
         c.hurricane = None;
@@ -381,6 +415,49 @@ fn dice(day: i32, ty: i32, salt: u64) -> u32 {
     ((x ^ (x >> 33)) >> 32) as u32
 }
 
+/// Florida overhaul: parts in 100 of rain and of storms in each season (by
+/// rank) where the menu leaves them at the game's, so every season can be wet,
+/// winter least (rain on about one day in four, with the 48 h pause). `None`: the season's own (the wet season, Summer 2 and Autumn 1).
+const FLORIDA_RAIN: [Option<u32>; 8] = [Some(5), Some(5), Some(7), Some(10), Some(15), None, None, Some(10)];
+const FLORIDA_STORMS: [Option<u32>; 8] = [Some(1), Some(1), Some(2), Some(3), Some(5), None, None, Some(2)];
+
+/// Florida overhaul, winter: after a rainy spell no new one for 48 in-game hours.
+const WINTER_DRY_SEC: i64 = 48 * 3600;
+/// A spell still going on: wet weather this recent counts as the same one.
+const WINTER_SAME_SPELL_SEC: i64 = 3600;
+/// In those 48 hours a new rain still comes this often (parts in 100 of the
+/// rain that would have come).
+const WINTER_DRY_SLIP: u32 = 10;
+
+/// Winter 1 and Winter 2.
+fn winter(rank: i32) -> bool {
+    rank == 0 || rank == 1
+}
+
+/// Whether a new rain in winter waits at in-game second `now`, the last wet
+/// weather having been on at `last`.
+fn winter_rain_waits(now: i64, last: Option<i64>) -> bool {
+    last.is_some_and(|l| (WINTER_SAME_SPELL_SEC..WINTER_DRY_SEC).contains(&(now - l)))
+}
+
+/// The in-game time in seconds since 1970.
+///
+/// # Safety
+/// As [`shown_in`].
+unsafe fn game_sec(t: &At, clk: &DateTime) -> i64 {
+    i64::from(unsafe { t.days_since_year(clk, 1970) }) * 86_400 + i64::from(clk.hour * 3600 + clk.minute * 60 + clk.second)
+}
+
+/// The rain and storm shares for season `rank`: the menu's, else in the Florida
+/// overhaul its own for the season.
+fn florida_shares(rank: i32, c: Types) -> (Option<u32>, Option<u32>) {
+    let at = |table: &[Option<u32>; 8]| usize::try_from(rank).ok().and_then(|r| table.get(r).copied().flatten());
+    let florida = |own: Option<u32>, table| if c.florida && own.is_none() { at(table) } else { own };
+    // The menu's dry season rain scales the mod's own (the wet season is the game's).
+    let rain = if c.rain.is_none() { florida(None, &FLORIDA_RAIN).map(|r| r * c.dry_rain.unwrap_or(100) / 100) } else { c.rain };
+    (rain, florida(c.storms, &FLORIDA_STORMS))
+}
+
 /// What to show in place of a weather of look `look` (type `ty`) first seen on
 /// `day` in season `rank`, if anything.
 fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Look> {
@@ -388,8 +465,10 @@ fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Loo
     if look == Look::Hurricane {
         return None;
     }
+    let (rain, storms) = florida_shares(rank, c);
+    let c = Types { storms, ..c };
     // Rain asked for in the wet season only: the other seasons keep their own.
-    let rain = c.rain.filter(|_| !c.rain_wet_season || rank == 5 || rank == 6);
+    let rain = rain.filter(|_| !c.rain_wet_season || rank == 5 || rank == 6);
     let coin = |salt| dice(day, ty, salt) & 1 == 1;
     let shares = [(Look::Storm, c.storms), (Look::Wet, rain), (Look::Fog, c.fog), (Look::Clouds, c.clouds)];
     let sum: u32 = shares.iter().filter_map(|s| s.1).sum();
@@ -425,8 +504,20 @@ unsafe fn shown_in(t: &At, c: &mut Climate, ty: i32) -> i32 {
         let known = c.drawn.iter().find(|d| (d.0, d.1) == (ty, rank)).map(|d| d.2);
         let to = known.unwrap_or_else(|| {
             let Some(look) = crate::sky::look_of(t.base, ty) else { return None };
-            let day = t.days_since_year(&get::<DateTime>(t.g(g.clock)), 1970);
-            let to = replacement(look, ty, day, rank, choices);
+            let clk = get::<DateTime>(t.g(g.clock));
+            // The schedule's day: a shuffle moves it on.
+            let day = t.days_since_year(&clk, 1970).wrapping_add(c.shuffle_days);
+            let mut to = replacement(look, ty, day, rank, choices);
+            // Winter in the Florida overhaul: no new rain for 48 h after the last.
+            if choices.florida
+                && winter(rank)
+                && matches!(to.unwrap_or(look), Look::Wet | Look::Storm)
+                && winter_rain_waits(game_sec(t, &clk), c.last_winter_wet)
+                && dice(day, ty, 0xD27) % 100 >= WINTER_DRY_SLIP
+            {
+                to = (look != Look::Dry).then_some(Look::Dry);
+                tracing::info!("weather: winter: type #{ty} kept dry, under 48 h since the last rain");
+            }
             c.drawn.push((ty, rank, to));
             if let Some(to) = to {
                 tracing::info!("weather: type #{ty} ({look:?}) shown as {to:?} (menu)");
@@ -489,7 +580,6 @@ pub(super) unsafe fn remap_types(t: &At) {
         let clk = get::<DateTime>(t.g(g.clock));
         let quiet = clock_is_valid(&clk)
             && get::<u8>(t.g(g.on_mission_flag)) == 0
-            && get_active_preset_count(t) == 0
             && get::<i32>(t.g(g.force_type_idx)) < 0
             && get::<u8>(t.g(g.freeze_weather)) == 0
             && get::<i32>(t.g(g.over_type_idx)) == -1
@@ -506,6 +596,14 @@ pub(super) unsafe fn remap_types(t: &At) {
                 }
             }
             c.drawn.retain(|d| looks.iter().any(|l| l.0 == d.0));
+            // Winter in the Florida overhaul: when it was last wet on screen.
+            let rank = (get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx))) as i32;
+            if c.types.is_some_and(|ty| ty.florida)
+                && winter(rank)
+                && crate::sky::wet_level(t.base).is_some_and(|w| w >= 0.5)
+            {
+                c.last_winter_wet = Some(game_sec(t, &clk));
+            }
         });
     }
 }
@@ -594,6 +692,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn winter_waits_48_hours_after_rain() {
+        use super::winter_rain_waits;
+        let h = 3600;
+        assert!(!winter_rain_waits(1000 * h, None), "no rain yet");
+        assert!(!winter_rain_waits(1000 * h, Some(1000 * h - 30 * 60)), "still the same spell");
+        assert!(winter_rain_waits(1000 * h, Some(1000 * h - 2 * h)));
+        assert!(winter_rain_waits(1000 * h, Some(1000 * h - 47 * h)));
+        assert!(!winter_rain_waits(1000 * h, Some(1000 * h - 48 * h)), "48 h on");
+        assert!(!winter_rain_waits(1000 * h, Some(1001 * h)), "a load back in time");
+    }
+
+    #[test]
     fn weather_types_follow_the_choices() {
         use Look::*;
         let vanilla = Types::default();
@@ -636,6 +746,22 @@ mod tests {
             assert!((seen(look, much, Wet) - 50.0).abs() < 2.0 && (seen(look, much, Storm) - 50.0).abs() < 2.0);
         }
         assert_eq!(seen(Hurricane, Types { rain: Some(100), ..vanilla }, Hurricane), 100.0, "the game's hurricanes stay");
+        // The Florida overhaul: every season can rain and storm, winter seldom;
+        // the wet season keeps its own; a share set in the menu wins.
+        let florida = Types { florida: true, ..vanilla };
+        let rain_in = |rank: i32, c: Types| {
+            (0..20_000).filter(|&d| replacement(Dry, 30 + d % 7, d / 7, rank, c) == Some(Wet)).count() as f32 / 200.0
+        };
+        assert!((rain_in(0, florida) - 5.0).abs() < 1.5, "winter");
+        assert!((rain_in(4, florida) - 15.0).abs() < 2.0, "summer 1");
+        assert!(rain_in(4, florida) > rain_in(0, florida));
+        assert_eq!(rain_in(5, florida), 0.0, "the wet season is the game's own");
+        assert!((rain_in(0, Types { rain: Some(50), ..florida }) - 50.0).abs() < 2.0, "the menu's share");
+        assert_eq!(rain_in(0, vanilla), 0.0);
+        // The menu's dry season rain scales it: twice, none.
+        assert!((rain_in(0, Types { dry_rain: Some(200), ..florida }) - 10.0).abs() < 1.5);
+        assert_eq!(rain_in(0, Types { dry_rain: Some(0), ..florida }), 0.0);
+        assert_eq!(rain_in(0, Types { dry_rain: Some(200), ..vanilla }), 0.0, "not without the Florida overhaul");
         let less = seen(Fog, Types { less_fog: true, ..vanilla }, Fog);
         assert!((40.0..60.0).contains(&less), "{less}");
     }

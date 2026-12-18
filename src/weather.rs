@@ -649,14 +649,16 @@ impl SeasonPlan {
         cur_rank: i32,
         now: Instant,
         chooser: Chooser,
+        slept: bool,
     ) -> (i32, bool) {
         if weather_day != self.seen_day {
             self.seen_day = weather_day;
             self.seen_since = Some(now);
         }
-        let settled = self
-            .seen_since
-            .is_some_and(|t0| {
+        // After a sleep the new day is drawn at once: the change has to come on
+        // this tick, behind the black screen.
+        let settled = (slept && self.current >= 0)
+            || self.seen_since.is_some_and(|t0| {
                 let wait = if self.current < 0 { FIRST_SEASON_SETTLE } else { SEASON_DAY_SETTLE };
                 now.saturating_duration_since(t0) >= wait
             });
@@ -696,10 +698,12 @@ impl SeasonPlan {
 const INDOORS: [usize; 4] = [0x76d_57b2, 0x926_e83c, 0x92d_ef65, 0x99a_ae18];
 
 /// Whether the player is inside a building: at least two of [`INDOORS`] say
-/// so (one odd byte alone does not).
+/// so (one odd byte alone does not). Not a season gate any more (windows show
+/// the sky); kept for later.
 ///
 /// # Safety
 /// `base` is the mapped image of build 1.0.2.1.
+#[allow(dead_code)]
 unsafe fn indoors(base: usize) -> bool {
     // SAFETY: bytes of the title's own data section, mapped for as long as it runs.
     INDOORS.iter().filter(|&&rva| unsafe { *((base + rva) as *const u8) } == 1).count() >= 2
@@ -716,10 +720,13 @@ struct GateTick {
     quiet: bool,
     /// A choice in F10 changed on this tick.
     chosen: bool,
-    indoors: bool,
-    /// The clock, in seconds since 1970, and its hour.
-    clock_sec: i64,
-    hour: i32,
+    /// The in-game time, in minutes since midnight.
+    minute: i32,
+    /// The clock jumped over the night on this very tick (a sleep, behind a
+    /// black screen of a moment).
+    slept: bool,
+    /// A sleep's change is still to come (the sleep delay): nothing else first.
+    waking: bool,
 }
 
 /// When a season may change. The light follows the season at once (its date
@@ -733,9 +740,6 @@ struct SeasonGate {
     last_cur: i32,
     last_want: i32,
     flipped_at: Option<Instant>,
-    last_clock_sec: Option<i64>,
-    jumped_at: Option<Instant>,
-    indoors_since: Option<Instant>,
     waiting: bool,
 }
 
@@ -745,14 +749,32 @@ const GATE_LOAD: Duration = Duration::from_secs(5);
 const GATE_LOAD_MOST: Duration = Duration::from_secs(60);
 /// Not before this.
 const GATE_LOAD_FIRST: Duration = Duration::from_millis(1500);
-/// The same after the title put its own season back, or the clock jumped.
+/// The same after the title put its own season back.
 const GATE_JUMP: Duration = Duration::from_secs(3);
-/// The clock moving this far between two ticks is a jump (sleep, a skip).
-const CLOCK_JUMP_SEC: i64 = 30 * 60;
-/// Inside for this long before it counts: not just passing a doorway.
-const GATE_INDOORS: Duration = Duration::from_secs(4);
-/// In-game hours with no sun in any season.
-const GATE_NIGHT: std::ops::Range<i32> = 0..4;
+/// The dark of the night, when a season may change: 22:00 to 04:50 (his
+/// measure: from 05:00 the sky shows the change).
+const NIGHT_FROM: i32 = 22 * 60;
+const NIGHT_TO: i32 = 4 * 60 + 50;
+
+/// Whether `minute` (since midnight) is in the dark of the night.
+fn dark(minute: i32) -> bool {
+    minute >= NIGHT_FROM || minute < NIGHT_TO
+}
+
+/// The clock moving at least this far forward in one tick is a sleep (or a
+/// skip): the title sets it behind a black screen.
+const SLEEP_JUMP_SEC: i64 = 30 * 60;
+
+/// Whether a jump of the clock from `from` to `to` (seconds since 1970) is a
+/// sleep through the dark of the night: forward, long enough, and over at
+/// least one minute of 22:00 to 04:50.
+fn slept_through_night(from: i64, to: i64) -> bool {
+    if to - from < SLEEP_JUMP_SEC {
+        return false;
+    }
+    let (a, b) = (from.div_euclid(60), to.div_euclid(60));
+    (b - a) >= 24 * 60 || (a + 1..=b).any(|m| dark(m.rem_euclid(24 * 60) as i32))
+}
 
 impl SeasonGate {
     const fn new() -> Self {
@@ -763,9 +785,6 @@ impl SeasonGate {
             last_cur: -1,
             last_want: -1,
             flipped_at: None,
-            last_clock_sec: None,
-            jumped_at: None,
-            indoors_since: None,
             waiting: false,
         }
     }
@@ -777,21 +796,12 @@ impl SeasonGate {
     /// Why the season may change on this tick, if it may.
     fn step(&mut self, k: GateTick) -> Option<&'static str> {
         let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t0| k.now.saturating_duration_since(t0) < d);
-        if self.last_clock_sec.is_some_and(|c| (k.clock_sec - c).abs() >= CLOCK_JUMP_SEC) {
-            self.jumped_at = Some(k.now);
-        }
-        self.last_clock_sec = Some(k.clock_sec);
         // The title left the season we held: its light has just jumped anyway.
         if k.want == self.last_want && self.last_cur == k.want && k.cur != k.want {
             self.flipped_at = Some(k.now);
         }
         self.last_cur = k.cur;
         self.last_want = k.want;
-        if !k.indoors {
-            self.indoors_since = None;
-        } else if self.indoors_since.is_none() {
-            self.indoors_since = Some(k.now);
-        }
         self.chosen |= k.chosen;
         if self.loaded && k.quiet {
             let since = *self.quiet_since_load.get_or_insert(k.now);
@@ -811,24 +821,23 @@ impl SeasonGate {
         if !k.quiet {
             return None;
         }
-        let inside = self.indoors_since.is_some_and(|t0| k.now.saturating_duration_since(t0) >= GATE_INDOORS);
         let why = if self.chosen {
             GATE_CHOSEN
         } else if self.loaded {
             GATE_LOADED
+        } else if k.slept {
+            GATE_SLEPT
+        } else if k.waking {
+            return None;
         } else if within(self.flipped_at, GATE_JUMP) {
             "the title had put its own back"
-        } else if within(self.jumped_at, GATE_JUMP) {
-            "the clock jumped"
-        } else if inside {
-            "inside a building"
-        } else if GATE_NIGHT.contains(&k.hour) {
+        } else if dark(k.minute) {
             "at night"
         } else {
             if !self.waiting {
                 self.waiting = true;
                 tracing::info!(
-                    "weather: season rank {} waits for a load, sleep, a building or the night (now rank {})",
+                    "weather: season rank {} waits for the night (22:00 to 04:50) or a load (now rank {})",
                     k.want,
                     k.cur
                 );
@@ -846,6 +855,8 @@ static DRAW_BY_LOAD: AtomicBool = AtomicBool::new(false);
 const GATE_CHOSEN: &str = "chosen in the menu";
 /// And for the moment a save was loaded.
 const GATE_LOADED: &str = "after a load";
+/// And for a sleep through the night, on the tick the clock jumps.
+const GATE_SLEPT: &str = "slept through the night";
 
 /// Day debounce for the Florida year (same reason as in `SeasonPlan`).
 #[derive(Default)]
@@ -858,10 +869,13 @@ struct FloridaSettle {
 
 impl FloridaSettle {
     /// The last in-game day that held for `SEASON_DAY_SETTLE`, if any.
-    fn settled(&mut self, weather_day: i32, now: Instant) -> Option<i32> {
+    fn settled(&mut self, weather_day: i32, now: Instant, slept: bool) -> Option<i32> {
         if self.seen_day != Some(weather_day) {
             self.seen_day = Some(weather_day);
             self.seen_since = Some(now);
+            if slept {
+                self.day = Some(weather_day);
+            }
         }
         if self
             .seen_since
@@ -1835,15 +1849,7 @@ unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
     }
 }
 
-/// Seconds the weather takes to follow a season switch.
-const SEASON_FADE_SEC: f32 = 60.0;
-/// The same for a season chosen or shuffled in F10, and after a load: a minute of it was
-/// seen, with rain coming and going.
-const SEASON_FADE_CHOSEN_SEC: f32 = 5.0;
-/// After a load, at its quickest.
-const SEASON_FADE_LOAD_SEC: f32 = 2.0;
-
-unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32, clk: &DateTime, fade_sec: f32, why: &str) {
+unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32, why: &str) {
     if !(0..MAX_SUBSEASONS as i32).contains(&target_rank) {
         return;
     }
@@ -1864,14 +1870,14 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32, clk: &DateTime, f
         let cur_ci = get::<u32>(t.g(g.active_cycle_idx));
         let cur_si = get::<u32>(t.g(g.active_season_idx));
 
+        // The new season's weather shows on the next frame, at once: a season
+        // changes only where that is not seen (the night, a sleep, a load) or
+        // where it was asked for, and its light jumps anyway (the date moves the sun).
         t.lock_mutex();
         t.set_weather_cycle_season(set.hash, cyc.hash);
         t.unlock_mutex();
-        // The new season's schedule would show its weather on the very next
-        // frame (a clear sky turning dark with rain at once): fade to it.
-        let to = fade_to_schedule(t, clk, fade_sec, true);
         tracing::info!(
-            "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {}), fading to type #{to} over {fade_sec:.0} s ({why})",
+            "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {}) ({why})",
             cyc.day_of_year
         );
     }
@@ -1879,6 +1885,77 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32, clk: &DateTime, f
 
 /// Fix 3b (stale hold timer), Fix 6 (monotonic season sync), and Fix 7
 /// (free-roam orphaned-lock watchdog).
+/// How far the blend may move in one tick and still count as a fade (a short
+/// day in F10 makes it run faster).
+const JUMP_INTERP: f32 = 0.15;
+
+/// Whether the weather went from `a` to `b` (prev, next, interp) without a fade:
+/// a type out of nowhere, or the blend leaping.
+fn is_jump(a: (i32, i32, f32), b: (i32, i32, f32)) -> bool {
+    let (ap, an, ai) = a;
+    let (bp, bn, bi) = b;
+    let held = |p: i32, n: i32| n < 0 || n == p;
+    if (ap, an) == (bp, bn) {
+        // A held weather has no blend to move.
+        return !held(ap, an) && (bi - ai).abs() > JUMP_INTERP;
+    }
+    // The fade got where it was going (held there, or the next one starts).
+    if bp == an && ai >= 1.0 - JUMP_INTERP && (held(bp, bn) || bi <= JUMP_INTERP) {
+        return false;
+    }
+    // The same weather held, written either way.
+    if held(ap, an) && held(bp, bn) && ap == bp {
+        return false;
+    }
+    // A new fade starting from the weather that was held.
+    !(held(ap, an) && bp == ap && bi <= JUMP_INTERP)
+}
+
+/// Logs a weather change with no fade (stage 0: the title's own, 1: as shown,
+/// with the F10 choices), and what was going on: the in-game time, season, the
+/// longer rain's time offset and any script hold.
+///
+/// # Safety
+/// On the title's thread, right after its dynamic weather update, with the tables loaded.
+unsafe fn log_weather_jumps(t: &At, stage: usize) {
+    static LAST: Mutex<[Option<(i32, i32, f32)>; 2]> = Mutex::new([None, None]);
+    let Some(now) = (unsafe { crate::sky::blend_now(t.base) }) else { return };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let was = last[stage].replace(now);
+    let Some(was) = was else { return };
+    if !is_jump(was, now) {
+        return;
+    }
+    unsafe {
+        let g = &t.w.globals;
+        let clk = get::<DateTime>(t.g(g.clock));
+        let rank = get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx));
+        let show = |(p, n, i): (i32, i32, f32)| {
+            format!("{} -> {} {:.0}%", crate::sky::type_label(t.base, p), crate::sky::type_label(t.base, n), i * 100.0)
+        };
+        tracing::info!(
+            "weather jump ({}): {} => {} at {:02}:{:02}, season rank {rank}, day offset {}, time offset {:.4}, over #{}, force #{}, mission {}, scripts {}",
+            if stage == 0 { "game" } else { "shown" },
+            show(was),
+            show(now),
+            clk.hour,
+            clk.minute,
+            get::<i32>(t.g(g.day_offset)),
+            get_f32_atomic(t.g(g.time_offset)),
+            get::<i32>(t.g(g.over_type_idx)),
+            get::<i32>(t.g(g.force_type_idx)),
+            get::<u8>(t.g(g.on_mission_flag)),
+            get_active_preset_count(t),
+        );
+    }
+}
+
+/// The weather shown on the last tick, and on the one before it.
+static SHOWN: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+static SHOWN_BEFORE: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+/// Held on screen from a sleep's clock jump until he wakes (the sleep delay).
+static SLEEP_HOLD: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+
 extern "system" fn hook_update_dynamic() {
     let t = at();
 
@@ -1906,10 +1983,22 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
+    let ready = unsafe { weather_tables_ready(t) };
+    // Jumps in the title's own weather, before the menu's choices go on it.
+    if ready {
+        unsafe { log_weather_jumps(t, 0) };
+    }
     // The F10 weather type choices go on the weathers the title just picked,
     // before the rain fix and the F10 line read them.
-    if unsafe { weather_tables_ready(t) } {
+    if ready {
         unsafe { climate::remap_types(t) };
+        // What was on screen the tick before: held over a sleep until he wakes.
+        if let Some(now) = unsafe { crate::sky::blend_now(t.base) } {
+            let mut last = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            *SHOWN_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = last.replace(now);
+        }
+        // And in what is shown, with them.
+        unsafe { log_weather_jumps(t, 1) };
     }
     // SAFETY: on the title's thread, right after its dynamic weather update.
     unsafe { crate::rain::tick() };
@@ -1955,6 +2044,47 @@ extern "system" fn hook_update_dynamic() {
             season_starts(t)
         };
         // In-game day counted from 06:00 without ever passing a 1969 date to `days_since_year`.
+        // A sleep through the night: the clock jumped on this tick. The season then
+        // changes the sleep delay later (F10 test page), behind the sleep screen.
+        let (slept, sleep_due, waking) = {
+            static LAST: Mutex<Option<i64>> = Mutex::new(None);
+            static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+            let now_sec = i64::from(t.days_since_year(&clk, 1970)) * 86_400
+                + i64::from(clk.hour * 3600 + clk.minute * 60 + clk.second);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let slept = last.is_some_and(|l| slept_through_night(l, now_sec));
+            if slept {
+                tracing::info!(
+                    "weather: slept through the night: the clock jumped {:+} min to {:02}:{:02}",
+                    (now_sec - last.unwrap_or(now_sec)) / 60,
+                    clk.hour,
+                    clk.minute
+                );
+            }
+            *last = Some(now_sec);
+            let mut due = DUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hold = SLEEP_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+            if slept {
+                let ms = crate::settings::sleep_delay_ms();
+                *due = Some(Instant::now() + Duration::from_millis(u64::from(ms)));
+                // The title has just put the new day's weather on: the old one stays
+                // on screen until he wakes.
+                *hold = (ms > 0).then(|| *SHOWN_BEFORE.lock().unwrap_or_else(|e| e.into_inner())).flatten();
+            }
+            let sleep_due = due.is_some_and(|at| Instant::now() >= at);
+            if sleep_due {
+                *due = None;
+                if hold.take().is_some() {
+                    tracing::info!("weather: woke up: the new weather and season show now");
+                }
+            }
+            if let Some((p, n, i)) = *hold
+                && p >= 0
+            {
+                crate::sky::set_blend(t.base, p as usize, n.max(p) as usize, i);
+            }
+            (slept, sleep_due, due.is_some())
+        };
         let weather_day = if matches!(mode, SeasonMode::Random { .. } | SeasonMode::Year { .. }) {
             let base_day = t.days_since_year(&clk, 1970);
             if clk.hour < SEASON_CHANGE_HOUR { base_day - 1 } else { base_day }
@@ -2006,7 +2136,7 @@ extern "system" fn hook_update_dynamic() {
                         None => Chooser::Bag(&SEASON_BAG),
                     },
                 };
-                let (mut r, changed) = plan.wanted(weather_day, days, cur_rank, Instant::now(), chooser);
+                let (mut r, changed) = plan.wanted(weather_day, days, cur_rank, Instant::now(), chooser, slept);
                 // The first of this session: rather the one the last session had.
                 let kept = if !changed {
                     None
@@ -2044,7 +2174,7 @@ extern "system" fn hook_update_dynamic() {
             SeasonMode::Year { year_days } => {
                 let start_doy = if starts[0] >= 0 { starts[0] } else { FALLBACK_YEAR_START_DOY };
                 florida_settle().lock().ok().map(|mut fs| {
-                    match fs.settled(weather_day, Instant::now()) {
+                    match fs.settled(weather_day, Instant::now(), slept) {
                         Some(day) => {
                             let doy = florida_doy(day, year_days, start_doy);
                             let r = rank_for_doy(&starts, doy);
@@ -2120,12 +2250,10 @@ extern "system" fn hook_update_dynamic() {
                 wd.last_story_rank = story_min_rank;
             }
 
-            let freeroam_quiet = on_mission == 0
-                && active_presets == 0
-                && force_type < 0
-                && frozen == 0
-                && over_type == -1
-                && !script_trans_active;
+            // Free roam with nothing holding the weather. An atmosphere preset does not
+            // count: the title keeps one on all night (his log), so the night and
+            // sleep gates never opened.
+            let season_quiet = on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active;
 
             if let Some(want) = wanted_rank {
                 // Season override (fixed or random): hold `want` exactly, in either
@@ -2135,17 +2263,33 @@ extern "system" fn hook_update_dynamic() {
                     now,
                     want,
                     cur: cur_rank,
-                    quiet: freeroam_quiet,
+                    quiet: season_quiet,
                     chosen: draw || mask,
-                    indoors: t.is_1021 && indoors(t.base),
-                    clock_sec: i64::from(t.days_since_year(&clk, 1970)) * 86_400 + i64::from(sec_key),
-                    hour: clk.hour,
+                    minute: clk.hour * 60 + clk.minute,
+                    slept: sleep_due,
+                    waking,
                 });
+                // Why a season that is due waits for free roam: logged when that changes.
+                {
+                    static HELD_BY: Mutex<Option<(u8, u32, i32, u8, i32, bool)>> = Mutex::new(None);
+                    let by = (want != cur_rank && !season_quiet)
+                        .then_some((on_mission, active_presets, force_type, frozen, over_type, script_trans_active));
+                    let mut last = HELD_BY.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != by {
+                        *last = by;
+                        if let Some((m, p, f, z, o, sc)) = by {
+                            tracing::info!(
+                                "weather: season rank {want} waits: the weather is held (mission {m}, scripts {p}, force #{f}, frozen {z}, overtime #{o}, script fade {sc})"
+                            );
+                        }
+                    }
+                }
                 // At most one retry every 10 s if a switch fails (1 s while loading, when
                 // the title may still set its own), while explicit F10 changes apply at once.
                 let retry = Duration::from_secs(if wd.gate.loaded { 1 } else { 10 });
                 if let Some(why) = why
                     && (draw
+                        || why == GATE_SLEPT
                         || wd
                             .last_override_sync_at
                             .is_none_or(|t0| now.saturating_duration_since(t0) >= retry))
@@ -2262,13 +2406,10 @@ extern "system" fn hook_update_dynamic() {
             t,
             &climate::Now {
                 clk,
-                quiet: on_mission == 0
-                    && active_presets == 0
-                    && force_type < 0
-                    && frozen == 0
-                    && over_type == -1
-                    && !script_trans_active,
-                mission: on_mission != 0 || active_presets > 0,
+                // An atmosphere preset does not count: the title keeps one on all
+                // night, which kept the longer rain and the F10 weather off then.
+                quiet: on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active,
+                mission: on_mission != 0,
                 force_type,
                 over_type,
                 cur_rank,
@@ -2277,13 +2418,15 @@ extern "system" fn hook_update_dynamic() {
         crate::sky::refresh_status();
 
         if let Some((target_rank, why)) = sync_target {
-            // A choice made in F10 shows at once, and a load if so chosen; any other change comes in slowly.
-            let fade_sec = match why {
-                GATE_CHOSEN => SEASON_FADE_CHOSEN_SEC,
-                GATE_LOADED if crate::settings::quick_after_load() => SEASON_FADE_LOAD_SEC,
-                _ => SEASON_FADE_SEC,
-            };
-            sync_season_on_game_thread(t, target_rank, &clk, fade_sec, why);
+            // A shuffle or another season chosen in F10: another day's weather too.
+            if why == GATE_CHOSEN {
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                let days = climate::shift_day(seed);
+                tracing::info!("weather: shuffle: the weather schedule moves {days} day(s) on");
+            }
+            sync_season_on_game_thread(t, target_rank, why);
             DIAG_AFTER_SWITCH.store(true, Ordering::Release);
         }
         if let Some(why) = release_reason {
@@ -2428,7 +2571,24 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicUsize, Chooser, Function, Ordering, SEASON_BAG, SeasonPlan, parse_season_mode};
+    use super::{AtomicUsize, Chooser, Function, Ordering, SEASON_BAG, SeasonPlan, is_jump, parse_season_mode};
+
+    #[test]
+    fn fades_are_not_jumps() {
+        assert!(!is_jump((28, 8, 0.30), (28, 8, 0.32)), "a fade going on");
+        assert!(!is_jump((28, 8, 0.97), (8, 12, 0.01)), "the next fade starts where it went");
+        assert!(!is_jump((28, 8, 0.99), (8, 8, 1.0)), "the end is held");
+        assert!(!is_jump((8, 8, 1.0), (8, 12, 0.02)), "a fade from a held weather");
+        assert!(!is_jump((8, -1, 0.0), (8, 8, 1.0)), "held either way");
+    }
+
+    #[test]
+    fn jumps_are_found() {
+        assert!(is_jump((28, 32, 0.30), (8, 8, 1.0)), "rain out of nowhere");
+        assert!(is_jump((28, 8, 0.10), (28, 8, 0.90)), "the blend leaps");
+        assert!(is_jump((28, 8, 0.40), (8, 12, 0.0)), "a fade cut short");
+        assert!(is_jump((28, 32, 0.50), (28, 8, 0.50)), "another target mid-fade");
+    }
 
     /// `LARP_WEATHER_SEASON`: a rank holds it, `random` draws, anything else keeps the story.
     #[test]
@@ -2474,8 +2634,8 @@ mod tests {
         let mut prev = -1;
         for day in 0..1000 {
             let base = 100 * day as u64;
-            assert_eq!(plan.wanted(day, 1, 0, at(base), Chooser::Bag(&SEASON_BAG)).1, false, "unsettled day drew");
-            let (r, changed) = plan.wanted(day, 1, 0, at(base + 6), Chooser::Bag(&SEASON_BAG));
+            assert_eq!(plan.wanted(day, 1, 0, at(base), Chooser::Bag(&SEASON_BAG), false).1, false, "unsettled day drew");
+            let (r, changed) = plan.wanted(day, 1, 0, at(base + 6), Chooser::Bag(&SEASON_BAG), false);
             assert!(changed);
             assert!((0..8).contains(&r));
             assert_ne!(r, prev, "same season twice in a row at day {day}");
@@ -2503,8 +2663,8 @@ mod tests {
                     plan.redraw();
                 }
                 let t = t0 + Duration::from_secs(100 * day as u64);
-                plan.wanted(day, 1, prev, t, chooser);
-                let (r, changed) = plan.wanted(day, 1, prev, t + Duration::from_secs(6), chooser);
+                plan.wanted(day, 1, prev, t, chooser, false);
+                let (r, changed) = plan.wanted(day, 1, prev, t + Duration::from_secs(6), chooser, false);
                 assert!(changed);
                 same += i32::from(r == prev);
                 prev = r;
@@ -2532,7 +2692,16 @@ mod tests {
     /// A clock flickering between two days never draws; days and older saves do.
     #[test]
     fn a_season_changes_only_when_it_is_not_seen() {
-        use super::{GATE_CHOSEN, GateTick, SeasonGate};
+        use super::{GATE_CHOSEN, GATE_SLEPT, GateTick, SeasonGate, slept_through_night};
+        // Sleeps: 08:10 -> 06:30 the next day goes through the night; 23:00 -> 23:40
+        // is too short; 07:00 -> 21:00 never gets dark; a step back is no sleep.
+        let at = |day: i64, h: i64, m: i64| day * 86_400 + h * 3600 + m * 60;
+        assert!(slept_through_night(at(10, 8, 10), at(11, 6, 30)));
+        assert!(!slept_through_night(at(10, 23, 0), at(10, 23, 20)));
+        assert!(slept_through_night(at(10, 21, 0), at(10, 22, 0)));
+        assert!(!slept_through_night(at(10, 7, 0), at(10, 21, 0)));
+        assert!(slept_through_night(at(10, 4, 0), at(10, 7, 0)));
+        assert!(!slept_through_night(at(11, 6, 30), at(10, 8, 10)));
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
         let k = |s: u64, want: i32, cur: i32| GateTick {
@@ -2541,9 +2710,9 @@ mod tests {
             cur,
             quiet: true,
             chosen: false,
-            indoors: false,
-            clock_sec: 1_000_000 + s as i64 * 12,
-            hour: 14,
+            minute: 14 * 60,
+            slept: false,
+            waking: false,
         };
         let mut g = SeasonGate::new();
         // Not quiet yet (loading), then quiet: at once, for a few seconds.
@@ -2554,38 +2723,37 @@ mod tests {
         assert_eq!(g.step(GateTick { quiet: false, ..k(63, 4, 1) }), None);
         assert_eq!(g.step(k(67, 4, 1)), Some("after a load"));
         assert_eq!(g.step(k(68, 4, 4)), None);
-        // By day, outside: a new season waits, however long.
+        // By day: a new season waits, however long.
         for s in 70..200 {
             assert_eq!(g.step(k(s, 5, 4)), None, "{s}");
         }
-        // Through a doorway is not inside; staying in is.
-        assert_eq!(g.step(GateTick { indoors: true, ..k(200, 5, 4) }), None);
-        assert_eq!(g.step(k(202, 5, 4)), None);
-        assert_eq!(g.step(GateTick { indoors: true, ..k(203, 5, 4) }), None);
-        assert_eq!(g.step(GateTick { indoors: true, ..k(207, 5, 4) }), Some("inside a building"));
-        // At night; never with a mission or a weather lock on.
-        assert_eq!(g.step(GateTick { hour: 1, ..k(210, 5, 4) }), Some("at night"));
-        assert_eq!(g.step(GateTick { hour: 1, quiet: false, ..k(211, 5, 4) }), None);
-        // Sleep.
-        assert_eq!(g.step(k(212, 5, 4)), None);
-        let slept = |s| GateTick { clock_sec: 1_030_000 + s as i64 * 12, ..k(s, 5, 4) };
-        assert_eq!(g.step(slept(213)), Some("the clock jumped"));
-        assert_eq!(g.step(slept(217)), None);
-        // The title puts its own season back: undone at once.
-        assert_eq!(g.step(GateTick { cur: 5, ..slept(218) }), None);
-        assert_eq!(g.step(slept(219)), Some("the title had put its own back"));
-        assert_eq!(g.step(slept(230)), None);
+        // The dark of the night only: 22:00 to 04:50; never with a mission or a lock on.
+        assert_eq!(g.step(GateTick { minute: 21 * 60 + 59, ..k(200, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { minute: 4 * 60 + 50, ..k(201, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { minute: 22 * 60, quiet: false, ..k(202, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { minute: 22 * 60, ..k(203, 5, 4) }), Some("at night"));
+        assert_eq!(g.step(GateTick { minute: 4 * 60 + 49, ..k(204, 5, 4) }), Some("at night"));
+        // Waking up at night: the night does not come before the sleep's own change.
+        assert_eq!(g.step(GateTick { minute: 3 * 60, waking: true, ..k(204, 5, 4) }), None);
+        // A sleep through the night: on the tick the clock jumps only.
+        assert_eq!(g.step(GateTick { slept: true, quiet: false, ..k(204, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { slept: true, ..k(204, 5, 4) }), Some(GATE_SLEPT));
+        assert_eq!(g.step(k(204, 5, 4)), None);
+        // The title puts its own season back: undone at once, by day too.
+        assert_eq!(g.step(k(205, 5, 5)), None);
+        assert_eq!(g.step(k(206, 5, 4)), Some("the title had put its own back"));
+        assert_eq!(g.step(k(230, 5, 4)), None);
         // An F10 choice waits only for a mission or a running change to end.
-        assert_eq!(g.step(GateTick { chosen: true, quiet: false, want: 6, ..slept(231) }), None);
-        assert_eq!(g.step(GateTick { want: 6, ..slept(240) }), Some(GATE_CHOSEN));
-        assert_eq!(g.step(GateTick { want: 6, cur: 6, ..slept(241) }), None);
-        assert_eq!(g.step(GateTick { want: 7, cur: 6, ..slept(242) }), None);
+        assert_eq!(g.step(GateTick { chosen: true, quiet: false, want: 6, ..k(231, 6, 4) }), None);
+        assert_eq!(g.step(k(240, 6, 4)), Some(GATE_CHOSEN));
+        assert_eq!(g.step(k(241, 6, 6)), None);
+        assert_eq!(g.step(k(242, 7, 6)), None);
         // A load opens it again.
         g.on_load();
-        assert_eq!(g.step(slept(250)), None);
-        assert_eq!(g.step(slept(252)), Some("after a load"));
-        assert_eq!(g.step(GateTick { cur: 5, ..slept(256) }), None);
-        assert_eq!(g.step(GateTick { want: 6, cur: 5, ..slept(262) }), None);
+        assert_eq!(g.step(k(250, 7, 6)), None);
+        assert_eq!(g.step(k(252, 7, 6)), Some("after a load"));
+        assert_eq!(g.step(k(256, 7, 7)), None);
+        assert_eq!(g.step(k(262, 8, 7)), None);
     }
 
     #[test]
@@ -2602,24 +2770,24 @@ mod tests {
             let mut plan = SeasonPlan::new(7);
             plan.kept = Some(kept);
             change(&mut plan);
-            plan.wanted(day, 2, 1, t0, Chooser::Florida(0.35));
-            assert!(plan.wanted(day, 2, 1, t0 + Duration::from_secs(2), Chooser::Florida(0.35)).1);
+            plan.wanted(day, 2, 1, t0, Chooser::Florida(0.35), false);
+            assert!(plan.wanted(day, 2, 1, t0 + Duration::from_secs(2), Chooser::Florida(0.35), false).1);
             (plan.kept_instead(bag, day, 2), plan)
         };
         for day in [13, 14, 15] {
             let (got, mut plan) = start(day, SeasonBag::Florida, |_| ());
             assert_eq!((got, plan.current), (Some(kept), 6));
-            assert_eq!(plan.wanted(day, 2, 6, t0 + Duration::from_secs(3), Chooser::Florida(0.35)), (6, false));
+            assert_eq!(plan.wanted(day, 2, 6, t0 + Duration::from_secs(3), Chooser::Florida(0.35), false), (6, false));
             assert_eq!(plan.kept_instead(SeasonBag::Florida, day, 2), None, "once");
         }
         // Its two days still end on day 16.
         let (_, mut plan) = start(15, SeasonBag::Florida, |_| ());
-        plan.wanted(16, 2, 6, t0 + Duration::from_secs(10), Chooser::Florida(0.35));
-        assert!(plan.wanted(16, 2, 6, t0 + Duration::from_secs(20), Chooser::Florida(0.35)).1);
+        plan.wanted(16, 2, 6, t0 + Duration::from_secs(10), Chooser::Florida(0.35), false);
+        assert!(plan.wanted(16, 2, 6, t0 + Duration::from_secs(20), Chooser::Florida(0.35), false).1);
         // A load, where each one is to bring another.
         let (_, mut plan) = start(14, SeasonBag::Florida, |_| ());
         plan.forget();
-        let (next, changed) = plan.wanted(14, 2, 6, t0 + Duration::from_secs(30), Chooser::Florida(0.35));
+        let (next, changed) = plan.wanted(14, 2, 6, t0 + Duration::from_secs(30), Chooser::Florida(0.35), false);
         assert!(changed && (0..8).contains(&next));
         assert_eq!(start(16, SeasonBag::Florida, |_| ()).0, None, "over");
         assert_eq!(start(10, SeasonBag::Florida, |_| ()).0, None, "an older save");
@@ -2634,34 +2802,34 @@ mod tests {
         let t0 = Instant::now();
         let ms = |m: u64| t0 + Duration::from_millis(m);
         let mut plan = SeasonPlan::new(7);
-        assert_eq!(plan.wanted(15, 1, 2, ms(0), Chooser::Bag(&SEASON_BAG)), (-1, false));
-        let (a, changed) = plan.wanted(15, 1, 2, ms(6000), Chooser::Bag(&SEASON_BAG));
+        assert_eq!(plan.wanted(15, 1, 2, ms(0), Chooser::Bag(&SEASON_BAG), false), (-1, false));
+        let (a, changed) = plan.wanted(15, 1, 2, ms(6000), Chooser::Bag(&SEASON_BAG), false);
         assert!(changed && a != 2);
         // Flicker 14 <-> 15 every 500 ms for a minute: no draw.
         for i in 0..120u64 {
             let d = if i % 2 == 0 { 14 } else { 15 };
-            assert_eq!(plan.wanted(d, 1, a, ms(6500 + 500 * i), Chooser::Bag(&SEASON_BAG)), (a, false));
+            assert_eq!(plan.wanted(d, 1, a, ms(6500 + 500 * i), Chooser::Bag(&SEASON_BAG), false), (a, false));
         }
         // Day 16 holds: one draw.
-        assert_eq!(plan.wanted(16, 1, a, ms(70_000), Chooser::Bag(&SEASON_BAG)).1, false);
-        let (b, changed) = plan.wanted(16, 1, a, ms(76_000), Chooser::Bag(&SEASON_BAG));
+        assert_eq!(plan.wanted(16, 1, a, ms(70_000), Chooser::Bag(&SEASON_BAG), false).1, false);
+        let (b, changed) = plan.wanted(16, 1, a, ms(76_000), Chooser::Bag(&SEASON_BAG), false);
         assert!(changed && b != a);
-        assert_eq!(plan.wanted(16, 1, b, ms(80_000), Chooser::Bag(&SEASON_BAG)), (b, false));
+        assert_eq!(plan.wanted(16, 1, b, ms(80_000), Chooser::Bag(&SEASON_BAG), false), (b, false));
         // Every 3 days.
         let mut plan = SeasonPlan::new(9);
-        let (c, _) = plan.wanted(100, 3, 0, ms(10_000), Chooser::Bag(&SEASON_BAG));
-        let (c2, changed) = plan.wanted(100, 3, 0, ms(16_000), Chooser::Bag(&SEASON_BAG));
+        let (c, _) = plan.wanted(100, 3, 0, ms(10_000), Chooser::Bag(&SEASON_BAG), false);
+        let (c2, changed) = plan.wanted(100, 3, 0, ms(16_000), Chooser::Bag(&SEASON_BAG), false);
         assert!(c == -1 && changed);
         for (i, d) in [101, 102].into_iter().enumerate() {
             let t = 20_000 + 10_000 * i as u64;
-            plan.wanted(d, 3, c2, ms(t), Chooser::Bag(&SEASON_BAG));
-            assert_eq!(plan.wanted(d, 3, c2, ms(t + 6000), Chooser::Bag(&SEASON_BAG)), (c2, false));
+            plan.wanted(d, 3, c2, ms(t), Chooser::Bag(&SEASON_BAG), false);
+            assert_eq!(plan.wanted(d, 3, c2, ms(t + 6000), Chooser::Bag(&SEASON_BAG), false), (c2, false));
         }
-        plan.wanted(103, 3, c2, ms(50_000), Chooser::Bag(&SEASON_BAG));
-        assert!(plan.wanted(103, 3, c2, ms(56_000), Chooser::Bag(&SEASON_BAG)).1);
+        plan.wanted(103, 3, c2, ms(50_000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(plan.wanted(103, 3, c2, ms(56_000), Chooser::Bag(&SEASON_BAG), false).1);
         // An older save (well back in time) draws again.
-        plan.wanted(40, 3, 0, ms(60_000), Chooser::Bag(&SEASON_BAG));
-        assert!(plan.wanted(40, 3, 0, ms(66_000), Chooser::Bag(&SEASON_BAG)).1);
+        plan.wanted(40, 3, 0, ms(60_000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(plan.wanted(40, 3, 0, ms(66_000), Chooser::Bag(&SEASON_BAG), false).1);
     }
 
     /// The Florida seasons: more rain chance, more wet seasons; no season twice in a
@@ -2675,8 +2843,8 @@ mod tests {
             let (mut wet, mut near, mut prev) = (0, 0, -1);
             for day in 0..2000 {
                 let t = t0 + Duration::from_secs(100 * day as u64);
-                plan.wanted(day, 1, 0, t, Chooser::Florida(chance));
-                let (r, changed) = plan.wanted(day, 1, 0, t + Duration::from_secs(6), Chooser::Florida(chance));
+                plan.wanted(day, 1, 0, t, Chooser::Florida(chance), false);
+                let (r, changed) = plan.wanted(day, 1, 0, t + Duration::from_secs(6), Chooser::Florida(chance), false);
                 assert!(changed && (0..8).contains(&r));
                 assert_ne!(r, prev, "same season twice in a row");
                 if prev >= 0 {
@@ -2720,16 +2888,16 @@ mod tests {
         let t0 = Instant::now();
         let later = t0 + Duration::from_secs(6);
         let mut plan = SeasonPlan::new(99);
-        plan.wanted(40, 2, 7, t0, Chooser::Florida(0.55));
-        let (first, changed) = plan.wanted(40, 2, 7, later, Chooser::Florida(0.55));
+        plan.wanted(40, 2, 7, t0, Chooser::Florida(0.55), false);
+        let (first, changed) = plan.wanted(40, 2, 7, later, Chooser::Florida(0.55), false);
         assert!(changed && first >= 0);
-        assert_eq!(plan.wanted(40, 2, first, later, Chooser::Florida(0.0)), (first, false), "no change without a redraw");
+        assert_eq!(plan.wanted(40, 2, first, later, Chooser::Florida(0.0), false), (first, false), "no change without a redraw");
         for _ in 0..50 {
             plan.redraw();
-            let (r, changed) = plan.wanted(40, 2, first, later, Chooser::Florida(0.0));
+            let (r, changed) = plan.wanted(40, 2, first, later, Chooser::Florida(0.0), false);
             assert!(changed && (0..=2).contains(&r), "{r}");
             plan.redraw();
-            let (r, changed) = plan.wanted(40, 2, r, later, Chooser::Florida(1.0));
+            let (r, changed) = plan.wanted(40, 2, r, later, Chooser::Florida(1.0), false);
             assert!(changed && (r == 5 || r == 6), "{r}");
         }
     }

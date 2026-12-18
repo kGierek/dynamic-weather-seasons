@@ -28,6 +28,8 @@ struct Site {
     force_type_idx: usize,
     active_cycle_idx: usize,
     active_season_idx: usize,
+    /// The title's clock (weekday, day, month, year, hour, minute, ...: i32s).
+    clock: usize,
 }
 
 /// How often the F10 line is made again.
@@ -360,6 +362,47 @@ pub(crate) unsafe fn base_type_named(base: usize, name: &str) -> Option<usize> {
     (0..FIRST_CYCLE_TYPE.min(types.count)).find(|&i| unsafe { types.kind(i) } == want)
 }
 
+/// The weather on now: (where it comes from, where it goes, how far). `None`
+/// before the table is loaded.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn blend_now(base: usize) -> Option<(i32, i32, f32)> {
+    unsafe { Types::now(base) }?;
+    let prev = unsafe { get::<i32>(base + PREV_TYPE_IDX) };
+    let next = unsafe { get::<i32>(base + NEXT_TYPE_IDX) };
+    let interp = sanitize_interp(unsafe { get::<f32>(base + INTERP) });
+    Some((prev, next, interp))
+}
+
+/// Sets the weather on now: from `prev` to `next`, `interp` of the way (the
+/// transitions test).
+///
+/// # Safety
+/// As [`replace_current`].
+pub(crate) unsafe fn set_blend(base: usize, prev: usize, next: usize, interp: f32) {
+    unsafe {
+        put::<i32>(base + PREV_TYPE_IDX, prev as i32);
+        put::<i32>(base + NEXT_TYPE_IDX, next as i32);
+        put::<f32>(base + INTERP, sanitize_interp(interp));
+    }
+}
+
+/// A weather type's name for the log: "Rain #8".
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn type_label(base: usize, idx: i32) -> String {
+    let Some(types) = (unsafe { Types::now(base) }) else { return format!("#{idx}") };
+    match usize::try_from(idx) {
+        Ok(i) if i < types.count => {
+            let name = name_of_hash(unsafe { types.kind(i) }).unwrap_or("?");
+            format!("{name} #{i}")
+        }
+        _ => "none".to_owned(),
+    }
+}
+
 /// A save was loaded: make the F10 line again at once.
 pub(crate) fn on_load() {
     if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -430,6 +473,12 @@ unsafe fn status_line(site: &Site) -> String {
     let rank = cycle.saturating_mul(2).saturating_add(half) as usize;
     let season = SEASONS.get(rank).map_or_else(|| format!("rank {rank}"), |s| (*s).to_owned());
     line.push_str(&format!("   Season: {season}"));
+    // The in-game time, for the season gate's hours.
+    let hour = unsafe { get::<i32>(site.base + site.clock + 16) };
+    let minute = unsafe { get::<i32>(site.base + site.clock + 20) };
+    if (0..24).contains(&hour) && (0..60).contains(&minute) {
+        line.push_str(&format!("   Time: {hour:02}:{minute:02}"));
+    }
     // Second line: the fix's name, the rain fix, and the F10 extras.
     let mut second = crate::weather::fix_version().map(str::to_owned).unwrap_or_default();
     second.push_str(&crate::weather::fix_extras());
@@ -469,6 +518,7 @@ pub(crate) fn install(w: &crate::hooks::Weather, base: usize) {
         force_type_idx: w.globals.force_type_idx,
         active_cycle_idx: w.globals.active_cycle_idx,
         active_season_idx: w.globals.active_season_idx,
+        clock: w.globals.clock,
     });
 }
 
@@ -500,6 +550,7 @@ mod tests {
     fn the_season_is_read_back_from_a_line() {
         assert_eq!(season_of("Weather: Rain   Season: Spring 1   Rain fix: dry"), Some("Spring 1"));
         assert_eq!(season_of("Weather: Sunny   Season: Winter 2"), Some("Winter 2"));
+        assert_eq!(season_of("Weather: Sunny   Season: Winter 2   Time: 01:30"), Some("Winter 2"));
         assert_eq!(season_of("Weather: waiting"), None);
     }
 
