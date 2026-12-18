@@ -9,7 +9,8 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 - **Florida Overhaul weather:** rain and storms in the dry seasons too, least in winter, with a 48-hour pause after winter rain; set how much with *Dry season rain*
 - **Season chances:** 8 seasons, each on, off or with its own chance from 10% to 100%, plus how long seasons last
 - **Weather chances:** set how often it rains, storms, or is foggy or cloudy, from 0% to 100%; the rain chance can apply all year or only in the rainy seasons
-- **Hurricanes:** off, rare (the default), or a daily chance up to 100%
+- **Hurricanes:** off, rare (the default), or a daily chance up to 100%; a hurricane rolls in smoothly with the weather schedule, in that season's own light
+- **Menu changes come in smoothly:** a new weather choice applies from the next weather, never with a jump
 - **Unseen season changes:** a new season is drawn at 06:00 and only comes in the dark of the night (22:00 to 04:50), behind the black screen as you wake from a sleep through the night, or behind a loading screen, so you don't see the light jump
 - **Shuffle:** a new season at once from the menu, with another day's weather
 - **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save)

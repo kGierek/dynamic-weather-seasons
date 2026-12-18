@@ -218,7 +218,7 @@ pub(crate) enum Look {
     Wet,
     /// Thunder.
     Storm,
-    /// The game's own hurricane: left as it is.
+    /// The hurricane: the game's own is left as it is.
     Hurricane,
     Other,
 }
@@ -271,6 +271,7 @@ pub(crate) unsafe fn type_for(base: usize, look: Look) -> Option<usize> {
         Look::Wet => &["shower", "rain"],
         Look::Fog => &["fog", "foggy", "misty", "mist"],
         Look::Clouds => &["overcast", "cloudy", "clouds", "overcast_light"],
+        Look::Hurricane => &["hurricane"],
         _ => &["clear", "sunny", "extrasunny"],
     };
     let types = unsafe { Types::now(base) }?;
@@ -278,6 +279,22 @@ pub(crate) unsafe fn type_for(base: usize, look: Look) -> Option<usize> {
         names.iter().find_map(|n| range.clone().find(|&i| unsafe { types.kind(i) } == joaat(n)))
     };
     find(0..FIRST_CYCLE_TYPE.min(types.count)).or_else(|| find(FIRST_CYCLE_TYPE..types.count))
+}
+
+/// The hurricane for the weather type `near`: the one of the same cycle (the
+/// nearest of that kind among the cycle types, so it has that season's
+/// light), else the base type.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn hurricane_near(base: usize, near: i32) -> Option<usize> {
+    let types = unsafe { Types::now(base) }?;
+    let want = joaat("hurricane");
+    let near = usize::try_from(near).unwrap_or(0);
+    (FIRST_CYCLE_TYPE..types.count)
+        .filter(|&i| unsafe { types.kind(i) } == want)
+        .min_by_key(|&i| i.abs_diff(near))
+        .or_else(|| (0..FIRST_CYCLE_TYPE.min(types.count)).find(|&i| unsafe { types.kind(i) } == want))
 }
 
 /// The two weathers on now (where the weather comes from and goes to) and
@@ -350,16 +367,6 @@ pub(crate) unsafe fn kinds_to_preview(base: usize) -> Vec<(usize, u32, Option<&'
 pub(crate) unsafe fn replace_current(base: usize, slot: usize, to: usize) {
     let addr = base + if slot == 0 { PREV_TYPE_IDX } else { NEXT_TYPE_IDX };
     unsafe { put::<i32>(addr, to as i32) };
-}
-
-/// The base weather type of this name (`"hurricane"`), by its own name hash.
-///
-/// # Safety
-/// As [`wet_level`].
-pub(crate) unsafe fn base_type_named(base: usize, name: &str) -> Option<usize> {
-    let types = unsafe { Types::now(base) }?;
-    let want = joaat(name);
-    (0..FIRST_CYCLE_TYPE.min(types.count)).find(|&i| unsafe { types.kind(i) } == want)
 }
 
 /// The weather on now: (where it comes from, where it goes, how far). `None`

@@ -12,14 +12,16 @@
 //!   it runs half as fast again until it has caught up. The save always gets
 //!   the title's own offset ([`before_save`]), never ours.
 //! - **Hurricanes.** On some days of the wet season (rank 5 rarely, rank 6
-//!   more often), a hurricane is brought in for a few hours with the title's
-//!   own overtime weather (as a script would), and handed back to the
-//!   schedule after. Missions and scripts keep their own weather.
+//!   more often), for a few hours each weather the schedule brings in is shown
+//!   as the hurricane ([`remap_types`]): it comes and goes with the schedule's
+//!   own blend, never at once (the overtime weather skips to its end in this
+//!   build). After a load or a wake-up it is there at once, unseen. Missions
+//!   and scripts keep their own weather.
 //! - **Weather types.** Right after the title's update has picked the two
 //!   current weathers, another can be shown in its place ([`remap_types`]), the
 //!   way the title itself puts a script's override there: so much of the
 //!   weather is storms, rain, fog or clouds. It is drawn once per weather type and day, and stays for
-//!   as long as that type is on; a new choice fades in.
+//!   as long as that type is on; a new choice comes with the next weather.
 
 use std::sync::Mutex;
 
@@ -50,8 +52,6 @@ const MAX_STEP_SEC: i32 = 600;
 
 /// Seconds a previewed weather takes to come in.
 const PREVIEW_FADE_SEC: f32 = 2.0;
-/// Seconds the hurricane takes to come in and to go.
-const HURRICANE_FADE_SEC: f32 = 60.0;
 
 #[derive(Default)]
 struct Climate {
@@ -66,8 +66,6 @@ struct Climate {
     offset_mine: Option<f32>,
     /// Non-zero while a weather-clock save hook is serializing `own_offset`.
     save_depth: u32,
-    /// The hurricane on now (its weather type), and the day it is for.
-    hurricane: Option<(i32, i32)>,
     hurricane_missing_warned: bool,
     /// The preview: the type it shows and its kind.
     preview: Option<i32>,
@@ -103,17 +101,12 @@ pub(super) struct Now {
     pub quiet: bool,
     /// A mission or a cutscene preset owns the weather.
     pub mission: bool,
-    pub force_type: i32,
-    /// The weather an overtime change is going to (-1: none).
-    pub over_type: i32,
-    pub cur_rank: i32,
 }
 
-/// Whether `force_type` is held by this module, a hurricane or the preview tool
-/// (the watchdog leaves it: each lets itself go).
+/// Whether `force_type` is held by this module's preview tool (the watchdog
+/// leaves it: it lets itself go).
 pub(super) fn holds(force_type: i32) -> bool {
-    force_type >= 0
-        && with(|c| c.hurricane.is_some_and(|(ty, _)| ty == force_type) || c.preview == Some(force_type))
+    force_type >= 0 && with(|c| c.preview == Some(force_type))
 }
 
 /// The F10 line's part for these options (empty when all are as the game).
@@ -140,7 +133,7 @@ pub(super) fn status() -> String {
         out.push_str(&format!("   Off: {}", off.join(", ")));
     }
     if crate::settings::hurricanes() != Hurricanes::Off {
-        out.push_str(if with(|c| c.hurricane.is_some()) { "   Hurricane!" } else { "   Hurricanes on" });
+        out.push_str(if with(|c| c.drawn.iter().any(|d| d.2 == Some(Look::Hurricane))) { "   Hurricane!" } else { "   Hurricanes on" });
     }
     out
 }
@@ -165,7 +158,6 @@ pub(super) unsafe fn tick(t: &At, now: &Now) {
         day_night(t, now);
         longer_rain(t, now);
         preview(t, now);
-        hurricanes(t, now);
         new_types(t, now);
     }
 }
@@ -399,7 +391,6 @@ pub(super) fn on_load() {
         c.shuffle_days = 0;
         c.drift_sec = 0.0;
         c.last_clock = None;
-        c.hurricane = None;
         c.preview = None;
         c.listed = false;
         c.types = None;
@@ -495,7 +486,10 @@ fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Loo
 /// On the title's thread, with the weather tables loaded.
 unsafe fn shown_in(t: &At, c: &mut Climate, ty: i32) -> i32 {
     let choices = *c.types.get_or_insert_with(crate::settings::weather_types);
-    if ty < 0 || choices == Types::default() {
+    let how = crate::settings::hurricanes();
+    // All as the game: nothing new is drawn, but what is on stays as drawn.
+    let off = choices == Types::default() && how == Hurricanes::Off;
+    if ty < 0 || (off && c.drawn.iter().all(|d| d.0 != ty)) {
         return ty;
     }
     unsafe {
@@ -507,6 +501,12 @@ unsafe fn shown_in(t: &At, c: &mut Climate, ty: i32) -> i32 {
             let clk = get::<DateTime>(t.g(g.clock));
             // The schedule's day: a shuffle moves it on.
             let day = t.days_since_year(&clk, 1970).wrapping_add(c.shuffle_days);
+            // A hurricane day: each weather that comes in now is the hurricane.
+            if look != Look::Hurricane && hurricane_window(day, rank, how).is_some_and(|w| w.contains(&clk.hour)) {
+                c.drawn.push((ty, rank, Some(Look::Hurricane)));
+                tracing::info!("weather: type #{ty} ({look:?}) shown as the hurricane (hurricane day, {:02}:{:02})", clk.hour, clk.minute);
+                return Some(Look::Hurricane);
+            }
             let mut to = replacement(look, ty, day, rank, choices);
             // Winter in the Florida overhaul: no new rain for 48 h after the last.
             if choices.florida
@@ -524,7 +524,21 @@ unsafe fn shown_in(t: &At, c: &mut Climate, ty: i32) -> i32 {
             }
             to
         });
-        to.and_then(|look| crate::sky::type_for(t.base, look)).map_or(ty, |i| i as i32)
+        let found = to.map(|look| {
+            let i = if look == Look::Hurricane {
+                crate::sky::hurricane_near(t.base, ty)
+            } else {
+                crate::sky::type_for(t.base, look)
+            };
+            (look, i)
+        });
+        if let Some((Look::Hurricane, None)) = found
+            && !c.hurricane_missing_warned
+        {
+            c.hurricane_missing_warned = true;
+            tracing::warn!("weather: no hurricane weather type in this build; hurricanes left out");
+        }
+        found.and_then(|f| f.1).map_or(ty, |i| i as i32)
     }
 }
 
@@ -537,31 +551,24 @@ pub(super) unsafe fn shown_as(t: &At, ty: u32) -> u32 {
     with(|c| unsafe { shown_in(t, c, ty as i32) }) as u32
 }
 
-/// Follows a new choice in the menu: fades to what the schedule's weather is
-/// shown as with it.
-///
-/// # Safety
-/// As [`tick`].
-unsafe fn new_types(t: &At, now: &Now) {
+/// Follows a new choice in the menu: from the next weather the schedule
+/// brings in, with its own blend. The weathers on now keep what they were
+/// drawn as (a fade here would skip to its end in this build: a jump).
+unsafe fn new_types(_t: &At, _now: &Now) {
     let want = crate::settings::weather_types();
-    // Read again: the preview or a hurricane may have just begun.
-    let g = &t.w.globals;
-    let free = now.quiet && unsafe { get::<i32>(t.g(g.over_type_idx)) == -1 && get::<i32>(t.g(g.force_type_idx)) < 0 };
-    let fade = with(|c| match c.types {
+    let changed = with(|c| match c.types {
+        Some(was) if was != want => {
+            c.types = Some(want);
+            true
+        }
         None => {
             c.types = Some(want);
             false
         }
-        Some(was) if was != want && free => {
-            c.types = Some(want);
-            c.drawn.clear();
-            true
-        }
         _ => false,
     });
-    if fade {
-        let to = unsafe { super::fade_to_schedule(t, &now.clk, 5.0, true) };
-        tracing::info!("weather: new choices, fading to type #{to}");
+    if changed {
+        tracing::info!("weather: new choices, from the next weather on");
     }
 }
 
@@ -572,7 +579,9 @@ unsafe fn new_types(t: &At, now: &Now) {
 /// # Safety
 /// On the title's thread, right after its dynamic weather update.
 pub(super) unsafe fn remap_types(t: &At) {
-    if with(|c| *c.types.get_or_insert_with(crate::settings::weather_types)) == Types::default() {
+    if with(|c| *c.types.get_or_insert_with(crate::settings::weather_types) == Types::default() && c.drawn.is_empty())
+        && crate::settings::hurricanes() == Hurricanes::Off
+    {
         return;
     }
     unsafe {
@@ -628,63 +637,6 @@ fn hurricane_window(day: i32, rank: i32, how: Hurricanes) -> Option<std::ops::Ra
     let start = 10 + ((x >> 16) % 6) as i32;
     let hours = 4 + ((x >> 24) % 4) as i32;
     Some(start..start + hours)
-}
-
-/// Brings a hurricane in on a hurricane day, and hands the weather back after.
-unsafe fn hurricanes(t: &At, now: &Now) {
-    let how = crate::settings::hurricanes();
-    let on = how != Hurricanes::Off;
-    let day = unsafe { t.days_since_year(&now.clk, 1970) };
-    let window = hurricane_window(day, now.cur_rank, how);
-    let hour = now.clk.hour;
-    let mut release = false;
-    let mut start: Option<i32> = None;
-    with(|c| {
-        if let Some((ty, for_day)) = c.hurricane {
-            let still_ours = now.force_type == ty || (now.force_type < 0 && now.over_type == ty);
-            if now.mission || !still_ours {
-                // A mission or a script took the weather (or it was let go elsewhere).
-                c.hurricane = None;
-                tracing::info!("weather: hurricane left to the mission or script that took the weather");
-                return;
-            }
-            let still = on && for_day == day && window.as_ref().is_some_and(|w| w.contains(&hour));
-            if !still {
-                c.hurricane = None;
-                release = true;
-            }
-            return;
-        }
-        if on && now.quiet && c.preview.is_none() && window.as_ref().is_some_and(|w| w.contains(&hour)) {
-            match unsafe { crate::sky::base_type_named(t.base, "hurricane") } {
-                Some(ty) => start = Some(ty as i32),
-                None => {
-                    if !c.hurricane_missing_warned {
-                        c.hurricane_missing_warned = true;
-                        tracing::warn!("weather: no hurricane weather type in this build; hurricanes left out");
-                    }
-                }
-            }
-        }
-        if let Some(ty) = start {
-            c.hurricane = Some((ty, day));
-        }
-    });
-    unsafe {
-        if let Some(ty) = start {
-            t.lock_mutex();
-            t.start_overtime_weather(ty as u32, HURRICANE_FADE_SEC, 1);
-            t.unlock_mutex();
-            tracing::info!(
-                "weather: hurricane coming in (type #{ty}) until {:02}:00",
-                window.as_ref().map_or(0, |w| w.end)
-            );
-        }
-        if release {
-            let to = back_to_schedule(t, &now.clk, HURRICANE_FADE_SEC);
-            tracing::info!("weather: hurricane passing, back to the schedule (type #{to})");
-        }
-    }
 }
 
 #[cfg(test)]

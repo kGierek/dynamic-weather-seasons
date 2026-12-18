@@ -2314,7 +2314,7 @@ extern "system" fn hook_update_dynamic() {
             }
 
             // Fix 7: Free-roam orphaned-lock / freeze watchdog.
-            // The hurricane (F10 option) is held on purpose; it lets itself go.
+            // The preview (F10 option) is held on purpose; it lets itself go.
             let has_lock = (force_type >= 0 && !climate::holds(force_type)) || frozen != 0;
             let in_freeroam =
                 on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
@@ -2410,9 +2410,6 @@ extern "system" fn hook_update_dynamic() {
                 // night, which kept the longer rain and the F10 weather off then.
                 quiet: on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active,
                 mission: on_mission != 0,
-                force_type,
-                over_type,
-                cur_rank,
             },
         );
         crate::sky::refresh_status();
