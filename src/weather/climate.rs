@@ -86,7 +86,7 @@ struct Climate {
     types_listed: bool,
     /// The missions' own weather types: (type, own name hash).
     missions: Vec<(i32, u32)>,
-    /// Pastel sky types on now, and whether each is shown as the cloudy one.
+    /// High pressure types on now, and whether each is shown as the cloudy one.
     pastel: Vec<(i32, bool)>,
     /// The schedule's types on now and what each is shown as from every season
     /// or of the missions ([`mixed`]).
@@ -787,11 +787,11 @@ unsafe fn mixed(t: &At, c: &mut Climate, ty: i32, to: i32) -> i32 {
     shown
 }
 
-/// How often in 100 a Pastel sky comes in as the cloudy one (a base type the
+/// How often in 100 a High pressure comes in as the cloudy one (a base type the
 /// game never puts on itself).
 const PASTEL_CLOUDY: u32 = 15;
 
-/// Now and then a Pastel sky (`ty`, shown for the schedule's `key`) is the
+/// Now and then a High pressure (`ty`, shown for the schedule's `key`) is the
 /// cloudy one instead: drawn once as it comes in, kept while `key` is on (so
 /// nothing changes at midnight).
 ///
@@ -809,7 +809,7 @@ unsafe fn pastel_cloudy(t: &At, c: &mut Climate, key: i32, ty: i32) -> i32 {
             let cloudy = dice(day, key, 0x9A57) % 100 < PASTEL_CLOUDY;
             c.pastel.push((key, cloudy));
             if cloudy {
-                tracing::info!("weather: type #{ty} (Pastel sky) shown as Pastel sky (cloudy)");
+                tracing::info!("weather: type #{ty} (High pressure) shown as High pressure (cloudy)");
             }
             cloudy
         }
@@ -924,7 +924,7 @@ pub(super) unsafe fn remap_types(t: &At) {
 }
 
 /// [`remap_types`] without the fade: the menu's choices, hurricanes, the
-/// cloudy Pastel sky and the weathers from every season.
+/// cloudy High pressure and the weathers from every season.
 ///
 /// # Safety
 /// As [`remap_types`].

@@ -70,11 +70,12 @@ pub(crate) fn joaat(name: &str) -> u32 {
 /// Kinds the game's cycle uses whose names are not known, by their hash, with
 /// what they look like in game (seen with the F10 preview tool, build 1.0.2.1).
 const SEEN_KINDS: &[(u32, &str)] = &[
-    (0xF5A8_7B65, "Pastel sky"),    // sunny, thin clouds, pink-blue sky with a hint of violet (#17)
+    // `highpressure`: sunny, thin clouds, pink-blue sky with a hint of violet (#17).
+    (0xF5A8_7B65, "High pressure"),
     (0xD978_B73F, "Partly cloudy"), // blue sky, many clouds, a light breeze (#28)
     (0xE772_2212, "Fair"),          // blue sky, some clouds (#32)
     // Base types only, in no season's cycle: the game never puts them on itself.
-    (0xA528_5968, "Pastel sky (cloudy)"), // Pastel sky with more clouds (#15)
+    (0xA528_5968, "High pressure (cloudy)"), // High pressure with more clouds (#15)
     (0xCD48_9A71, "Cirrocumulus"),     // many small clouds close together (#16)
 ];
 
@@ -526,7 +527,7 @@ pub(crate) unsafe fn set_tc_module(base: usize, index: i32) {
 const PASTEL: u32 = 0xF5A8_7B65;
 const PASTEL_CLOUDY: u32 = 0xA528_5968;
 
-/// Whether weather type `idx` is a Pastel sky (not the cloudy one).
+/// Whether weather type `idx` is a High pressure (not the cloudy one).
 ///
 /// # Safety
 /// As [`wet_level`].
@@ -535,7 +536,7 @@ pub(crate) unsafe fn is_pastel(base: usize, idx: i32) -> bool {
     usize::try_from(idx).ok().filter(|&i| i < types.count).is_some_and(|i| unsafe { types.kind(i) } == PASTEL)
 }
 
-/// The cloudy Pastel sky (base type #15 in 1.0.2.1).
+/// The cloudy High pressure (base type #15 in 1.0.2.1).
 ///
 /// # Safety
 /// As [`wet_level`].
@@ -735,8 +736,8 @@ mod tests {
         // Seen in 1.0.2.1's cycle types.
         assert_eq!(name_of_hash(0x7E85_4040), Some("Scattered clouds"));
         assert_eq!(name_of_hash(0x2547_E9AC), Some("Mist"));
-        assert_eq!(name_of_hash(0xF5A8_7B65), Some("Pastel sky"), "named from the F10 preview");
-        assert_eq!((name_of_hash(0xA528_5968), name_of_hash(0xCD48_9A71)), (Some("Pastel sky (cloudy)"), Some("Cirrocumulus")));
+        assert_eq!((joaat("highpressure"), name_of_hash(0xF5A8_7B65)), (0xF5A8_7B65, Some("High pressure")), "the game's own name");
+        assert_eq!((name_of_hash(0xA528_5968), name_of_hash(0xCD48_9A71)), (Some("High pressure (cloudy)"), Some("Cirrocumulus")));
     }
 
     #[test]

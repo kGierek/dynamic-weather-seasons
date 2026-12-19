@@ -920,7 +920,7 @@ mod tests {
         assert!(shot("back").contains("6 of 8 on"));
         assert_eq!(MENU.lock().unwrap().sel, 4, "back where it was left");
         // The preview, with more kinds than fit.
-        let names = ["Clear", "Extra sunny", "Fair", "Partly cloudy", "Pastel sky", "Scattered clouds", "Sunny", "Cloudy", "Light overcast",
+        let names = ["Clear", "Extra sunny", "Fair", "Partly cloudy", "High pressure", "Scattered clouds", "Sunny", "Cloudy", "Light overcast",
             "Overcast", "Fog", "Mist", "Drizzle", "Heavy rain", "Rain", "Shower", "Thunder", "Thunderstorm", "Tropical storm", "Hurricane"];
         let mut kinds: Vec<_> = names.iter().enumerate().map(|(i, &n)| (i as u32, Some(n))).collect();
         kinds.push((0xABCD_1234, None));
