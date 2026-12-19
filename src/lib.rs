@@ -9,10 +9,12 @@ mod inputs;
 mod lang;
 mod loader;
 mod menu;
+mod names;
 mod pad;
 mod rain;
 mod settings;
 mod sky;
+mod snow;
 mod vh;
 mod weather;
 

@@ -22,8 +22,14 @@
 //!   way the title itself puts a script's override there: so much of the
 //!   weather is storms, rain, fog or clouds. It is drawn once per weather type and day, and stays for
 //!   as long as that type is on; a new choice comes with the next weather.
+//! - **Weathers from every season and the missions'.** On top of that the type
+//!   shown can be any type of the same look, of any season (or one of the
+//!   missions' own), drawn the same way ([`mixed`]).
+//! - **Falling snow.** The game's hail flakes ([`crate::snow`]), put on for the
+//!   two weathers on now as the menu has it ([`snow`]); never in a save.
 
 use std::sync::Mutex;
+use std::time::Instant;
 
 use super::{
     At, DateTime, SeasonDayState, WeatherEvalOut, add_shifted_offset, clock_is_valid, get,
@@ -76,6 +82,24 @@ struct Climate {
     drawn: Vec<(i32, i32, Option<Look>)>,
     /// Whether the menu has the list of kinds.
     listed: bool,
+    /// The menu has the types and the mission weathers.
+    types_listed: bool,
+    /// The missions' own weather types: (type, own name hash).
+    missions: Vec<(i32, u32)>,
+    /// Pastel sky types on now, and whether each is shown as the cloudy one.
+    pastel: Vec<(i32, bool)>,
+    /// The schedule's types on now and what each is shown as from every season
+    /// or of the missions ([`mixed`]).
+    mixed: Vec<(i32, i32)>,
+    /// The types on now and the snow's draw for each, 0 to 99 ([`snow`]).
+    rolls: Vec<(i32, u32)>,
+    /// The hail timecycle module (falling snow) is on, put there by this.
+    flakes_mine: bool,
+    /// A save has it off: on again after the save.
+    flakes_saved: bool,
+    /// A fade this module draws itself (the title's own overtime fade skips to
+    /// its end in this build: a jump).
+    ramp: Option<Ramp>,
     /// Florida overhaul, winter: the last in-game second (since 1970) a wet
     /// weather was on; no new rain for `WINTER_DRY_SEC` after it.
     last_winter_wet: Option<i64>,
@@ -85,6 +109,22 @@ struct Climate {
     /// A shuffle was just made: the title's offset put back to its own by the
     /// season switch is expected, not a reason to drop the days.
     shuffled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ramp {
+    from: i32,
+    to: i32,
+    start: Instant,
+    sec: f32,
+    /// At the end, `to` is held (a switch or the preview); else the schedule goes on.
+    hold: bool,
+}
+
+/// How far a fade of `sec` seconds is after `elapsed`, eased at both ends.
+fn ramp_at(elapsed: f32, sec: f32) -> f32 {
+    let p = if sec <= 0.0 { 1.0 } else { (elapsed / sec).clamp(0.0, 1.0) };
+    p * p * (3.0 - 2.0 * p)
 }
 
 static CLIMATE: Mutex<Option<Climate>> = Mutex::new(None);
@@ -157,7 +197,9 @@ pub(super) unsafe fn tick(t: &At, now: &Now) {
     unsafe {
         day_night(t, now);
         longer_rain(t, now);
+        lists(t);
         preview(t, now);
+        snow(t, now);
         new_types(t, now);
     }
 }
@@ -165,8 +207,8 @@ pub(super) unsafe fn tick(t: &At, now: &Now) {
 /// The weather preview: holds the weather kind picked in the menu as a script
 /// would; off (or a mission) gives the weather back to the schedule.
 unsafe fn preview(t: &At, now: &Now) {
-    let mut show: Option<(i32, &'static str)> = None;
-    let mut release = false;
+    let mut show: Option<(i32, String, f32)> = None;
+    let mut release: Option<f32> = None;
     with(|c| {
         if !c.listed {
             let kinds = unsafe { crate::sky::kinds_to_preview(t.base) };
@@ -179,9 +221,22 @@ unsafe fn preview(t: &At, now: &Now) {
         if now.mission && crate::settings::preview_kind().is_some() {
             crate::settings::set_preview_kind(None);
         }
+        if now.mission && crate::settings::preview_type().is_some() {
+            crate::settings::set_preview_type(None);
+        }
+        // One of all the types (kind 0) comes before a kind.
+        if let Some(ty) = crate::settings::preview_type() {
+            if c.preview != Some(ty) || c.preview_kind != 0 {
+                c.preview = Some(ty);
+                c.preview_kind = 0;
+                let name = usize::try_from(ty).ok().and_then(crate::settings::type_name).unwrap_or_else(|| format!("#{ty}"));
+                show = Some((ty, name, PREVIEW_FADE_SEC));
+            }
+            return;
+        }
         let Some(kind) = crate::settings::preview_kind() else {
             if c.preview.take().is_some() {
-                release = !now.mission;
+                release = (!now.mission).then_some(5.0);
                 tracing::info!("preview: off");
             }
             return;
@@ -194,30 +249,161 @@ unsafe fn preview(t: &At, now: &Now) {
             Some((ty, _, name)) => {
                 c.preview = Some(ty as i32);
                 c.preview_kind = kind;
-                show = Some((ty as i32, name.unwrap_or("no known name")));
+                show = Some((ty as i32, name.unwrap_or("no known name").to_owned(), PREVIEW_FADE_SEC));
             }
             None => crate::settings::set_preview_kind(None),
         }
     });
     unsafe {
-        if let Some((ty, name)) = show {
-            t.lock_mutex();
-            t.start_overtime_weather(ty as u32, PREVIEW_FADE_SEC, 1);
-            t.unlock_mutex();
-            tracing::info!("preview: type #{ty} ({name})");
+        if let Some((ty, name, fade)) = show {
+            start_ramp(t, ty, fade, true);
+            tracing::info!("preview: type #{ty} ({name}), over {fade} s");
         }
-        if release {
-            back_to_schedule(t, &now.clk, 5.0);
+        if let Some(fade) = release {
+            // The hold ends at once on what is shown now, then the fade to the schedule.
+            let here = shown_now(t);
+            if here >= 0 {
+                t.lock_mutex();
+                t.start_overtime_weather(here as u32, 0.1, 0);
+                t.unlock_mutex();
+            }
+            let to = schedule_target(t, &now.clk);
+            start_ramp(t, to as i32, fade, false);
         }
     }
 }
 
-/// Hands the weather back to the schedule: an overtime change to what it
-/// has now, over `fade_sec`, then the schedule again.
+/// Once a session, with the weather table loaded: the menu gets every weather
+/// type (for the preview) and the mission weathers.
 ///
 /// # Safety
 /// On the title's thread, after its weather update.
-unsafe fn back_to_schedule(t: &At, clk: &DateTime, fade_sec: f32) -> u32 {
+unsafe fn lists(t: &At) {
+    if with(|c| c.types_listed) {
+        return;
+    }
+    let types = unsafe { crate::sky::types_to_preview(t.base) };
+    if types.is_empty() {
+        return;
+    }
+    let missions = unsafe { crate::sky::mission_types(t.base) };
+    let kinds = unsafe { crate::sky::snow_kinds(t.base) };
+    tracing::info!(
+        "weather: {} weather types, {} of them the missions'; {} kinds can bring snow",
+        types.len(),
+        missions.len(),
+        kinds.len()
+    );
+    crate::settings::set_type_names(types);
+    crate::settings::set_snow_kinds(kinds);
+    crate::settings::set_missions(missions.iter().map(|m| (m.1, m.2.clone())).collect());
+    with(|c| {
+        c.missions = missions.iter().map(|m| (m.0 as i32, m.1)).collect();
+        c.types_listed = true;
+    });
+}
+
+/// Falling snow: on while the two weathers on now bring it, as the menu has
+/// it; off in a mission unless the menu says otherwise. Left alone while
+/// something else (another mod, the game) has a timecycle module there.
+///
+/// # Safety
+/// On the title's thread, after its weather update.
+unsafe fn snow(t: &At, now: &Now) {
+    unsafe {
+        let g = &t.w.globals;
+        let choice = crate::settings::snow();
+        let rank = (get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx))) as i32;
+        let season = match choice.when {
+            crate::snow::When::Off => false,
+            crate::snow::When::Winter => winter(rank),
+            crate::snow::When::Always => true,
+        };
+        let christmas = choice.christmas && crate::snow::is_christmas(now.clk.month, now.clk.day);
+        let blend = crate::sky::blend_now(t.base);
+        let mut want = false;
+        if (season || christmas) && (!now.mission || choice.missions)
+            && let Some((prev, next, interp)) = blend
+        {
+            let day = t.days_since_year(&now.clk, 1970).wrapping_add(with(|c| c.shuffle_days));
+            let (w_prev, w_next) = if next >= 0 { (1.0 - interp, interp) } else { (1.0, 0.0) };
+            let slot = |ty: i32, weight: f32| {
+                if ty < 0 {
+                    return (false, false, 0.0);
+                }
+                let sky = crate::sky::sky_of(t.base, ty).unwrap_or(crate::snow::Sky::Never);
+                let (roll, mission) = with(|c| {
+                    let mission = c.missions.iter().find(|m| m.0 == ty).map(|m| m.1);
+                    let roll = match c.rolls.iter().find(|r| r.0 == ty) {
+                        Some(r) => r.1,
+                        None => {
+                            let roll = dice(day, ty, 0x5A0) % 100;
+                            c.rolls.push((ty, roll));
+                            roll
+                        }
+                    };
+                    (roll, mission)
+                });
+                // The menu's lists: a mission weather by its own, the others by their kind.
+                let listed = match mission {
+                    Some(own) => crate::settings::ticked(crate::settings::Ticks::SnowMissions, own),
+                    None => crate::sky::kind_of(t.base, ty).is_some_and(|k| crate::settings::ticked(crate::settings::Ticks::SnowKinds, k)),
+                };
+                (listed && crate::snow::snows(sky, &choice, roll, season, christmas), sky == crate::snow::Sky::Wet, weight)
+            };
+            want = crate::snow::flakes([slot(prev, w_prev), slot(next, w_next)]);
+        }
+        if let Some((prev, next, _)) = blend {
+            with(|c| c.rolls.retain(|r| r.0 == prev || r.0 == next));
+        }
+        let cur = crate::sky::tc_module(t.base);
+        with(|c| {
+            // A save started meanwhile: the falling snow waits for its end.
+            if c.save_depth > 0 {
+                return;
+            }
+            if c.flakes_mine && cur != crate::sky::TC_HAIL && cur != crate::sky::TC_NONE {
+                // Something else put its own module there: it has it now.
+                c.flakes_mine = false;
+                tracing::info!("weather: falling snow: the timecycle module is {cur} now, not ours");
+            }
+            if want && cur == crate::sky::TC_NONE {
+                crate::sky::set_tc_module(t.base, crate::sky::TC_HAIL);
+                c.flakes_mine = true;
+                tracing::info!("weather: falling snow on");
+            } else if want && !c.flakes_mine && cur != crate::sky::TC_HAIL {
+                static SAID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+                if SAID.swap(cur, std::sync::atomic::Ordering::Relaxed) != cur {
+                    tracing::info!("weather: falling snow waits: the timecycle module is {cur}");
+                }
+            } else if !want && c.flakes_mine {
+                if cur == crate::sky::TC_HAIL {
+                    crate::sky::set_tc_module(t.base, crate::sky::TC_NONE);
+                }
+                c.flakes_mine = false;
+                tracing::info!("weather: falling snow off");
+            }
+        });
+    }
+}
+
+/// The weather type on screen now: the one the blend is nearer to.
+///
+/// # Safety
+/// On the title's thread.
+unsafe fn shown_now(t: &At) -> i32 {
+    match unsafe { crate::sky::blend_now(t.base) } {
+        Some((prev, next, interp)) if next >= 0 && (interp >= 0.5 || prev < 0) => next,
+        Some((prev, _, _)) => prev,
+        None => -1,
+    }
+}
+
+/// What the schedule shows now (with the menu's choices).
+///
+/// # Safety
+/// On the title's thread, after its weather update.
+unsafe fn schedule_target(t: &At, clk: &DateTime) -> u32 {
     unsafe {
         let g = &t.w.globals;
         let mut probe = *clk;
@@ -225,11 +411,45 @@ unsafe fn back_to_schedule(t: &At, clk: &DateTime, fade_sec: f32) -> u32 {
         let mut sd = SeasonDayState::default();
         let mut out = WeatherEvalOut::default();
         t.eval_dynamic_at_date(&mut probe, &mut sd, &mut out);
-        let to = shown_as(t, out.next_type);
-        t.lock_mutex();
-        t.start_overtime_weather(to, fade_sec, 0);
-        t.unlock_mutex();
-        to
+        shown_as(t, out.next_type)
+    }
+}
+
+/// Starts a fade from what is on screen to `to` over `sec`, drawn by
+/// [`apply_ramp`] after each of the title's weather updates.
+///
+/// # Safety
+/// On the title's thread.
+unsafe fn start_ramp(t: &At, to: i32, sec: f32, hold: bool) {
+    let from = unsafe { shown_now(t) };
+    let from = if from < 0 { to } else { from };
+    with(|c| c.ramp = (to >= 0).then(|| Ramp { from, to, start: Instant::now(), sec, hold }));
+}
+
+/// Draws the fade on the two current weathers; at its end a switch is held
+/// (on the type already shown: no jump) or the schedule goes on.
+///
+/// # Safety
+/// On the title's thread, right after its weather update.
+unsafe fn apply_ramp(t: &At) {
+    let Some(r) = with(|c| c.ramp) else { return };
+    unsafe {
+        if get::<u8>(t.g(t.w.globals.on_mission_flag)) != 0 {
+            with(|c| c.ramp = None);
+            return;
+        }
+        let p = ramp_at(r.start.elapsed().as_secs_f32(), r.sec);
+        if p < 1.0 {
+            crate::sky::set_blend(t.base, r.from as usize, r.to as usize, p);
+            return;
+        }
+        with(|c| c.ramp = None);
+        crate::sky::set_blend(t.base, r.to as usize, r.to as usize, 1.0);
+        if r.hold {
+            t.lock_mutex();
+            t.start_overtime_weather(r.to as u32, 0.1, 1);
+            t.unlock_mutex();
+        }
     }
 }
 
@@ -334,6 +554,13 @@ pub(super) unsafe fn before_save(t: &At) -> Option<f32> {
         if c.save_depth != 1 {
             return None;
         }
+        // The falling snow never goes into a save: the game's none is put
+        // back, and the snow again right after the save.
+        if c.flakes_mine && unsafe { crate::sky::tc_module(t.base) } == crate::sky::TC_HAIL {
+            unsafe { crate::sky::set_tc_module(t.base, crate::sky::TC_NONE) };
+            c.flakes_mine = false;
+            c.flakes_saved = true;
+        }
         // The longer rain's and the shuffle's offset never go into a save: the title's own does.
         let mine = c.offset_mine?;
         let own = c.own_offset?;
@@ -355,6 +582,10 @@ pub(super) unsafe fn after_save(t: &At, mine: Option<f32>) {
         c.save_depth = c.save_depth.saturating_sub(1);
         if c.save_depth != 0 {
             return;
+        }
+        if std::mem::take(&mut c.flakes_saved) && unsafe { crate::sky::tc_module(t.base) } == crate::sky::TC_NONE {
+            unsafe { crate::sky::set_tc_module(t.base, crate::sky::TC_HAIL) };
+            c.flakes_mine = true;
         }
         let Some(mine) = mine else { return };
         if let (Some(active), Some(own)) = (c.offset_mine, c.own_offset)
@@ -384,6 +615,7 @@ pub(super) fn shift_day(seed: u64) -> i32 {
 /// A save was loaded: its offset and weather are the title's own.
 pub(super) fn on_load() {
     crate::settings::set_preview_kind(None);
+    crate::settings::set_preview_type(None);
     with(|c| {
         // `scale_mine` stays: the minute scale is not in the save, ours lives on.
         c.offset_mine = None;
@@ -393,6 +625,10 @@ pub(super) fn on_load() {
         c.last_clock = None;
         c.preview = None;
         c.listed = false;
+        c.pastel.clear();
+        c.mixed.clear();
+        c.rolls.clear();
+        c.ramp = None;
         c.types = None;
         c.drawn.clear();
     });
@@ -485,6 +721,107 @@ fn replacement(look: Look, ty: i32, day: i32, rank: i32, c: Types) -> Option<Loo
 /// # Safety
 /// On the title's thread, with the weather tables loaded.
 unsafe fn shown_in(t: &At, c: &mut Climate, ty: i32) -> i32 {
+    let to = unsafe { shown_by_menu(t, c, ty) };
+    let to = unsafe { mixed(t, c, ty, to) };
+    unsafe { pastel_cloudy(t, c, ty, to) }
+}
+
+/// Mission weathers on while the weathers are from their season only: how
+/// often in 100 a weather is one of the missions' (of the same look).
+const MISSION_SHARE: u32 = 10;
+
+/// The type shown for the schedule's `ty` (shown as `to` by the menu's
+/// choices) with the weathers from every season and the missions': any type of
+/// the same look from all of them, or now and then a mission's. Drawn once
+/// per type and day, kept while `ty` is on (a new choice comes with the next
+/// weather, as the menu's others).
+///
+/// # Safety
+/// As [`shown_in`].
+unsafe fn mixed(t: &At, c: &mut Climate, ty: i32, to: i32) -> i32 {
+    if ty < 0 || to < 0 {
+        return to;
+    }
+    if let Some(m) = c.mixed.iter().find(|m| m.0 == ty) {
+        return m.1;
+    }
+    // A type this put there itself is never drawn again (nothing chains).
+    if c.mixed.iter().any(|m| m.1 == ty) {
+        return to;
+    }
+    let every = crate::settings::every_season();
+    let missions = crate::settings::mission_weathers();
+    let look = unsafe { crate::sky::look_of(t.base, to) };
+    let shown = match look {
+        Some(look) if (every || missions) && !matches!(look, Look::Hurricane | Look::Other) => unsafe {
+            let ours: Vec<usize> = if missions {
+                crate::sky::mission_types(t.base)
+                    .into_iter()
+                    .filter(|m| crate::settings::mission_on(m.1) && crate::sky::look_of(t.base, m.0 as i32) == Some(look))
+                    .map(|m| m.0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let clk = get::<DateTime>(t.g(t.w.globals.clock));
+            let day = t.days_since_year(&clk, 1970).wrapping_add(c.shuffle_days);
+            let roll = dice(day, ty, 0x7E5) as usize;
+            if every {
+                // Tropical storms in every season only with hurricanes in every season.
+                let anywhere = matches!(crate::settings::hurricanes(), Hurricanes::Chance(_));
+                let mut pool = crate::sky::types_like(t.base, to, anywhere);
+                pool.extend(ours);
+                pool.get(roll % pool.len().max(1)).map_or(to, |&i| i as i32)
+            } else if !ours.is_empty() && (roll % 100) < MISSION_SHARE as usize {
+                ours[(roll / 100) % ours.len()] as i32
+            } else {
+                to
+            }
+        },
+        _ => to,
+    };
+    c.mixed.push((ty, shown));
+    if shown != to {
+        tracing::info!("weather: type #{ty} shown as #{shown} ({})", if every { "every season" } else { "mission weathers" });
+    }
+    shown
+}
+
+/// How often in 100 a Pastel sky comes in as the cloudy one (a base type the
+/// game never puts on itself).
+const PASTEL_CLOUDY: u32 = 15;
+
+/// Now and then a Pastel sky (`ty`, shown for the schedule's `key`) is the
+/// cloudy one instead: drawn once as it comes in, kept while `key` is on (so
+/// nothing changes at midnight).
+///
+/// # Safety
+/// As [`shown_in`].
+unsafe fn pastel_cloudy(t: &At, c: &mut Climate, key: i32, ty: i32) -> i32 {
+    if ty < 0 || !unsafe { crate::sky::is_pastel(t.base, ty) } {
+        return ty;
+    }
+    let cloudy = match c.pastel.iter().find(|p| p.0 == key) {
+        Some(p) => p.1,
+        None => {
+            let clk = unsafe { get::<DateTime>(t.g(t.w.globals.clock)) };
+            let day = unsafe { t.days_since_year(&clk, 1970) }.wrapping_add(c.shuffle_days);
+            let cloudy = dice(day, key, 0x9A57) % 100 < PASTEL_CLOUDY;
+            c.pastel.push((key, cloudy));
+            if cloudy {
+                tracing::info!("weather: type #{ty} (Pastel sky) shown as Pastel sky (cloudy)");
+            }
+            cloudy
+        }
+    };
+    if cloudy { unsafe { crate::sky::pastel_cloudy_type(t.base) }.map_or(ty, |i| i as i32) } else { ty }
+}
+
+/// The menu's weather choices and hurricanes, for [`shown_in`].
+///
+/// # Safety
+/// As [`shown_in`].
+unsafe fn shown_by_menu(t: &At, c: &mut Climate, ty: i32) -> i32 {
     let choices = *c.types.get_or_insert_with(crate::settings::weather_types);
     let how = crate::settings::hurricanes();
     // All as the game: nothing new is drawn, but what is on stays as drawn.
@@ -579,11 +916,19 @@ unsafe fn new_types(_t: &At, _now: &Now) {
 /// # Safety
 /// On the title's thread, right after its dynamic weather update.
 pub(super) unsafe fn remap_types(t: &At) {
-    if with(|c| *c.types.get_or_insert_with(crate::settings::weather_types) == Types::default() && c.drawn.is_empty())
-        && crate::settings::hurricanes() == Hurricanes::Off
-    {
-        return;
+    unsafe {
+        remap_menu(t);
+        // Over what the menu put there: a fade of this module's own.
+        apply_ramp(t);
     }
+}
+
+/// [`remap_types`] without the fade: the menu's choices, hurricanes, the
+/// cloudy Pastel sky and the weathers from every season.
+///
+/// # Safety
+/// As [`remap_types`].
+unsafe fn remap_menu(t: &At) {
     unsafe {
         let g = &t.w.globals;
         let clk = get::<DateTime>(t.g(g.clock));
@@ -605,6 +950,8 @@ pub(super) unsafe fn remap_types(t: &At) {
                 }
             }
             c.drawn.retain(|d| looks.iter().any(|l| l.0 == d.0));
+            c.pastel.retain(|p| looks.iter().any(|l| l.0 == p.0));
+            c.mixed.retain(|m| looks.iter().any(|l| l.0 == m.0 || l.0 == m.1));
             // Winter in the Florida overhaul: when it was last wet on screen.
             let rank = (get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx))) as i32;
             if c.types.is_some_and(|ty| ty.florida)
@@ -642,6 +989,19 @@ fn hurricane_window(day: i32, rank: i32, how: Hurricanes) -> Option<std::ops::Ra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fades_ease_from_start_to_end() {
+        assert_eq!((ramp_at(0.0, 10.0), ramp_at(5.0, 10.0), ramp_at(10.0, 10.0), ramp_at(99.0, 10.0)), (0.0, 0.5, 1.0, 1.0));
+        assert_eq!(ramp_at(1.0, 0.0), 1.0);
+        assert!(ramp_at(1.0, 10.0) < 0.1 && ramp_at(9.0, 10.0) > 0.9);
+    }
+
+    #[test]
+    fn the_cloudy_pastel_sky_is_rare() {
+        let n = (0..10_000).filter(|&d| dice(d, 17, 0x9A57) % 100 < PASTEL_CLOUDY).count();
+        assert!((1200..1800).contains(&n), "{n} of 10000");
+    }
 
     #[test]
     fn winter_waits_48_hours_after_rain() {

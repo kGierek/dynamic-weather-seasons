@@ -15,7 +15,9 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 - **Shuffle:** a new season at once from the menu, with another day's weather
 - **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save)
 - **Rain length:** up to 3 times longer
-- **Weather preview:** pick a weather type and see it right away
+- **Falling snow:** the game's own white flakes, in winter only or in every season; set how often it snows in dry weather and how often instead of rain, 0% to 100% each (instead of rain, no rain falls or sounds), and in which dry weathers, rains and mission weathers it can snow; a White Christmas (24 to 26 December) and snow in missions on or off
+- **Weather types:** the weathers of every season at any time (the default), or each season's own, as the game has them; never snow or hurricanes from it (tropical storms only where the season has them, or anywhere with hurricanes at a % chance); and the missions' own weathers in free roam too, each on or off
+- **Weather preview:** pick a weather and see it right away, from the kinds of weather or from all 168 weather types by name
 - **Day and night length:** 50% to 400%, set separately
 - **Rain Fix built in:** works with your launcher's own Rain Fix on or off
 - **Menu for keyboard and controller:** 5 colour themes, adjustable size, position and background, and a clock (in game, real time, or both)
@@ -71,6 +73,7 @@ Copy the log **before starting the game again**: each start overwrites it.
 
 This is a modified version of [larp-weather-fix](https://github.com/sov87/larp-weather-fix) by sov87 (GPL-3.0-or-later),
 changed by lagman in December 2026: rebuilt as a ViceHook plugin, with season modes and chances, unseen season changes,
-weather chances and time options, a weather preview, a built-in Rain Fix and an in-game menu in 16 languages.
+weather chances and time options, a weather preview, falling snow, weathers from every season and the missions',
+a built-in Rain Fix and an in-game menu in 16 languages.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.

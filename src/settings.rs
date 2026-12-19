@@ -2,7 +2,7 @@
 //! weather code on the title's own threads, kept in `DynamicWeatherSeasons.ini`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI8, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) struct Choice {
@@ -21,6 +21,8 @@ const SWITCH: &[&str] = &["off", "on"];
 /// How much of the weather is of a kind: the game's, or this part of it.
 const SHARE: &[&str] = &["default", "0%", "10%", "25%", "50%", "75%", "100%"];
 const SHARE_LESS: &[&str] = &["default", "less", "0%", "10%", "25%", "50%", "75%", "100%"];
+/// How often in 100 a weather brings snow.
+const SNOW_SHARE: &[&str] = &["0%", "5%", "10%", "15%", "25%", "35%", "50%", "75%", "100%"];
 const TIMES: &[&str] = &["50%", "75%", "100%", "125%", "150%", "175%", "200%", "250%", "300%", "400%"];
 
 pub(crate) const MODE: usize = 0;
@@ -50,8 +52,20 @@ pub(crate) const AFTER: usize = 18;
 pub(crate) const CLOCK: usize = 19;
 /// Florida overhaul: how much the dry seasons rain, against the mod's own.
 pub(crate) const DRY_RAIN: usize = 20;
+/// Falling snow: off, winter only, every season.
+pub(crate) const SNOW: usize = 21;
+/// How often a dry or cloudy weather brings snow.
+pub(crate) const SNOW_DRY: usize = 22;
+/// How often a rain is snow instead.
+pub(crate) const SNOW_RAIN: usize = 23;
+pub(crate) const CHRISTMAS: usize = 24;
+pub(crate) const SNOW_MISSIONS: usize = 25;
+/// The weathers of their own season only, or of every season.
+pub(crate) const WEATHERS_FROM: usize = 26;
+/// The missions' own weathers in free roam too.
+pub(crate) const MISSIONS: usize = 27;
 
-pub(crate) const CHOICES: [Choice; 21] = [
+pub(crate) const CHOICES: [Choice; 28] = [
     choice("season_mode", "Season mode", &["vanilla seasons", "florida overhaul", "random seasons"], 1,
         "Vanilla: as the game. Florida: one after another, any weather, rain rarer in winter. Random: any season."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
@@ -80,6 +94,16 @@ pub(crate) const CHOICES: [Choice; 21] = [
     choice("menu_clock", "Clock", &["off", "game", "real life", "both"], 1, "Time under the menu's title: in game, on your PC, or both."),
     choice("dry_season_rain", "Dry season rain", &["0%", "50%", "100%", "150%", "200%", "300%"], 2,
         "Florida overhaul: rain outside the rainy seasons. 100%: winter 5%, spring 7-10%, summer 15% of the time."),
+    choice("falling_snow", "Falling snow", &["off", "winter only", "every season"], 0,
+        "The game's white flakes. Winter: Winter 1 and 2."),
+    choice("snow_in_dry_weather", "Snow in dry weather", SNOW_SHARE, 3, "How often a dry or cloudy weather brings snow. 0%: never."),
+    choice("snow_instead_of_rain", "Snow instead of rain", SNOW_SHARE, 0,
+        "How often a rain is snow instead: no rain falls or sounds, only drops stay on the ground."),
+    choice("white_christmas", "White Christmas", SWITCH, 0, "24 to 26 December in the game: snow all day."),
+    choice("snow_in_missions", "Snow in missions", SWITCH, 0, "Off: missions and cutscenes keep their own weather."),
+    choice("weathers_from", "Weathers from", &["their season", "every season"], 1,
+        "Their season: as the game. Every season: any season's weathers, any time, but no snow or hurricanes."),
+    choice("mission_weathers", "Mission weathers", SWITCH, 0, "On: the missions' own weathers come in free roam too. Pick them below."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -102,6 +126,20 @@ static NEXT_SEASON: AtomicI8 = AtomicI8::new(-1);
 static PREVIEW: AtomicU64 = AtomicU64::new(0);
 static KINDS: Mutex<Vec<(u32, Option<&'static str>)>> = Mutex::new(Vec::new());
 static WORLD: Mutex<String> = Mutex::new(String::new());
+/// The mission weathers switched off (their own name hashes), kept in the ini.
+static MISSIONS_OFF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The kinds of weather that never bring snow (their hashes), kept in the ini.
+static SNOW_KINDS_OFF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The mission weathers that never have snow (own name hashes), kept in the ini.
+static SNOW_MISSIONS_OFF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The kinds of weather for the snow lists: hash, name, wet.
+static SNOW_KINDS: Mutex<Vec<(u32, String, bool)>> = Mutex::new(Vec::new());
+/// The weather type the preview holds (-1: none). Not kept.
+static PREVIEW_TYPE: AtomicI32 = AtomicI32::new(-1);
+/// Every weather type with its name, for the preview.
+static TYPE_NAMES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+/// The mission weathers: own name hash and name.
+static MISSION_LIST: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 /// After a sleep through the night, how long after the clock jumps the season
 /// and the new weather show (the dark moment as he wakes), in ms. In the ini as
 /// `sleep_delay_seconds`.
@@ -130,6 +168,10 @@ pub(crate) fn reset() {
     SEASONS.iter().for_each(|s| s.store(0, Relaxed));
     SLEEP_DELAY_MS.store(SLEEP_DELAY_DEFAULT_MS, Relaxed);
     set_preview_kind(None);
+    set_preview_type(None);
+    for off in [&MISSIONS_OFF, &SNOW_KINDS_OFF, &SNOW_MISSIONS_OFF] {
+        lock(off).clear();
+    }
     let (key, pad) = crate::inputs::defaults();
     crate::inputs::set_key(key);
     crate::inputs::set_pad(pad);
@@ -286,6 +328,95 @@ pub(crate) fn season_to_default(rank: u8) -> bool {
     SEASONS[usize::from(rank & 7)].swap(0, Relaxed) != 0
 }
 
+/// Falling snow as chosen.
+pub(crate) fn snow() -> crate::snow::Choice {
+    use crate::snow::{Choice, When};
+    let share = |i: usize| CHOICES[i].choices[usize::from(value(i))].strip_suffix('%').and_then(|n| n.parse().ok()).unwrap_or(0);
+    Choice {
+        when: [When::Off, When::Winter, When::Always][usize::from(value(SNOW)).min(2)],
+        dry: share(SNOW_DRY),
+        rain: share(SNOW_RAIN),
+        christmas: value(CHRISTMAS) == 1,
+        missions: value(SNOW_MISSIONS) == 1,
+    }
+}
+
+/// The weathers of every season can come in any season.
+pub(crate) fn every_season() -> bool {
+    value(WEATHERS_FROM) == 1
+}
+
+/// The missions' own weathers can come in free roam.
+pub(crate) fn mission_weathers() -> bool {
+    value(MISSIONS) == 1
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A list of what is switched off (by hash): ticks for the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ticks {
+    /// The mission weathers in free roam.
+    Missions,
+    /// The kinds of weather that bring snow.
+    SnowKinds,
+    /// The mission weathers that have snow.
+    SnowMissions,
+}
+
+fn off_list(t: Ticks) -> &'static Mutex<Vec<u32>> {
+    match t {
+        Ticks::Missions => &MISSIONS_OFF,
+        Ticks::SnowKinds => &SNOW_KINDS_OFF,
+        Ticks::SnowMissions => &SNOW_MISSIONS_OFF,
+    }
+}
+
+/// Whether `hash` is ticked in list `t`.
+pub(crate) fn ticked(t: Ticks, hash: u32) -> bool {
+    !lock(off_list(t)).contains(&hash)
+}
+
+pub(crate) fn toggle(t: Ticks, hash: u32) {
+    let mut off = lock(off_list(t));
+    match off.iter().position(|&h| h == hash) {
+        Some(i) => {
+            off.remove(i);
+        }
+        None => off.push(hash),
+    }
+}
+
+/// Back to ticked; whether that changed it.
+pub(crate) fn tick_to_default(t: Ticks, hash: u32) -> bool {
+    let mut off = lock(off_list(t));
+    let was = off.len();
+    off.retain(|&h| h != hash);
+    off.len() != was
+}
+
+/// How many of list `t` are switched off.
+pub(crate) fn off_count(t: Ticks) -> usize {
+    lock(off_list(t)).len()
+}
+
+/// Whether the mission weather `hash` (its own name hash) is ticked.
+pub(crate) fn mission_on(hash: u32) -> bool {
+    ticked(Ticks::Missions, hash)
+}
+
+/// The weather type the preview holds.
+pub(crate) fn preview_type() -> Option<i32> {
+    let v = PREVIEW_TYPE.load(Relaxed);
+    (v >= 0).then_some(v)
+}
+
+pub(crate) fn set_preview_type(ty: Option<i32>) {
+    PREVIEW_TYPE.store(ty.filter(|&t| t >= 0).unwrap_or(-1), Relaxed);
+}
+
 pub(crate) fn preview_kind() -> Option<u32> {
     let v = PREVIEW.load(Relaxed);
     (v != 0).then_some(v as u32)
@@ -303,6 +434,34 @@ pub(crate) fn set_kinds(kinds: Vec<(u32, Option<&'static str>)>) {
 
 pub(crate) fn kinds() -> Vec<(u32, Option<&'static str>)> {
     KINDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn set_type_names(names: Vec<(usize, String)>) {
+    *lock(&TYPE_NAMES) = names;
+}
+
+pub(crate) fn type_names() -> Vec<(usize, String)> {
+    lock(&TYPE_NAMES).clone()
+}
+
+pub(crate) fn type_name(ty: usize) -> Option<String> {
+    lock(&TYPE_NAMES).iter().find(|t| t.0 == ty).map(|t| t.1.clone())
+}
+
+pub(crate) fn set_snow_kinds(list: Vec<(u32, String, bool)>) {
+    *lock(&SNOW_KINDS) = list;
+}
+
+pub(crate) fn snow_kinds() -> Vec<(u32, String, bool)> {
+    lock(&SNOW_KINDS).clone()
+}
+
+pub(crate) fn set_missions(list: Vec<(u32, String)>) {
+    *lock(&MISSION_LIST) = list;
+}
+
+pub(crate) fn missions() -> Vec<(u32, String)> {
+    lock(&MISSION_LIST).clone()
 }
 
 pub(crate) fn set_world_line(line: String) {
@@ -338,6 +497,8 @@ const HEAD: &str = "\
 ;   Create Options Touchpad. Xbox: A B X Y, LB RB LT RT LS RS, View Menu.
 ;   Examples: R1 + Left, L2 + Square, Touchpad
 ; menu_language: auto (as Windows), en, fr, de, es, pt-BR, it, pl, cs, hu, uk, ru, tr, ar, zh-CN, ja, ko.
+; mission_weathers_off: the mission weathers switched off in the menu (Weather types), by their hash.
+; snow_weathers_off, snow_mission_weathers_off: the weathers with no snow (Snow), by their hash.
 ";
 
 /// The text of the file for what is chosen now.
@@ -351,8 +512,16 @@ fn text() -> String {
         out.push_str(&format!("{} = {}\r\n", season_key(rank), SEASON_CHANCES[usize::from(season(rank as u8))]));
     }
     out.push_str(&format!("sleep_delay_seconds = {:.2}\r\n", f64::from(sleep_delay_ms()) / 1000.0));
+    for (key, t) in OFF_KEYS {
+        let off: Vec<String> = lock(off_list(t)).iter().map(|h| format!("{h:#010x}")).collect();
+        out.push_str(&format!("{key} = {}\r\n", off.join(", ")));
+    }
     out
 }
+
+/// The ini's keys for the lists of what is switched off.
+const OFF_KEYS: [(&str, Ticks); 3] =
+    [("mission_weathers_off", Ticks::Missions), ("snow_weathers_off", Ticks::SnowKinds), ("snow_mission_weathers_off", Ticks::SnowMissions)];
 
 /// `season_winter_1` and so on.
 fn season_key(rank: usize) -> String {
@@ -363,6 +532,9 @@ fn season_key(rank: usize) -> String {
 fn read(text: &str) {
     SEASONS.iter().for_each(|s| s.store(0, Relaxed));
     SLEEP_DELAY_MS.store(SLEEP_DELAY_DEFAULT_MS, Relaxed);
+    for (_, t) in OFF_KEYS {
+        lock(off_list(t)).clear();
+    }
     for line in text.lines().map(str::trim).filter(|l| !l.starts_with([';', '#'])) {
         let Some((key, val)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
         if key == "menu_key" || key == "menu_pad" {
@@ -391,6 +563,16 @@ fn read(text: &str) {
                     SLEEP_DELAY_MS.store(ms as u32, Relaxed);
                 }
                 _ => tracing::warn!("settings: {key} = {val} is not a number of seconds; kept the default"),
+            }
+        } else if let Some(&(_, t)) = OFF_KEYS.iter().find(|k| k.0 == key) {
+            let hashes = val.split(',').map(str::trim).filter(|v| !v.is_empty());
+            let mut off = lock(off_list(t));
+            for v in hashes {
+                match u32::from_str_radix(v.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+                    Ok(h) if !off.contains(&h) => off.push(h),
+                    Ok(_) => {}
+                    Err(_) => tracing::warn!("settings: {key}: {v} is not a weather's hash; left out"),
+                }
             }
         } else if let Some(rank) = (0..8).find(|&r| season_key(r) == key)
             && let Some(v) = SEASON_CHANCES.iter().position(|&c| c == val)
@@ -497,5 +679,25 @@ mod tests {
         assert_eq!(sleep_delay_ms(), SLEEP_DELAY_DEFAULT_MS);
         read("");
         assert_eq!(sleep_delay_ms(), SLEEP_DELAY_DEFAULT_MS);
+        // Snow and the weather types.
+        read("falling_snow = winter only\r\nsnow_instead_of_rain = 100%\r\nsnow_in_dry_weather = 50%\r\nwhite_christmas = on\r\n");
+        let chosen = snow();
+        assert_eq!((chosen.when, chosen.dry, chosen.rain, chosen.christmas, chosen.missions),
+            (crate::snow::When::Winter, 50, 100, true, false));
+        read("weathers_from = every season\r\nmission_weathers = on\r\nmission_weathers_off = 0x0000abcd, nonsense, 0x1234ABCD, 0xabcd\r\n");
+        assert!(every_season() && mission_weathers() && !mission_on(0xABCD) && !mission_on(0x1234_ABCD) && mission_on(1));
+        assert!(text().contains("mission_weathers_off = 0x0000abcd, 0x1234abcd\r\n"), "{}", text());
+        toggle(Ticks::Missions, 0xABCD);
+        assert!(mission_on(0xABCD) && !tick_to_default(Ticks::Missions, 0xABCD) && tick_to_default(Ticks::Missions, 0x1234_ABCD));
+        assert!(text().contains("mission_weathers_off = \r\n"));
+        // The snow's own lists, apart from it.
+        read("snow_weathers_off = 0x54a69840\r\nsnow_mission_weathers_off = 0x0000beef\r\n");
+        assert!(!ticked(Ticks::SnowKinds, 0x54A6_9840) && !ticked(Ticks::SnowMissions, 0xBEEF) && mission_on(0xBEEF));
+        assert_eq!((off_count(Ticks::SnowKinds), off_count(Ticks::Missions)), (1, 0));
+        assert!(text().contains("snow_weathers_off = 0x54a69840\r\nsnow_mission_weathers_off = 0x0000beef\r\n"));
+        toggle(Ticks::Missions, 7);
+        reset();
+        assert!(mission_on(7) && ticked(Ticks::SnowKinds, 0x54A6_9840) && every_season() && snow().when == crate::snow::When::Off);
+        assert_eq!((snow().dry, snow().rain), (15, 0), "the defaults");
     }
 }

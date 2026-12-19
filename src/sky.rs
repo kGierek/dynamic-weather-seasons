@@ -55,7 +55,7 @@ const NAMES: &[(&str, &str)] = &[
     ("leaves", "Leaves"), ("heatwave", "Heat wave"), ("hot", "Hot"), ("halloween", "Halloween"), ("neutral", "Neutral"),
 ];
 
-fn joaat(name: &str) -> u32 {
+pub(crate) fn joaat(name: &str) -> u32 {
     let mut h: u32 = 0;
     for b in name.bytes() {
         h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
@@ -73,6 +73,9 @@ const SEEN_KINDS: &[(u32, &str)] = &[
     (0xF5A8_7B65, "Pastel sky"),    // sunny, thin clouds, pink-blue sky with a hint of violet (#17)
     (0xD978_B73F, "Partly cloudy"), // blue sky, many clouds, a light breeze (#28)
     (0xE772_2212, "Fair"),          // blue sky, some clouds (#32)
+    // Base types only, in no season's cycle: the game never puts them on itself.
+    (0xA528_5968, "Pastel sky (cloudy)"), // Pastel sky with more clouds (#15)
+    (0xCD48_9A71, "Cirrocumulus"),     // many small clouds close together (#16)
 ];
 
 fn name_of_hash(hash: u32) -> Option<&'static str> {
@@ -164,6 +167,18 @@ impl Types {
         }
         // The base types name no kind: by their own name hash.
         if idx < FIRST_CYCLE_TYPE { unsafe { get::<u32>(r) } } else { 0 }
+    }
+
+    /// # Safety
+    /// The table is live.
+    /// The type's own name, where it is known ("Fog (winter)").
+    ///
+    /// # Safety
+    /// The table is live.
+    unsafe fn own_name(&self, idx: usize) -> Option<&'static str> {
+        let r = self.rec(idx)?;
+        let own = unsafe { get::<u32>(r) };
+        crate::names::TYPE_NAMES.iter().find(|n| n.0 == own).map(|n| n.1)
     }
 
     /// # Safety
@@ -359,6 +374,176 @@ pub(crate) unsafe fn kinds_to_preview(base: usize) -> Vec<(usize, u32, Option<&'
     out
 }
 
+/// Every weather type, for the preview: the base types, then every cycle type
+/// (the seasons' and the missions' own versions of a weather each have their
+/// own light): (type, name).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn types_to_preview(base: usize) -> Vec<(usize, String)> {
+    let Some(types) = (unsafe { Types::now(base) }) else { return Vec::new() };
+    (0..types.count)
+        .filter_map(|i| {
+            let kind = unsafe { types.kind(i) };
+            (kind != 0).then(|| (i, unsafe { label(&types, i) }))
+        })
+        .collect()
+}
+
+/// "Rain (spring) #73", "Fair #158".
+///
+/// # Safety
+/// The table is live.
+unsafe fn label(types: &Types, i: usize) -> String {
+    let kind = unsafe { types.kind(i) };
+    let name = unsafe { types.own_name(i) }.or_else(|| name_of_hash(kind)).map_or_else(|| format!("{kind:08X}"), str::to_owned);
+    format!("{name} #{i}")
+}
+
+/// The missions' own weather types: the last ones of the table, from the
+/// first named for a mission on (in 1.0.2.1 #155 to #167, one with no known
+/// name): (type, its own name hash, name).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn mission_types(base: usize) -> Vec<(usize, u32, String)> {
+    let Some(types) = (unsafe { Types::now(base) }) else { return Vec::new() };
+    let named = |i: usize| unsafe { types.own_name(i) };
+    let Some(first) = (FIRST_CYCLE_TYPE..types.count).find(|&i| named(i).is_some_and(|n| n.ends_with(" (mission)"))) else {
+        return Vec::new();
+    };
+    (first..types.count)
+        .filter(|&i| named(i).is_none_or(|n| n.ends_with(" (mission)")) && unsafe { types.kind(i) } != 0)
+        .map(|i| {
+            let own = unsafe { types.rec(i).map_or(0, |r| get::<u32>(r)) };
+            let name = match named(i) {
+                Some(n) => n.trim_end_matches(" (mission)").to_owned(),
+                None => unsafe { label(&types, i) },
+            };
+            (i, own, name)
+        })
+        .collect()
+}
+
+/// Every weather type that is for no mission and looks like type `like` (the
+/// base types and every season's), for the weathers from every season. A
+/// tropical storm stands in only for another, so none comes to a season that
+/// has none, unless `tropical_anywhere` (hurricanes on in every season). Never
+/// a hurricane: none is of the same look.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn types_like(base: usize, like: i32, tropical_anywhere: bool) -> Vec<usize> {
+    let Some(types) = (unsafe { Types::now(base) }) else { return Vec::new() };
+    let Some(like) = usize::try_from(like).ok().filter(|&i| i < types.count) else { return Vec::new() };
+    let tropical = |kind: u32| kind == joaat("tropicalstorm") || kind == joaat("tropical_storm");
+    let kind = unsafe { types.kind(like) };
+    let look = look_of_kind(kind);
+    let missions: Vec<usize> = unsafe { mission_types(base) }.into_iter().map(|m| m.0).collect();
+    (0..types.count)
+        .filter(|i| !missions.contains(i))
+        .filter(|&i| {
+            let k = unsafe { types.kind(i) };
+            look_of_kind(k) == look && (tropical_anywhere || tropical(k) == tropical(kind))
+        })
+        .collect()
+}
+
+/// The kinds of weather of every type that is for no mission and can bring
+/// snow, for the menu's lists: (kind hash, name, wet). Wet as [`sky_of`] has
+/// it for any type of the kind; by name, the dry ones first.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn snow_kinds(base: usize) -> Vec<(u32, String, bool)> {
+    let Some(types) = (unsafe { Types::now(base) }) else { return Vec::new() };
+    let missions: Vec<usize> = unsafe { mission_types(base) }.into_iter().map(|m| m.0).collect();
+    let mut out: Vec<(u32, String, bool)> = Vec::new();
+    for i in (0..types.count).filter(|i| !missions.contains(i)) {
+        let kind = unsafe { types.kind(i) };
+        let Some(sky) = (unsafe { sky_of(base, i as i32) }) else { continue };
+        if kind == 0 || sky == crate::snow::Sky::Never {
+            continue;
+        }
+        let wet = sky == crate::snow::Sky::Wet;
+        match out.iter_mut().find(|k| k.0 == kind) {
+            Some(k) => k.2 |= wet,
+            None => out.push((kind, name_of_hash(kind).map_or_else(|| format!("{kind:08X}"), str::to_owned), wet)),
+        }
+    }
+    out.sort_by(|a, b| (a.2, &a.1).cmp(&(b.2, &b.1)));
+    out
+}
+
+/// The kind of weather type `idx` (its name hash; 0 when it names none).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn kind_of(base: usize, idx: i32) -> Option<u32> {
+    let types = unsafe { Types::now(base) }?;
+    let i = usize::try_from(idx).ok().filter(|&i| i < types.count)?;
+    Some(unsafe { types.kind(i) })
+}
+
+/// What weather type `idx` is for the falling snow: wet as [`wet_level`] has
+/// it (rain, showers, storms, the hurricane, the hail), never the sandstorm.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn sky_of(base: usize, idx: i32) -> Option<crate::snow::Sky> {
+    let types = unsafe { Types::now(base) }?;
+    let i = usize::try_from(idx).ok().filter(|&i| i < types.count)?;
+    let kind = unsafe { types.kind(i) };
+    Some(if rainy_base(kind).is_some() || unsafe { types.rain(i) } > 0.0 {
+        crate::snow::Sky::Wet
+    } else if look_of_kind(kind) == Look::Other {
+        crate::snow::Sky::Never
+    } else {
+        crate::snow::Sky::Dry
+    })
+}
+
+/// The weather's timecycle module now (1.0.2.1): -1 none; Kerosene puts the
+/// hail module's index there for its falling snow (found with a memory
+/// snapshot beside it).
+const TC_MODULE: usize = 0x0AB4_BB04;
+pub(crate) const TC_NONE: i32 = -1;
+/// `w_mod_misc_hail`'s index (Kerosene's log, every start so far).
+pub(crate) const TC_HAIL: i32 = 3341;
+
+/// # Safety
+/// `base` is the mapped title (1.0.2.1).
+pub(crate) unsafe fn tc_module(base: usize) -> i32 {
+    unsafe { get::<i32>(base + TC_MODULE) }
+}
+
+/// # Safety
+/// As [`tc_module`].
+pub(crate) unsafe fn set_tc_module(base: usize, index: i32) {
+    unsafe { put::<i32>(base + TC_MODULE, index) };
+}
+
+const PASTEL: u32 = 0xF5A8_7B65;
+const PASTEL_CLOUDY: u32 = 0xA528_5968;
+
+/// Whether weather type `idx` is a Pastel sky (not the cloudy one).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn is_pastel(base: usize, idx: i32) -> bool {
+    let Some(types) = (unsafe { Types::now(base) }) else { return false };
+    usize::try_from(idx).ok().filter(|&i| i < types.count).is_some_and(|i| unsafe { types.kind(i) } == PASTEL)
+}
+
+/// The cloudy Pastel sky (base type #15 in 1.0.2.1).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn pastel_cloudy_type(base: usize) -> Option<usize> {
+    let types = unsafe { Types::now(base) }?;
+    (0..FIRST_CYCLE_TYPE.min(types.count)).find(|&i| unsafe { types.kind(i) } == PASTEL_CLOUDY)
+}
+
 /// Puts `to` in place of the current weather `slot` (0: where it comes from,
 /// 1: where it goes), as the title itself does for a script's override.
 ///
@@ -403,7 +588,7 @@ pub(crate) unsafe fn type_label(base: usize, idx: i32) -> String {
     let Some(types) = (unsafe { Types::now(base) }) else { return format!("#{idx}") };
     match usize::try_from(idx) {
         Ok(i) if i < types.count => {
-            let name = name_of_hash(unsafe { types.kind(i) }).unwrap_or("?");
+            let name = unsafe { types.own_name(i) }.or_else(|| name_of_hash(unsafe { types.kind(i) })).unwrap_or("?");
             format!("{name} #{i}")
         }
         _ => "none".to_owned(),
@@ -551,6 +736,7 @@ mod tests {
         assert_eq!(name_of_hash(0x7E85_4040), Some("Scattered clouds"));
         assert_eq!(name_of_hash(0x2547_E9AC), Some("Mist"));
         assert_eq!(name_of_hash(0xF5A8_7B65), Some("Pastel sky"), "named from the F10 preview");
+        assert_eq!((name_of_hash(0xA528_5968), name_of_hash(0xCD48_9A71)), (Some("Pastel sky (cloudy)"), Some("Cirrocumulus")));
     }
 
     #[test]
