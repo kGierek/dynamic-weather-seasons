@@ -141,6 +141,8 @@ pub(super) struct Now {
     pub quiet: bool,
     /// A mission or a cutscene preset owns the weather.
     pub mission: bool,
+    /// A mission put its own weather on ([`mission_weather`]).
+    pub mission_weather: bool,
 }
 
 /// Whether `force_type` is held by this module's preview tool (the watchdog
@@ -304,7 +306,8 @@ unsafe fn lists(t: &At) {
 }
 
 /// Falling snow: on while the two weathers on now bring it, as the menu has
-/// it; off in a mission unless the menu says otherwise. Left alone while
+/// it; off in a mission that puts its own weather on unless the menu says
+/// otherwise. Left alone while
 /// something else (another mod, the game) has a timecycle module there.
 ///
 /// # Safety
@@ -322,7 +325,7 @@ unsafe fn snow(t: &At, now: &Now) {
         let christmas = choice.christmas && crate::snow::is_christmas(now.clk.month, now.clk.day);
         let blend = crate::sky::blend_now(t.base);
         let mut want = false;
-        if (season || christmas) && (!now.mission || choice.missions)
+        if (season || christmas) && (!now.mission_weather || choice.missions)
             && let Some((prev, next, interp)) = blend
         {
             let day = t.days_since_year(&now.clk, 1970).wrapping_add(with(|c| c.shuffle_days));
@@ -434,7 +437,9 @@ unsafe fn start_ramp(t: &At, to: i32, sec: f32, hold: bool) {
 unsafe fn apply_ramp(t: &At) {
     let Some(r) = with(|c| c.ramp) else { return };
     unsafe {
-        if get::<u8>(t.g(t.w.globals.on_mission_flag)) != 0 {
+        // A held fade (a switch or the preview) does not end in any mission:
+        // its hold would lock the weather there.
+        if mission_weather(t) || (r.hold && get::<u8>(t.g(t.w.globals.on_mission_flag)) != 0) {
             with(|c| c.ramp = None);
             return;
         }
@@ -909,9 +914,28 @@ unsafe fn new_types(_t: &At, _now: &Now) {
     }
 }
 
+/// Whether a mission has the weather: one is on and put its own weather on (a
+/// lock, a freeze, an over or override type, or a scripted change). One that
+/// leaves the weather alone does not: the weather goes on as in free roam, so
+/// nothing jumps as it starts or ends.
+///
+/// # Safety
+/// On the title's thread.
+pub(super) unsafe fn mission_weather(t: &At) -> bool {
+    unsafe {
+        let g = &t.w.globals;
+        get::<u8>(t.g(g.on_mission_flag)) != 0
+            && (get::<i32>(t.g(g.force_type_idx)) >= 0
+                || get::<u8>(t.g(g.freeze_weather)) != 0
+                || get::<i32>(t.g(g.over_type_idx)) != -1
+                || get::<i32>(t.g(g.override_type_idx)) >= 0
+                || (get::<i32>(t.g(g.script_trans_prev)) != -1 && get::<i32>(t.g(g.script_trans_next)) != -1))
+    }
+}
+
 /// Right after the title's weather update (before the rain fix reads it):
 /// puts the F10 weather type choices on the two current weathers, in quiet
-/// free roam only.
+/// free roam and in missions that leave the weather alone.
 ///
 /// # Safety
 /// On the title's thread, right after its dynamic weather update.
@@ -932,18 +956,26 @@ unsafe fn remap_menu(t: &At) {
     unsafe {
         let g = &t.w.globals;
         let clk = get::<DateTime>(t.g(g.clock));
+        // A mission that leaves the weather alone keeps these as free roam does:
+        // handing the weather back as one started (and taking it again as it
+        // ended) was a jump on screen. One that puts its own weather on locks,
+        // freezes or scripts it, which is not quiet.
         let quiet = clock_is_valid(&clk)
-            && get::<u8>(t.g(g.on_mission_flag)) == 0
             && get::<i32>(t.g(g.force_type_idx)) < 0
             && get::<u8>(t.g(g.freeze_weather)) == 0
             && get::<i32>(t.g(g.over_type_idx)) == -1
             && !(get::<i32>(t.g(g.script_trans_prev)) != -1 && get::<i32>(t.g(g.script_trans_next)) != -1);
-        if !quiet {
+        if !quiet || mission_weather(t) {
             return;
         }
         let Some(looks) = crate::sky::current_looks(t.base) else { return };
+        let on_mission = get::<u8>(t.g(g.on_mission_flag)) != 0;
         with(|c| {
             for (slot, &(ty, _)) in looks.iter().enumerate() {
+                // A mission's own weather type on in a mission is the mission's.
+                if on_mission && c.missions.iter().any(|m| m.0 == ty) {
+                    continue;
+                }
                 let to = shown_in(t, c, ty);
                 if to != ty {
                     crate::sky::replace_current(t.base, slot, to as usize);

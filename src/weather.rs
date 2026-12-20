@@ -2410,6 +2410,7 @@ extern "system" fn hook_update_dynamic() {
                 // night, which kept the longer rain and the F10 weather off then.
                 quiet: on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active,
                 mission: on_mission != 0,
+                mission_weather: climate::mission_weather(t),
             },
         );
         crate::sky::refresh_status();
