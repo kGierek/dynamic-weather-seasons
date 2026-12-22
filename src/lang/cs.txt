@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = jen zima
 every season = každá sezóna
 White Christmas = Bílé Vánoce
-24 to 26 December in the game: snow all day. = 24. až 26. prosince ve hře: sníh celý den.
+The real 24 to 26 December (your PC's date): snow all day. = Skutečný 24. až 26. prosinec (datum v PC): sníh celý den.
 Snow in missions = Sníh v misích
 Off: missions and cutscenes keep their own weather. = Vyp.: mise a cutscény si nechají své počasí.
 Weathers from = Počasí

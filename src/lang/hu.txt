@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = csak tél
 every season = minden évszak
 White Christmas = Fehér karácsony
-24 to 26 December in the game: snow all day. = A játékban december 24-től 26-ig: egész nap hó.
+The real 24 to 26 December (your PC's date): snow all day. = Valódi december 24-től 26-ig (a gép dátuma): egész nap hó.
 Snow in missions = Hó küldetésekben
 Off: missions and cutscenes keep their own weather. = Ki: a küldetések és átvezetők megtartják a saját időjárásukat.
 Weathers from = Időjárások

@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = 仅冬季
 every season = 所有季节
 White Christmas = 白色圣诞
-24 to 26 December in the game: snow all day. = 游戏中 12 月 24 日至 26 日:全天下雪。
+The real 24 to 26 December (your PC's date): snow all day. = 现实中的 12 月 24 日至 26 日（电脑日期）：全天下雪。
 Snow in missions = 任务中降雪
 Off: missions and cutscenes keep their own weather. = 关:任务和过场动画保持自己的天气。
 Weathers from = 天气

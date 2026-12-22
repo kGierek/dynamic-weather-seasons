@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = sadece kış
 every season = her mevsim
 White Christmas = Beyaz Noel
-24 to 26 December in the game: snow all day. = Oyunda 24-26 Aralık: bütün gün kar.
+The real 24 to 26 December (your PC's date): snow all day. = Gerçek 24-26 Aralık (bilgisayarın tarihi): bütün gün kar.
 Snow in missions = Görevlerde kar
 Off: missions and cutscenes keep their own weather. = Kapalı: görevler ve ara sahneler kendi havalarını korur.
 Weathers from = Havalar

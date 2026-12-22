@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = الشتاء فقط
 every season = كل المواسم
 White Christmas = عيد ميلاد أبيض
-24 to 26 December in the game: snow all day. = من 24 إلى 26 ديسمبر في اللعبة: ثلج طوال اليوم.
+The real 24 to 26 December (your PC's date): snow all day. = من 24 إلى 26 ديسمبر الحقيقي (تاريخ الحاسوب): ثلج طوال اليوم.
 Snow in missions = الثلج في المهمات
 Off: missions and cutscenes keep their own weather. = إيقاف: المهمات والمشاهد السينمائية تحتفظ بطقسها.
 Weathers from = الطقس

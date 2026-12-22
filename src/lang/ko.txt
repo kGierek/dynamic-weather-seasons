@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = 겨울만
 every season = 모든 계절
 White Christmas = 화이트 크리스마스
-24 to 26 December in the game: snow all day. = 게임 속 12월 24~26일: 하루 종일 눈.
+The real 24 to 26 December (your PC's date): snow all day. = 실제 12월 24~26일(PC 날짜): 하루 종일 눈.
 Snow in missions = 미션 중 눈
 Off: missions and cutscenes keep their own weather. = 끄기: 미션과 컷신은 자체 날씨를 유지합니다.
 Weathers from = 날씨

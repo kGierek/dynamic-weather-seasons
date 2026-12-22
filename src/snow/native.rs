@@ -34,6 +34,7 @@ const RVA_DROPS: usize = 0x9E6_F0E8; // the drop settings buffer
 const RVA_TEXLOCK: usize = 0x512_1690;
 const RVA_TEXUNLOCK: usize = 0x4E8_ABE0;
 const RVA_CITY_AREA: usize = 0x617_6240; // the city's cover area: its corners, two floats each
+const RVA_LOOK: usize = 0x916_50B0; // the game's own numbers of the ground snow's look
 const SNOW_RECORD: usize = 4;
 const GROUND: i32 = 1;
 const FALLING: i32 = 2;
@@ -439,6 +440,61 @@ fn whole_map(base: usize, on: bool) {
     }
 }
 
+/// The ground snow's look (R+0x2B0): 13 numbers for the terrain, then the same 13 for
+/// all else (trees, roofs, objects).
+type Look = [f32; 26];
+const LOOK_BUF: usize = 0x2B0;
+/// How far a surface may lean before no snow stays on it (0.2 and 0.3 in the game:
+/// snow only where it is almost level), and how strongly the snow covers. The game's
+/// numbers leave the lawns' and fields' rough texture bare: white near the player,
+/// where blades of grass are drawn over it, and green farther off.
+const LOOK_SET: [(usize, f32); 4] = [(6, 1.0), (10, 4.0), (13 + 6, 0.9), (13 + 10, 4.0)];
+
+static LOOK_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The look the snow is to have, from the game's own.
+fn fuller(own: &Look) -> Look {
+    let mut to = *own;
+    for (at, v) in LOOK_SET {
+        to[at] = to[at].max(v);
+    }
+    to
+}
+
+/// Puts the look in the game's buffer: `on` ours, else the game's own again. Only
+/// where the buffer holds the one or the other.
+fn full_cover(base: usize, r: usize, on: bool) {
+    let Some(own) = rd::<Look>(base + RVA_LOOK).filter(|l| l.iter().all(|f| f.is_finite() && f.abs() < 1.0e6)) else { return };
+    let ours = fuller(&own);
+    let (was, to) = if on { (own, ours) } else { (ours, own) };
+    let Some(obj) = rd::<usize>(r + LOOK_BUF).filter(|&o| o != 0) else { return };
+    if (rd::<u32>(obj + 0x08), rd::<u32>(obj + 0x0C).map(|s| s & 0xFFF)) != (Some(2), Some(0x34)) {
+        return;
+    }
+    let mut lk = Lock([0; 64]);
+    lk.0[0x30..0x38].copy_from_slice(&(obj as u64).to_le_bytes());
+    lk.0[0x3C] = 3;
+    // SAFETY: the game's own lock and unlock for this buffer, in its way.
+    let now = unsafe {
+        let lock: unsafe extern "C" fn(*mut u8) -> u8 = std::mem::transmute(base + RVA_TEXLOCK);
+        let unlock: unsafe extern "C" fn(*mut u8) = std::mem::transmute(base + RVA_TEXUNLOCK);
+        let ok = lock(lk.0.as_mut_ptr());
+        let p = usize::from_le_bytes(lk.0[..8].try_into().unwrap());
+        let now = if ok != 0 && p != 0 { rd::<Look>(p) } else { None };
+        if now == Some(was) {
+            wr(p, to);
+        }
+        unlock(lk.0.as_mut_ptr());
+        now
+    };
+    if now == Some(was) {
+        tracing::info!("snow: {}", if on { "fuller cover on grass, slopes, trees and roofs" } else { "the game's own cover again" });
+    } else if now != Some(to) && !LOOK_SAID.swap(true, Ordering::Relaxed) {
+        // Tried again at every look, said once.
+        tracing::warn!("snow: the ground snow's look is not the one known: {now:?}");
+    }
+}
+
 struct Worker {
     saved: Option<Saved>,
     ground_was: Option<bool>,
@@ -454,6 +510,7 @@ impl Worker {
         if rd::<usize>(base + RVA_SNOWREND) == Some(s.rend) {
             wr(s.rend + 0x220, s.r220);
             wr(s.rend + 0x810, s.r810);
+            full_cover(base, s.rend, false);
         }
         whole_map(base, false);
         wr(base + RVA_GROUNDTEX, s.tex);
@@ -497,6 +554,7 @@ impl Worker {
             put(r + 0x810, 1u8);
             put(base + RVA_GROUNDTEX, white);
             whole_map(base, true);
+            full_cover(base, r, true);
             if self.ground_was != Some(true) {
                 recheck(r);
             }
@@ -524,6 +582,7 @@ impl Worker {
             put(r + 0x810, s.r810);
             put(base + RVA_GROUNDTEX, s.tex);
             whole_map(base, false);
+            full_cover(base, r, false);
             if self.ground_was == Some(true) {
                 recheck(r);
             }

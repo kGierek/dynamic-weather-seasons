@@ -164,7 +164,7 @@ How often a rain is snow instead: no rain falls or sounds, only drops stay on th
 winter only = tylko zima
 every season = każdy sezon
 White Christmas = Białe święta
-24 to 26 December in the game: snow all day. = Od 24 do 26 grudnia w grze: śnieg przez cały dzień.
+The real 24 to 26 December (your PC's date): snow all day. = Prawdziwe święta, od 24 do 26 grudnia (data w komputerze): śnieg przez cały dzień.
 Snow in missions = Śnieg w misjach
 Off: missions and cutscenes keep their own weather. = Wył.: misje i przerywniki zachowują swoją pogodę.
 Weathers from = Pogody

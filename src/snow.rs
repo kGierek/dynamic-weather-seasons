@@ -33,15 +33,26 @@ pub(crate) struct Choice {
     pub dry: u32,
     /// How often in 100 a rain is snow instead.
     pub rain: u32,
-    /// White Christmas: snow all day from 24 to 26 December.
+    /// White Christmas: snow all day from 24 to 26 December in real life.
     pub christmas: bool,
     /// Missions and cutscenes get the snow too.
     pub missions: bool,
 }
 
-/// 24 to 26 December (`month` 0 to 11, as the game's clock).
-pub(crate) fn is_christmas(month: i32, day: i32) -> bool {
-    month == 11 && (24..=26).contains(&day)
+/// 24 to 26 December.
+fn christmas_day(month: u16, day: u16) -> bool {
+    month == 12 && (24..=26).contains(&day)
+}
+
+/// Whether it is Christmas in real life: by the PC's own date, not the game's.
+pub(crate) fn is_christmas() -> bool {
+    // SAFETY: fills the struct it is given.
+    let now = unsafe {
+        let mut st = std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st
+    };
+    christmas_day(now.wMonth, now.wDay)
 }
 
 /// Whether a weather of `sky` brings snow, `roll` (0 to 99) having been drawn
@@ -99,7 +110,8 @@ mod tests {
         assert!(!snows(Sky::Wet, &rain, 0, false, false));
         assert!(snows(Sky::Dry, &never, 99, false, true) && snows(Sky::Wet, &never, 99, false, true));
         assert!(!snows(Sky::Never, &rain, 0, true, true));
-        assert!(is_christmas(11, 24) && is_christmas(11, 26) && !is_christmas(11, 27) && !is_christmas(0, 25));
+        assert!(christmas_day(12, 24) && christmas_day(12, 26));
+        assert!(!christmas_day(12, 23) && !christmas_day(12, 27) && !christmas_day(1, 25) && !christmas_day(11, 25));
     }
 
     #[test]

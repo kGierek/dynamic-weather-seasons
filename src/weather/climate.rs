@@ -322,7 +322,7 @@ unsafe fn snow(t: &At, now: &Now) {
             crate::snow::When::Winter => winter(rank),
             crate::snow::When::Always => true,
         };
-        let christmas = choice.christmas && crate::snow::is_christmas(now.clk.month, now.clk.day);
+        let christmas = choice.christmas && crate::snow::is_christmas();
         // A forced or overridden weather (the menu's preview, a trainer) is the one on
         // screen, as the rain fix has it, not the cycle's.
         let blend = crate::sky::blend_now(t.base).map(|b| {

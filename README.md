@@ -15,7 +15,7 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 - **Shuffle:** a new season at once from the menu, with another day's weather
 - **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save)
 - **Rain length:** up to 3 times longer
-- **Snow:** the game's own snow, which it has but never turns on: snow on the ground all the snow season (Winter 1 and 2, or all year) and real falling snow from the game's own weather particles, lit so the flakes stay white in shade and at night; set how often a rain falls as snow and how often a dry weather brings snow, 0% to 100% each, and in which rains, dry weathers and mission weathers; a White Christmas (24 to 26 December) and snow in missions on or off
+- **Snow:** the game's own snow, which it has but never turns on: snow on the ground, grass, trees and roofs all the snow season (Winter 1 and 2, or all year) and real falling snow from the game's own weather particles, lit so the flakes stay white in shade and at night; set how often a rain falls as snow and how often a dry weather brings snow, 0% to 100% each, and in which rains, dry weathers and mission weathers; a White Christmas (24 to 26 December in real life) and snow in missions on or off
 - **Weather types:** the weathers of every season at any time (the default), or each season's own, as the game has them; never snow or hurricanes from it (tropical storms only where the season has them, or anywhere with hurricanes at a % chance); and the missions' own weathers in free roam too, each on or off
 - **Weather preview:** pick a weather and see it right away, from the kinds of weather or from all 168 weather types by name
 - **Day and night length:** 50% to 400%, set separately
@@ -69,4 +69,4 @@ a built-in Rain Fix and an in-game menu in 16 languages.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.
 
-Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `0.8.2`) holds the exact code that release was built from.
+Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `0.8.3`) holds the exact code that release was built from.

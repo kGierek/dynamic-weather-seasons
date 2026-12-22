@@ -101,7 +101,7 @@ pub(crate) const CHOICES: [Choice; 29] = [
     choice("snow_in_dry_weather", "Snow in dry weather", SNOW_SHARE, 0, "How often a dry or cloudy weather brings snow. 0%: never."),
     choice("snow_instead_of_rain", "Snow instead of rain", SNOW_SHARE, 8,
         "How often a rain is snow instead: no rain falls or sounds, only drops stay on the ground."),
-    choice("white_christmas", "White Christmas", SWITCH, 0, "24 to 26 December in the game: snow all day."),
+    choice("white_christmas", "White Christmas", SWITCH, 0, "The real 24 to 26 December (your PC's date): snow all day."),
     choice("snow_in_missions", "Snow in missions", SWITCH, 0, "Off: missions and cutscenes keep their own weather."),
     choice("weathers_from", "Weathers from", &["their season", "every season"], 1,
         "Their season: as the game. Every season: any season's weathers, any time, but no snow or hurricanes."),
