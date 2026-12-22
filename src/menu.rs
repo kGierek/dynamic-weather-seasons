@@ -122,13 +122,37 @@ const SNOW_ROWS: [Row; 8] = [
     Row::Choice(s::SNOW_MISSIONS),
     Row::Open(Page::SnowMissions),
 ];
+/// With native snow: snow lies all its season and falls where a rain turns to
+/// snow or a dry weather brings it.
+const NATIVE_SNOW_ROWS: [Row; 9] = [
+    Row::Choice(s::SNOW),
+    Row::Choice(s::SNOW_GROUND),
+    Row::Choice(s::SNOW_RAIN),
+    Row::Open(Page::SnowRain),
+    Row::Choice(s::SNOW_DRY),
+    Row::Open(Page::SnowDry),
+    Row::Choice(s::CHRISTMAS),
+    Row::Choice(s::SNOW_MISSIONS),
+    Row::Open(Page::SnowMissions),
+];
+
+/// The Snow page's rows: native snow's when it runs, else the hail flakes'.
+fn snow_rows() -> Vec<Row> {
+    if crate::snow::native::present() { NATIVE_SNOW_ROWS.to_vec() } else { SNOW_ROWS.to_vec() }
+}
 
 /// Why the list `page` under Snow cannot be opened now, if it cannot: it would
 /// change nothing, or the game has not given it yet.
 fn snow_list_off(page: Page) -> Option<&'static str> {
     let (off, why, empty) = match page {
+        Page::SnowDry if settings::value(s::SNOW) == 0 => (true, "Snow season is off.", false),
         Page::SnowDry => (settings::value(s::SNOW_DRY) == 0, "Snow in dry weather is 0%.", !settings::snow_kinds().iter().any(|k| !k.2)),
-        Page::SnowRain => (settings::value(s::SNOW_RAIN) == 0, "Snow instead of rain is 0%.", !settings::snow_kinds().iter().any(|k| k.2)),
+        Page::SnowRain if settings::value(s::SNOW) == 0 => (true, "Snow season is off.", false),
+        Page::SnowRain => (
+            settings::value(s::SNOW_RAIN) == 0,
+            if crate::snow::native::present() { "Rain falls as snow is 0%." } else { "Snow instead of rain is 0%." },
+            !settings::snow_kinds().iter().any(|k| k.2),
+        ),
         Page::SnowMissions => (
             settings::value(s::SNOW_MISSIONS) == 0 && settings::value(s::MISSIONS) == 0,
             "Snow in missions and Mission weathers are both off.",
@@ -206,7 +230,7 @@ impl Menu {
             Page::Main => PARTS.iter().flat_map(|(_, rows)| rows.iter().copied()).collect(),
             Page::Menu => MENU_ROWS.to_vec(),
             Page::Chances => CHANCES.to_vec(),
-            Page::Snow => SNOW_ROWS.to_vec(),
+            Page::Snow => snow_rows(),
             Page::Seasons => (0..8).map(Row::Season).chain([Row::Shuffle]).collect(),
             Page::Preview => {
                 std::iter::once(Row::PreviewOff)
@@ -270,7 +294,7 @@ impl Menu {
             Do::Back if matches!(self.page, Page::SnowDry | Page::SnowRain | Page::SnowMissions) => {
                 let from = self.page;
                 self.go(Page::Snow);
-                self.sel = SNOW_ROWS.iter().position(|r| *r == Row::Open(from)).unwrap_or(0);
+                self.sel = snow_rows().iter().position(|r| *r == Row::Open(from)).unwrap_or(0);
             }
             Do::Back => self.go(Page::Main),
             Do::Default => {
@@ -290,6 +314,8 @@ impl Menu {
             Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
                 Row::Choice(s::RAIN_WHERE) if settings::value(s::RAIN) == 0 => {}
                 Row::Choice(s::DRY_RAIN) if settings::value(s::MODE) != 1 || settings::value(s::RAIN) != 0 => {}
+                // Without the snow season no rain turns to snow (White Christmas snows whatever the %).
+                Row::Choice(s::SNOW_RAIN | s::SNOW_DRY) if settings::value(s::SNOW) == 0 => self.said = "Snow season is off.",
                 Row::Choice(i) => {
                     settings::step(i, by);
                     self.dirty = true;
@@ -415,6 +441,21 @@ impl Menu {
             Row::Choice(s::DRY_RAIN) if settings::value(s::RAIN) != 0 => {
                 all(CHOICES[s::DRY_RAIN].label, "-".into(), "Rain has a % of its own: that goes.", false)
             }
+            Row::Choice(i @ (s::SNOW_RAIN | s::SNOW_DRY)) if settings::value(s::SNOW) == 0 => {
+                let label = if i == s::SNOW_RAIN && crate::snow::native::present() { "Rain falls as snow" } else { CHOICES[i].label };
+                all(label, "-".into(), "Snow season is off.", false)
+            }
+            // Native snow: the same choices, said as they work there.
+            Row::Choice(i @ (s::SNOW | s::SNOW_RAIN)) if crate::snow::native::present() => {
+                let c = &CHOICES[i];
+                let v = settings::value(i);
+                let (label, help) = if i == s::SNOW {
+                    ("Snow season", "When snow lies on the ground: Winter 1 and 2, or all year.")
+                } else {
+                    ("Rain falls as snow", "How often a rain in the snow season falls as snow. 100%: every rain.")
+                };
+                all(label, shown(c.choices[usize::from(v)]), help, v != c.default)
+            }
             Row::Choice(i) => {
                 let c = &CHOICES[i];
                 let v = settings::value(i);
@@ -450,7 +491,12 @@ impl Menu {
                     (0, true) => format!("{}   >", tr(CHOICES[s::CHRISTMAS].label)),
                     (v, _) => format!("{}   >", shown(CHOICES[s::SNOW].choices[usize::from(v)])),
                 };
-                all("Snow", value, "Falling snow: when, where and how often.", when != 0 || christmas)
+                let help = if crate::snow::native::present() {
+                    "Native snow: on the ground all its season, falling when it rains."
+                } else {
+                    "Falling snow: when, where and how often."
+                };
+                all("Snow", value, help, when != 0 || christmas)
             }
             Row::Open(Page::Types) => {
                 let set = [s::WEATHERS_FROM, s::MISSIONS].iter().filter(|&&i| settings::value(i) != CHOICES[i].default).count();
@@ -1067,9 +1113,9 @@ mod tests {
         MENU.lock().unwrap().sel = 11;
         press(&[VK_RETURN]);
         assert_eq!(MENU.lock().unwrap().page, Page::Snow);
-        press(&[VK_RIGHT, VK_DOWN, VK_LEFT, VK_DOWN, VK_DOWN, VK_LEFT]);
+        press(&[VK_RIGHT, VK_DOWN, VK_RIGHT, VK_DOWN, VK_DOWN]);
         let snow = settings::snow();
-        assert_eq!((snow.when, snow.dry, snow.rain), (crate::snow::When::Winter, 10, 100));
+        assert_eq!((snow.when, snow.dry, snow.rain), (crate::snow::When::Winter, 5, 100));
         assert!(shot("snow").contains("< 100% >"));
         // The dry weathers' list: one kind off, then back on the row it came from.
         press(&[VK_UP, VK_RETURN]);

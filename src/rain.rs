@@ -317,6 +317,17 @@ impl Types {
         Some(self.slot(index)?.load(Ordering::Relaxed))
     }
 
+    /// Whether neither weather of `blend` has any rain of its own (none at all,
+    /// not one that only ramps out): only then is a falling rain one left behind.
+    fn dry(&self, blend: Blend, cache: &mut MappedCache) -> bool {
+        let rain = |idx: i32, cache: &mut MappedCache| {
+            usize::try_from(idx).ok().and_then(|i| self.preset(i)).and_then(|p| preset_rain_with(p, cache))
+        };
+        let Some(prev) = rain(blend.prev, &mut *cache) else { return false };
+        let next = if blend.next < 0 || blend.next == blend.prev { Some(0.0) } else { rain(blend.next, &mut *cache) };
+        prev <= 0.0 && next.is_some_and(|n| n <= 0.0)
+    }
+
     // Compute both changes before writing either. If the weather table is
     // partially constructed, retry on the next tick without a partial patch.
     fn sample(
@@ -427,12 +438,30 @@ struct State {
     fx: Option<(u32, u32)>,
     // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
     logged_active: Option<(i32, i32, u8)>,
+    // The game's "no rain" value seen when we first drove the rain, and the
+    // intensities we wrote since: VODKA's copy of this fix can put one of them
+    // back after the rain, which then falls on in dry weather.
+    sentinel: Option<u32>,
+    written: Vec<u32>,
     // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
     last_roots: (usize, usize),
     mapped_cache: MappedCache,
 }
 
 impl State {
+    /// In dry weather: a falling rain we wrote earlier, left behind, goes back
+    /// to the game's "no rain". Anyone else's value stays.
+    fn clear_left(&mut self, fx: &AtomicU32) {
+        let Some(sentinel) = self.sentinel else { return };
+        let now = fx.load(Ordering::Relaxed);
+        if now != sentinel
+            && self.written.contains(&now)
+            && fx.compare_exchange(now, sentinel, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::info!(intensity = f32::from_bits(now), "rain fix: cleared a rain left behind in dry weather");
+        }
+    }
+
     fn release_fx(&mut self, fx: &AtomicU32) {
         if let Some((original, mine)) = self.fx.take() {
             let _ = fx.compare_exchange(mine, original, Ordering::Relaxed, Ordering::Relaxed);
@@ -513,6 +542,9 @@ impl State {
         self.patches = wanted;
         let Some(plan) = plan else {
             self.release_fx(fx);
+            if blend.is_some_and(|b| types.dry(b, &mut self.mapped_cache)) {
+                self.clear_left(fx);
+            }
             return;
         };
         let now = fx.load(Ordering::Relaxed);
@@ -535,6 +567,15 @@ impl State {
             .is_ok()
         {
             self.fx = Some((original, mine));
+            if self.sentinel.is_none() && f32::from_bits(original) < 0.0 {
+                self.sentinel = Some(original);
+            }
+            if !self.written.contains(&mine) {
+                if self.written.len() >= 16 {
+                    self.written.remove(0);
+                }
+                self.written.push(mine);
+            }
         }
     }
 }
@@ -550,6 +591,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     patches: [None; 2],
     fx: None,
     logged_active: None,
+    sentinel: None,
+    written: Vec::new(),
     last_roots: (0, 0),
     mapped_cache: MappedCache::new(),
 });

@@ -64,8 +64,10 @@ pub(crate) const SNOW_MISSIONS: usize = 25;
 pub(crate) const WEATHERS_FROM: usize = 26;
 /// The missions' own weathers in free roam too.
 pub(crate) const MISSIONS: usize = 27;
+/// Native snow: white ground all the snow season.
+pub(crate) const SNOW_GROUND: usize = 28;
 
-pub(crate) const CHOICES: [Choice; 28] = [
+pub(crate) const CHOICES: [Choice; 29] = [
     choice("season_mode", "Season mode", &["vanilla seasons", "florida overhaul", "random seasons"], 1,
         "Vanilla: as the game. Florida: one after another, any weather, rain rarer in winter. Random: any season."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
@@ -96,14 +98,16 @@ pub(crate) const CHOICES: [Choice; 28] = [
         "Florida overhaul: rain outside the rainy seasons. 100%: winter 5%, spring 7-10%, summer 15% of the time."),
     choice("falling_snow", "Falling snow", &["off", "winter only", "every season"], 0,
         "The game's white flakes. Winter: Winter 1 and 2."),
-    choice("snow_in_dry_weather", "Snow in dry weather", SNOW_SHARE, 3, "How often a dry or cloudy weather brings snow. 0%: never."),
-    choice("snow_instead_of_rain", "Snow instead of rain", SNOW_SHARE, 0,
+    choice("snow_in_dry_weather", "Snow in dry weather", SNOW_SHARE, 0, "How often a dry or cloudy weather brings snow. 0%: never."),
+    choice("snow_instead_of_rain", "Snow instead of rain", SNOW_SHARE, 8,
         "How often a rain is snow instead: no rain falls or sounds, only drops stay on the ground."),
     choice("white_christmas", "White Christmas", SWITCH, 0, "24 to 26 December in the game: snow all day."),
     choice("snow_in_missions", "Snow in missions", SWITCH, 0, "Off: missions and cutscenes keep their own weather."),
     choice("weathers_from", "Weathers from", &["their season", "every season"], 1,
         "Their season: as the game. Every season: any season's weathers, any time, but no snow or hurricanes."),
     choice("mission_weathers", "Mission weathers", SWITCH, 0, "On: the missions' own weathers come in free roam too. Pick them below."),
+    choice("snow_on_the_ground", "Snow on the ground", SWITCH, 1,
+        "White ground all the snow season, rain or not. It shows after about half a minute."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {

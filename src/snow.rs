@@ -1,7 +1,7 @@
-//! Falling snow (F12 > Snow): the game's white hail flakes, its timecycle
-//! module `w_mod_misc_hail`, which Kerosene also puts on for its snow (1.0.2.1
-//! has no snow weather). While it is on, rain neither falls nor sounds: only
-//! drops are left on the ground, as of snow that melted on the way down.
+//! Snow (the menu's Snow page): when and where it snows. Native snow
+//! ([`native`]): the game's own snow on the ground and its own snow particles
+//! falling in place of the rain. The game's white hail flakes (its timecycle
+//! module `w_mod_misc_hail`) are only a fallback should native snow not start.
 //! What is decided here is put on by the weather code after each of the
 //! title's weather updates (`weather::climate`).
 
@@ -71,6 +71,11 @@ pub(crate) fn flakes(on: [(bool, bool, f32); 2]) -> bool {
     let rain: f32 = on.iter().filter(|o| !o.0 && o.1).map(|o| o.2).sum();
     snow > 0.0 && snow >= rain
 }
+
+mod builder;
+/// Native snow: the game's own snow on the ground and its own falling snow.
+pub(crate) mod native;
+mod patch;
 
 #[cfg(test)]
 mod tests {

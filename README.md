@@ -15,7 +15,7 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 - **Shuffle:** a new season at once from the menu, with another day's weather
 - **Restarts and loading:** choose when a new season is drawn (restart, every load, or only once its days are over; best with one save)
 - **Rain length:** up to 3 times longer
-- **Falling snow:** the game's own white flakes, in winter only or in every season; set how often it snows in dry weather and how often instead of rain, 0% to 100% each (instead of rain, no rain falls or sounds), and in which dry weathers, rains and mission weathers it can snow; a White Christmas (24 to 26 December) and snow in missions on or off
+- **Snow:** the game's own snow, which it has but never turns on: snow on the ground all the snow season (Winter 1 and 2, or all year) and real falling snow from the game's own weather particles, lit so the flakes stay white in shade and at night; set how often a rain falls as snow and how often a dry weather brings snow, 0% to 100% each, and in which rains, dry weathers and mission weathers; a White Christmas (24 to 26 December) and snow in missions on or off
 - **Weather types:** the weathers of every season at any time (the default), or each season's own, as the game has them; never snow or hurricanes from it (tropical storms only where the season has them, or anywhere with hurricanes at a % chance); and the missions' own weathers in free roam too, each on or off
 - **Weather preview:** pick a weather and see it right away, from the kinds of weather or from all 168 weather types by name
 - **Day and night length:** 50% to 400%, set separately
@@ -25,21 +25,12 @@ A ViceHook plugin (`.asi`) for game build **1.0.2.1**. Offline story mode only.
 
 ## Install
 
-Made for every layer that runs ViceHook: **VODKA, larp, VIctory, darner** and their forks. So far it has been tested in game on VODKA 0.7.6 only; reports from other layers are welcome.
-
 1. Install **ViceHook**: https://github.com/0x000NULL/vicehook
 2. If your launcher has a **Dynamic Weather Fix** option, turn it **OFF**. This mod replaces it and does not run beside it. A Rain Fix can stay on or off.
-3. Copy `DynamicWeatherSeasons.asi` into your layer's mods folder, next to `ViceHook.dll`.
+3. Copy `DynamicWeatherSeasons.asi` into the `mods` folder, next to `ViceHook.dll`.
 4. Start the game, load your save and press **F12**, or hold **R1** and press **D-pad Left**.
 
-| Layer | Usual mods folder |
-|---|---|
-| VODKA | `%LOCALAPPDATA%\VODKA\mods` |
-| larp | `%LOCALAPPDATA%\larp\mods`, or `mods` in the larp folder |
-| VIctory and its forks | `%LOCALAPPDATA%\victory\mods` |
-| darner | `%LOCALAPPDATA%\darner\mods` |
-
-PlayStation controllers may not open the menu on every layer. The keyboard always works.
+PlayStation controllers may not open the menu on every setup. The keyboard always works.
 
 To remove it, delete `DynamicWeatherSeasons.asi`, `.ini`, `.season` and `.log`. It does not write to your saves.
 
@@ -73,7 +64,7 @@ Copy the log **before starting the game again**: each start overwrites it.
 
 This is a modified version of [larp-weather-fix](https://github.com/sov87/larp-weather-fix) by sov87 (GPL-3.0-or-later),
 changed by lagman in December 2026: rebuilt as a ViceHook plugin, with season modes and chances, unseen season changes,
-weather chances and time options, a weather preview, falling snow, weathers from every season and the missions',
+weather chances and time options, a weather preview, native snow, weathers from every season and the missions',
 a built-in Rain Fix and an in-game menu in 16 languages.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.

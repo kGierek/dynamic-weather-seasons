@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-weather-seasons"
-version = "0.7.1"
+version = "0.8.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 minhook = "0.9"
+miniz_oxide = "0.8"
 tracing = { version = "0.1", features = ["release_max_level_info"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 windows-sys = { version = "0.61", features = [

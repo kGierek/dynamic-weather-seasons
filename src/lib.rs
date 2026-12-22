@@ -80,6 +80,7 @@ fn start(api: &vh::Api) {
         unsafe { weather::install(&hooks::WEATHER, base) }.err()
     };
     menu::set_problem(problem);
+    snow::native::start();
     let pads = pad::install();
     tracing::info!("pad: PlayStation pads {}", if pads { "read beside the game" } else { "only as ViceHook sees them" });
     let state = problem.map_or("running".to_owned(), |p| format!("not running ({p:?})"));
@@ -122,6 +123,10 @@ fn attach(module: HMODULE) -> bool {
         // SAFETY: keeps this module loaded: the title's code will lead into it.
         unsafe {
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, mine.0 as *const u16, &mut pinned);
+        }
+        // The snow's shader hook: before the game makes its device and pipelines.
+        if api.game_version() == BUILD && loader::image_size(api.game_base()) >= 0x0ABB_EF50 {
+            snow::native::early(api.game_base());
         }
         mine
     });

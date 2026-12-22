@@ -323,8 +323,18 @@ unsafe fn snow(t: &At, now: &Now) {
             crate::snow::When::Always => true,
         };
         let christmas = choice.christmas && crate::snow::is_christmas(now.clk.month, now.clk.day);
-        let blend = crate::sky::blend_now(t.base);
+        // A forced or overridden weather (the menu's preview, a trainer) is the one on
+        // screen, as the rain fix has it, not the cycle's.
+        let blend = crate::sky::blend_now(t.base).map(|b| {
+            let over = get::<i32>(t.g(g.override_type_idx));
+            let force = get::<i32>(t.g(g.force_type_idx));
+            if over >= 0 { (over, -1, 0.0) } else if force >= 0 { (force, -1, 0.0) } else { b }
+        });
         let mut want = false;
+        // Native snow: on the ground all the snow season; falling where a weather snows
+        // (a rain by "Rain falls as snow", a dry one by "Snow in dry weather").
+        let ground = (season || christmas) && (!now.mission_weather || choice.missions);
+        let ground_white = ground && crate::settings::value(crate::settings::SNOW_GROUND) == 1;
         if (season || christmas) && (!now.mission_weather || choice.missions)
             && let Some((prev, next, interp)) = blend
         {
@@ -354,12 +364,29 @@ unsafe fn snow(t: &At, now: &Now) {
                 };
                 (listed && crate::snow::snows(sky, &choice, roll, season, christmas), sky == crate::snow::Sky::Wet, weight)
             };
-            want = crate::snow::flakes([slot(prev, w_prev), slot(next, w_next)]);
+            let slots = [slot(prev, w_prev), slot(next, w_next)];
+            want = crate::snow::flakes(slots);
         }
         if let Some((prev, next, _)) = blend {
             with(|c| c.rolls.retain(|r| r.0 == prev || r.0 == next));
         }
         let cur = crate::sky::tc_module(t.base);
+        // Native snow runs: instead of the hail flakes.
+        if crate::snow::native::present() {
+            // Flakes as soon as a weather that snows (as the menu has it) comes in, unless a
+            // rain that stays rain is still the larger part (then from halfway on).
+            let falling = ground && want;
+            crate::snow::native::set(ground_white, falling);
+            with(|c| {
+                if c.flakes_mine {
+                    if cur == crate::sky::TC_HAIL {
+                        crate::sky::set_tc_module(t.base, crate::sky::TC_NONE);
+                    }
+                    c.flakes_mine = false;
+                }
+            });
+            return;
+        }
         with(|c| {
             // A save started meanwhile: the falling snow waits for its end.
             if c.save_depth > 0 {
