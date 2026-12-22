@@ -33,6 +33,7 @@ const RVA_DRAWPASS: usize = 0x9E6_FEC1; // forces the lit weather-particle pass
 const RVA_DROPS: usize = 0x9E6_F0E8; // the drop settings buffer
 const RVA_TEXLOCK: usize = 0x512_1690;
 const RVA_TEXUNLOCK: usize = 0x4E8_ABE0;
+const RVA_CITY_AREA: usize = 0x617_6240; // the city's cover area: its corners, two floats each
 const SNOW_RECORD: usize = 4;
 const GROUND: i32 = 1;
 const FALLING: i32 = 2;
@@ -71,6 +72,19 @@ mod mem {
         (ok && got == size_of::<T>()).then(|| unsafe { v.assume_init() })
     }
 
+    /// Writes `v` over a constant of the title (read-only memory).
+    pub(super) fn wr_const<T: Copy>(at: usize, v: T) -> bool {
+        let mut old: PAGE_PROTECTION_FLAGS = 0;
+        // SAFETY: the system checks the range.
+        if unsafe { VirtualProtect(at as *const c_void, size_of::<T>(), PAGE_READWRITE, &mut old) } == 0 {
+            return false;
+        }
+        let ok = wr(at, v);
+        // SAFETY: as before.
+        unsafe { VirtualProtect(at as *const c_void, size_of::<T>(), old, &mut old) };
+        ok
+    }
+
     /// Writes `v` at `at` where it is writable.
     pub(super) fn wr<T: Copy>(at: usize, v: T) -> bool {
         let mut put = 0usize;
@@ -107,9 +121,12 @@ mod mem {
     pub(super) fn put_ptr(_: usize, _: usize) -> bool {
         false
     }
+    pub(super) fn wr_const<T: Copy>(_: usize, _: T) -> bool {
+        false
+    }
 }
 
-use mem::{put_ptr, rd, wr};
+use mem::{put_ptr, rd, wr, wr_const};
 
 /// Changes a value only when it differs (most ticks write nothing).
 fn put<T: Copy + PartialEq>(at: usize, v: T) {
@@ -397,6 +414,31 @@ fn recheck(r: usize) {
     }
 }
 
+/// The area (x, y from its south-west corner, in m) around Vice City where the
+/// snow near the camera comes from the game's cover tiles instead of the ground
+/// texture. The game has no tiles, so there the ground near the camera is bare.
+const AREA_FROM: [f32; 2] = [-3584.0, -4096.0];
+/// With its south-west corner here nothing is inside, and the ground texture is
+/// used everywhere, as outside the city.
+const NOWHERE: [f32; 2] = [1.0e9, 1.0e9];
+
+static AREA_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the ground texture is to be used in the city too.
+fn whole_map(base: usize, on: bool) {
+    let (was, to) = if on { (AREA_FROM, NOWHERE) } else { (NOWHERE, AREA_FROM) };
+    let at = base + RVA_CITY_AREA;
+    if rd::<[f32; 2]>(at) != Some(was) {
+        return; // done already, or not the area we know
+    }
+    if wr_const(at, to) && rd::<[f32; 2]>(at) == Some(to) {
+        tracing::info!("snow: near the camera in the city: {}", if on { "the ground texture too" } else { "the game's own again" });
+    } else if !AREA_REFUSED.swap(true, Ordering::Relaxed) {
+        // Tried again at every look, said once.
+        tracing::warn!("snow: the city's area cannot be changed");
+    }
+}
+
 struct Worker {
     saved: Option<Saved>,
     ground_was: Option<bool>,
@@ -413,6 +455,7 @@ impl Worker {
             wr(s.rend + 0x220, s.r220);
             wr(s.rend + 0x810, s.r810);
         }
+        whole_map(base, false);
         wr(base + RVA_GROUNDTEX, s.tex);
         wr(base + RVA_PRECIP + 8, s.frac);
         wr(base + RVA_DRAWPASS, s.pass);
@@ -453,6 +496,7 @@ impl Worker {
             put(r + 0x220, 2u32);
             put(r + 0x810, 1u8);
             put(base + RVA_GROUNDTEX, white);
+            whole_map(base, true);
             if self.ground_was != Some(true) {
                 recheck(r);
             }
@@ -479,6 +523,7 @@ impl Worker {
             put(r + 0x220, s.r220);
             put(r + 0x810, s.r810);
             put(base + RVA_GROUNDTEX, s.tex);
+            whole_map(base, false);
             if self.ground_was == Some(true) {
                 recheck(r);
             }
