@@ -91,3 +91,5 @@ a built-in Rain Fix and an in-game menu in 16 languages.
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.
 
 Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `0.9.0`) holds the exact code that release was built from.
+
+LibertyCity: https://libertycity.net/user/lagman-kgierek/
