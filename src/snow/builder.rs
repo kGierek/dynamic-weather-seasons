@@ -1,20 +1,14 @@
-//! Rebuilds the game's own PS_Weather_Particle container (Xbox DXBC with the
-//! console program inside) with the snow lighting patch: the pixel program is
-//! copied to the end of its FSSM payload with [`patch`] applied, then every size,
-//! offset and the DXBC checksum are written again. Nothing of the game is
-//! shipped: the input is the container the game hands to the driver.
+//! Rebuilds one of the game's own pixel shader containers (Xbox DXBC with the
+//! console program inside) with a [`Patch`]: the pixel program is copied to the
+//! end of its FSSM payload with the patch applied, then every size, offset and
+//! the DXBC checksum are written again. Nothing of the game is shipped: the
+//! input is the container the game hands to the driver.
 
-use super::patch::{CODE_SIZE, EDITS, FROM_GAME, PROGRAM_HASH, TAIL};
+use super::patch::Patch;
 
-/// The container this is for: its size and the digest in its header.
-const TARGET_SIZE: usize = 11552;
-const TARGET_DIGEST: [u8; 16] = [0x4d, 0x84, 0x07, 0x3e, 0xd1, 0x2d, 0x6e, 0xe6, 0x1c, 0x7f, 0xa9, 0x2c, 0xc0, 0x5b, 0x87, 0xbc];
-/// Vector registers the patched program needs.
-const PATCH_VGPRS: u32 = 88;
-
-/// Whether `code` is the flakes' pixel shader of build 1.0.2.1.
-pub(super) fn is_target(code: &[u8]) -> bool {
-    code.len() == TARGET_SIZE && code.starts_with(b"DXBC") && code[4..20] == TARGET_DIGEST
+/// Whether `code` is the shader of build 1.0.2.1 that `patch` is for.
+pub(super) fn is_target(patch: &Patch, code: &[u8]) -> bool {
+    code.len() == patch.size && code.starts_with(b"DXBC") && code[4..20] == patch.digest
 }
 
 fn rd32(b: &[u8], at: usize) -> Option<u32> {
@@ -33,7 +27,7 @@ fn align(n: usize, a: usize) -> usize {
     n.div_ceil(a) * a
 }
 /// FNV-1a, 64-bit.
-fn fnv1a(b: &[u8]) -> u64 {
+pub(super) fn fnv1a(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -106,7 +100,7 @@ fn checksum(container: &[u8]) -> [u8; 16] {
 }
 
 /// The XBCH blob (the compressed FSSM program set) with the patch in.
-fn patch_program(blob: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn patch_program(patch: &Patch, blob: &[u8]) -> Result<Vec<u8>, &'static str> {
     if blob.len() < 24 || &blob[..4] != b"XBCH" || rd32(blob, 4) != Some(3) {
         return Err("bad XBCH");
     }
@@ -128,15 +122,15 @@ fn patch_program(blob: &[u8]) -> Result<Vec<u8>, &'static str> {
     let ps = ps as usize;
     let coff = rd64(pay, ps).ok_or("no pixel program")? as usize;
     let csize = rd64(pay, ps + 8).ok_or("no pixel program")? as usize;
-    if csize != CODE_SIZE || coff.checked_add(CODE_SIZE).is_none_or(|end| end > pl) {
+    if csize != patch.code_size || coff.checked_add(csize).is_none_or(|end| end > pl) {
         return Err("pixel code size differs");
     }
-    let program = &pay[coff..coff + CODE_SIZE];
-    if fnv1a(program) != PROGRAM_HASH {
+    let program = &pay[coff..coff + csize];
+    if fnv1a(program) != patch.hash {
         return Err("pixel code differs");
     }
     let noff = align(pl, 256);
-    let ncode = CODE_SIZE + TAIL.len();
+    let ncode = csize + patch.tail.len();
     let npl = noff + ncode;
     let mut np = vec![0u8; npl + 16];
     np[..4].copy_from_slice(b"FSSM");
@@ -144,20 +138,20 @@ fn patch_program(blob: &[u8]) -> Result<Vec<u8>, &'static str> {
     wr64(&mut np, 8, npl as u64);
     let q = &mut np[16..];
     q[..pl].copy_from_slice(pay);
-    q[noff..noff + CODE_SIZE].copy_from_slice(program);
-    for &(at, new) in EDITS {
+    q[noff..noff + csize].copy_from_slice(program);
+    for &(at, new) in patch.edits {
         q[noff + at..noff + at + new.len()].copy_from_slice(new);
     }
-    let tail = &mut q[noff + CODE_SIZE..];
-    tail.copy_from_slice(&TAIL);
-    for &(t, at, len) in FROM_GAME {
+    let tail = &mut q[noff + csize..];
+    tail.copy_from_slice(patch.tail);
+    for &(t, at, len) in patch.from_game {
         tail[t..t + len].copy_from_slice(&program[at..at + len]);
     }
     wr64(q, ps, noff as u64);
     wr64(q, ps + 8, ncode as u64);
     let regs = rd32(q, ps + 0x50).ok_or("no pixel program")?;
-    if regs & 0x3FF < PATCH_VGPRS {
-        wr32(q, ps + 0x50, (regs & !0x3FF) | PATCH_VGPRS);
+    if regs & 0x3FF < patch.vgprs {
+        wr32(q, ps + 0x50, (regs & !0x3FF) | patch.vgprs);
     }
     let z = miniz_oxide::deflate::compress_to_vec_zlib(&np, 9);
     let mut out = Vec::with_capacity(24 + z.len());
@@ -170,7 +164,7 @@ fn patch_program(blob: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 /// The DXIL part with its native program patched and its blobs laid out again.
-fn patch_dxil(x: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn patch_dxil(patch: &Patch, x: &[u8]) -> Result<Vec<u8>, &'static str> {
     if x.len() < 0x24 || &x[0x18..0x1c] != b"XDAT" {
         return Err("no XDAT");
     }
@@ -198,7 +192,7 @@ fn patch_dxil(x: &[u8]) -> Result<Vec<u8>, &'static str> {
         .ok_or("bitcode not inside a blob")?;
     let mut done = false;
     for e in ents.iter_mut().filter(|e| e.0 == 0x0d) {
-        e.2 = patch_program(&e.2)?;
+        e.2 = patch_program(patch, &e.2)?;
         done = true;
     }
     if !done {
@@ -226,8 +220,8 @@ fn patch_dxil(x: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 /// The patched container for the game's own `src`.
-pub(super) fn build(src: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if !is_target(src) {
+pub(super) fn build(patch: &Patch, src: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if !is_target(patch, src) {
         return Err("not the target container");
     }
     let total = rd32(src, 24).ok_or("bad DXBC header")? as usize;
@@ -248,7 +242,7 @@ pub(super) fn build(src: &[u8]) -> Result<Vec<u8>, &'static str> {
             data[4..20].iter_mut().for_each(|b| *b ^= 0x5A);
         }
         if tag == b"DXIL" {
-            *data = patch_dxil(data)?;
+            *data = patch_dxil(patch, data)?;
             found = true;
         }
     }
@@ -276,6 +270,7 @@ pub(super) fn build(src: &[u8]) -> Result<Vec<u8>, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::patch::{FAR_FIELDS, FAR_FIELDS_BURN, FAR_GRASS, FLAKES, SNOW_PASS};
     use super::*;
 
     #[test]
@@ -298,9 +293,86 @@ mod tests {
         assert_ne!(a, checksum(&c));
     }
 
+    /// Every jump goes to a part of the tail and every part back behind its jump, with what
+    /// the jump moved aside. None is among the exports, where the program's last part begins:
+    /// the driver writes them anew for the targets' formats, over a jump as well. Two of the flakes'
+    /// go on further behind, and back from there.
+    #[test]
+    fn the_jumps_meet() {
+        let far = [(&FAR_GRASS, 0x670), (&FAR_FIELDS, 0x1088), (&FAR_FIELDS_BURN, 0x10FC)];
+        for (p, exports) in [(&FLAKES, 0x21F4), (&SNOW_PASS, 0x143C)].into_iter().chain(far) {
+            assert!(p.edits.iter().all(|e| e.0 + e.1.len() <= exports));
+            let to = |at: usize, b: &[u8]| {
+                let w = u32::from_le_bytes(b[..4].try_into().unwrap());
+                (w >> 16 == 0xBF82).then(|| (at as i64 + 4 + i64::from(w as u16 as i16) * 4) as usize)
+            };
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            for &(at, b) in p.edits {
+                parts.push((to(at, b).expect("a jump") - p.code_size, at + b.len()));
+                assert!(b[4..].chunks(4).all(|w| w == [0, 0, 0x80, 0xBF]));
+            }
+            parts.sort();
+            for (i, &(from, back)) in parts.iter().enumerate() {
+                let end = parts.get(i + 1).map_or(if p.hash == FLAKES.hash { KINDS } else { p.tail.len() }, |n| n.0);
+                let goes = |end: usize| to(p.code_size + end - 4, &p.tail[end - 4..]);
+                let on = BLOOD.iter().position(|b| p.hash == FLAKES.hash && goes(end) == Some(p.code_size + b));
+                assert_eq!(goes(on.map_or(end, |i| *BLOOD.get(i + 1).unwrap_or(&p.tail.len()))), Some(back));
+                let moved = p.from_game.iter().find(|m| (from..end).contains(&m.0)).expect("moved");
+                assert!(p.edits.iter().any(|e| e.0 == moved.1 && e.1.len() >= moved.2 && e.0 + e.1.len() == back));
+                assert!(p.tail[moved.0..moved.0 + moved.2].iter().all(|b| *b == 0));
+            }
+        }
+    }
+
+    /// Where the flakes' tail says for which kinds it is: two instructions of its first part lead there.
+    const KINDS: usize = 184;
+
+    /// Where its last two parts go on: how much of its colour a flake of blood loses, and what that
+    /// leaves of it.
+    const BLOOD: [usize; 2] = [204, 232];
+
+    /// The flakes by day are what they were from the start: what was added since is only the glow's
+    /// part at the end, which takes it as many times as the colour says, other kinds of snow, and
+    /// the blood's, which leaves a white one as it is.
+    #[test]
+    fn the_flakes_by_day_are_as_ever() {
+        let old: Vec<u8> = FLAKES.edits.iter().filter(|e| e.0 != 0xCE4).flat_map(|e| [&(e.0 as u32).to_le_bytes(), e.1].concat()).collect();
+        // As it was: 0 for the hail, 1 for all else (v_xor_b32 v82, 4, v12; v_min_u32 v82, 1, v82).
+        let mut was = FLAKES.tail[..172].to_vec();
+        was[8..16].copy_from_slice(&[0x84, 0x18, 0xA4, 0x3A, 0x81, 0xA4, 0xA4, 0x26]);
+        // And at its end straight back, not to the blood's.
+        was[168..].copy_from_slice(&[0xA2, 0xFF, 0x82, 0xBF]);
+        assert_eq!((fnv1a(&old), fnv1a(&was)), (0x9C56_70D7_02DE_E118, 0xC271_4771_D40A_666E));
+        assert_eq!((FLAKES.edits.len(), &FLAKES.tail[172..176]), (9, &[0x55, 0x4B, 0xAA, 0x0E][..]));
+        // There, and back behind the two: 0 for the hail and all kinds of snow (v_bfe_u32 v82, which,
+        // v12, 1; v_xor_b32 v82, 1, v82).
+        let part = &FLAKES.tail[KINDS..BLOOD[0]];
+        assert_eq!((&FLAKES.tail[8..16], part.len()), (&[43, 0, 0x82, 0xBF, 0, 0, 0x80, 0xBF][..], 20));
+        assert_eq!((&part[..8], &part[12..]), (&[0x52, 0, 0x48, 0xD5, 0xFF, 0x18, 0x06, 0x02][..], &[0x81, 0xA4, 0xA4, 0x3A, 0xD1, 0xFF, 0x82, 0xBF][..]));
+        assert_eq!(part[8..12], [0, 1, 3, 4, 7, 9, 10].iter().map(|k| 1u32 << k).sum::<u32>().to_le_bytes());
+        // How far the colour's second number is below 0, from 0 to 1 (v_max_f32 v84, -v38, -v38 clamp):
+        // 0 by 0 or more. The red is taken times 1 less two fifths of it, the others 1 less it.
+        let (much, left) = (&FLAKES.tail[BLOOD[0]..BLOOD[1]], &FLAKES.tail[BLOOD[1]..]);
+        assert_eq!(much[..8], [0x54, 0x80, 0x10, 0xD5, 0x26, 0x4D, 0x02, 0x60]);
+        assert_eq!((&much[8..16], &much[16..20]), (&[0x56, 0, 0x4B, 0xD5, 0x54, 0xFF, 0xC9, 0x03][..], &(-0.4f32).to_le_bytes()[..]));
+        assert_eq!((&much[20..24], much.len()), (&[0xF2, 0xA8, 0xA8, 0x08][..], 28));
+        assert_eq!((&left[..12], left.len()), (&[0x56, 0x13, 0x12, 0x10, 0x54, 0x0F, 0x0E, 0x10, 0x54, 0x11, 0x10, 0x10][..], 16));
+    }
+
+    /// With a container of the game's in DWS_SHADER: rebuilds it, into DWS_SHADER_OUT.
+    #[test]
+    #[ignore = "needs a shader of the game"]
+    fn a_real_container_is_rebuilt() {
+        let src = std::fs::read(std::env::var("DWS_SHADER").unwrap()).unwrap();
+        let p = [&FLAKES, &SNOW_PASS, &FAR_GRASS, &FAR_FIELDS, &FAR_FIELDS_BURN].into_iter().find(|p| is_target(p, &src)).expect("one of them");
+        std::fs::write(std::env::var("DWS_SHADER_OUT").unwrap(), build(p, &src).unwrap()).unwrap();
+    }
+
     #[test]
     fn other_containers_are_left_alone() {
-        assert!(!is_target(b"DXBC"));
-        assert_eq!(build(&[0u8; TARGET_SIZE]), Err("not the target container"));
+        for p in [&FLAKES, &SNOW_PASS, &FAR_GRASS, &FAR_FIELDS, &FAR_FIELDS_BURN] {
+            assert!(!is_target(p, b"DXBC"));
+            assert_eq!(build(p, &vec![0u8; p.size]), Err("not the target container"));
+        }
     }
 }

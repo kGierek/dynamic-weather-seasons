@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use crate::hooks::{Function, Weather};
 
 mod climate;
+mod flow;
 
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
@@ -808,7 +809,7 @@ impl SeasonGate {
             let since = k.now.saturating_duration_since(since);
             // Our own change is not over in that time where the title put its own back.
             self.loaded = since < GATE_LOAD || (k.want != k.cur && since < GATE_LOAD_MOST);
-            // The title sets the save's season 0.6 s after the first tick (his log).
+            // The title sets the save's season 0.6 s after the first tick.
             if since < GATE_LOAD_FIRST {
                 return None;
             }
@@ -1135,8 +1136,9 @@ impl At {
         self.base + rva
     }
 
+    /// (A test's functions can lie anywhere.)
     fn f(&self, rva: usize) -> usize {
-        self.base + rva
+        self.base.wrapping_add(rva)
     }
 
     unsafe fn lock_mutex(&self) {
@@ -1623,13 +1625,38 @@ extern "system" fn hook_get_prev_day_pattern(state: *const SeasonDayState) -> us
     }
 }
 
-/// Fix 3c: Align forecast/check queries with `time_offset`.
-extern "system" fn hook_eval_offset_hours(hours_ahead: f32, out: *mut WeatherEvalOut) {
+/// Passes on where the call comes from: what is on top of the stack as a function begins is where
+/// it returns to.
+#[unsafe(naked)]
+extern "win64" fn hook_eval_offset_hours(hours_ahead: f32, out: *mut WeatherEvalOut) {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {}", sym eval_offset_hours)
+}
+
+extern "win64" fn eval_offset_hours(hours_ahead: f32, out: *mut WeatherEvalOut, back_to: usize) {
     let t = at();
-    let time_off_hours = unsafe { get_f32_atomic(t.g(t.w.globals.time_offset)) } * 24.0;
     let orig: extern "system" fn(f32, *mut WeatherEvalOut) =
         unsafe { std::mem::transmute(ORIG_EVAL_OFFSET_HOURS.load(Ordering::Acquire)) };
-    orig(hours_ahead + time_off_hours, out);
+    // SAFETY: the title's own call, passed on.
+    unsafe { weather_ahead(t, hours_ahead, out, back_to.wrapping_sub(t.base), orig) };
+}
+
+/// The weather `hours_ahead`. The natives that a script (the phone's Weather app) asks get what
+/// will be on screen. Everyone else, above all the title's own handoff to its dynamic weather,
+/// which looks for the schedule's place, gets the title's answer.
+///
+/// Fix 3c: Align forecast/check queries with `time_offset`.
+///
+/// # Safety
+/// `out` is the caller's, `back_to` the offset in the title it goes on at.
+unsafe fn weather_ahead(t: &At, hours_ahead: f32, out: *mut WeatherEvalOut, back_to: usize, orig: extern "system" fn(f32, *mut WeatherEvalOut)) {
+    let asks = t.w.forecasts.iter().position(|&f| f == back_to);
+    let ours = asks.and_then(|_| unsafe { climate::forecast::ahead(t, hours_ahead) });
+    if let Some((prev, next, interp)) = ours {
+        unsafe { out.write(WeatherEvalOut { prev_type: prev as u32, next_type: next as u32, interp }) };
+    } else {
+        let time_off_hours = unsafe { get_f32_atomic(t.g(t.w.globals.time_offset)) } * 24.0;
+        orig(hours_ahead + time_off_hours, out);
+    }
 }
 
 /// Fades from the weather shown now to what the schedule has `fade_sec` from
@@ -1903,6 +1930,10 @@ fn is_jump(a: (i32, i32, f32), b: (i32, i32, f32)) -> bool {
     if bp == an && ai >= 1.0 - JUMP_INTERP && (held(bp, bn) || bi <= JUMP_INTERP) {
         return false;
     }
+    // Back where it came from, there or on to something else.
+    if ap == bp && ai <= JUMP_INTERP && (held(bp, bn) || bi <= JUMP_INTERP) {
+        return false;
+    }
     // The same weather held, written either way.
     if held(ap, an) && held(bp, bn) && ap == bp {
         return false;
@@ -2001,7 +2032,10 @@ extern "system" fn hook_update_dynamic() {
         unsafe { log_weather_jumps(t, 1) };
     }
     // SAFETY: on the title's thread, right after its dynamic weather update.
-    unsafe { crate::rain::tick() };
+    unsafe {
+        let clk = get::<DateTime>(t.g(t.w.globals.clock));
+        crate::rain::tick(clock_is_valid(&clk).then(|| climate::game_sec(t, &clk)));
+    }
     // The status line is
     // refreshed after `climate::tick` so preview/hurricane changes show immediately.
 
@@ -2045,7 +2079,7 @@ extern "system" fn hook_update_dynamic() {
         };
         // In-game day counted from 06:00 without ever passing a 1969 date to `days_since_year`.
         // A sleep through the night: the clock jumped on this tick. The season then
-        // changes the sleep delay later (F10 test page), behind the sleep screen.
+        // changes the sleep delay later, behind the sleep screen.
         let (slept, sleep_due, waking) = {
             static LAST: Mutex<Option<i64>> = Mutex::new(None);
             static DUE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2251,7 +2285,7 @@ extern "system" fn hook_update_dynamic() {
             }
 
             // Free roam with nothing holding the weather. An atmosphere preset does not
-            // count: the title keeps one on all night (his log), so the night and
+            // count: the title keeps one on all night, so the night and
             // sleep gates never opened.
             let season_quiet = on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active;
 
@@ -2425,6 +2459,7 @@ extern "system" fn hook_update_dynamic() {
                 tracing::info!("weather: shuffle: the weather schedule moves {days} day(s) on");
             }
             sync_season_on_game_thread(t, target_rank, why);
+            climate::season_switched(why);
             DIAG_AFTER_SWITCH.store(true, Ordering::Release);
         }
         if let Some(why) = release_reason {
@@ -2717,7 +2752,7 @@ mod tests {
         assert_eq!(g.step(GateTick { quiet: false, ..k(0, 4, 2) }), None);
         assert_eq!(g.step(k(60, 4, 2)), None, "the save's own season comes first");
         assert_eq!(g.step(k(62, 4, 2)), Some("after a load"));
-        // 18:49:18 in his log: put back while the weather was still fading.
+        // Put back while the weather was still fading.
         assert_eq!(g.step(GateTick { quiet: false, ..k(63, 4, 1) }), None);
         assert_eq!(g.step(k(67, 4, 1)), Some("after a load"));
         assert_eq!(g.step(k(68, 4, 4)), None);

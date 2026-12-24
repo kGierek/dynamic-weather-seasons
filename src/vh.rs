@@ -35,11 +35,18 @@ pub(crate) struct Api {
     draw_rect: unsafe extern "C" fn(f32, f32, f32, f32, u32),
     draw_text: unsafe extern "C" fn(*const c_char, f32, f32, f32, u32, i32),
     notify: unsafe extern "C" fn(*const c_char),
+    /// Whether the game's window is seen, and how wide a text gets (part of the screen's width): newer ones only.
+    in_view: Option<unsafe extern "C" fn() -> i32>,
+    text_width: Option<unsafe extern "C" fn(*const c_char, f32) -> f32>,
     log_line: unsafe extern "C" fn(*const c_char),
     game_version: unsafe extern "C" fn() -> u32,
     hook_version: unsafe extern "C" fn() -> u32,
     game_base: unsafe extern "C" fn() -> *mut c_void,
+    /// nativeInit, nativePush64, nativeCall and nativeExists, if all are there.
+    native: Option<Native>,
 }
+
+type Native = (unsafe extern "C" fn(u64), unsafe extern "C" fn(u64), unsafe extern "C" fn() -> *const u64, unsafe extern "C" fn(u64) -> i32);
 
 // SAFETY: plain function addresses and a module handle.
 unsafe impl Send for Api {}
@@ -75,10 +82,15 @@ pub(crate) fn api() -> Option<&'static Api> {
                 draw_rect: get!("drawRect"),
                 draw_text: get!("drawText"),
                 notify: get!("showNotification"),
+                in_view: GetProcAddress(module, c"gameInView".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(f)),
+                text_width: GetProcAddress(module, c"getTextWidth".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*const c_char, f32) -> f32>(f)),
                 log_line: get!("logLine"),
                 game_version: get!("getGameVersion"),
                 hook_version: get!("getHookVersion"),
                 game_base: get!("getGameBase"),
+                native: (|| Some((get!("nativeInit"), get!("nativePush64"), get!("nativeCall"), get!("nativeExists"))))(),
             })
         }
     })
@@ -104,12 +116,21 @@ impl Api {
     pub fn notify(&self, text: &str) {
         unsafe { (self.notify)(c(text).as_ptr()) }
     }
+    /// Whether the game is seen, as far as that can be asked.
+    pub fn in_view(&self) -> bool {
+        self.in_view.is_none_or(|f| unsafe { f() } != 0)
+    }
+    /// How wide a text of this size gets, as a part of the screen's width. It takes a while.
+    pub fn text_width(&self, text: &str, size: f32) -> Option<f32> {
+        self.text_width.map(|f| unsafe { f(c(text).as_ptr(), size) }).filter(|w| (0.01..1.0).contains(w))
+    }
     pub fn log(&self, text: &str) {
         unsafe { (self.log_line)(c(text).as_ptr()) }
     }
-    pub fn pad(&self) -> Pad {
+    /// The pads ViceHook reads, as one; `None` when it has none, or no fresh answer.
+    pub fn pad(&self) -> Option<Pad> {
         let mut pad = Pad::default();
-        if unsafe { (self.pad_state)(&mut pad) } == 0 { Pad::default() } else { pad }
+        (unsafe { (self.pad_state)(&mut pad) } != 0).then_some(pad)
     }
     /// Keeps the menu's keys and pad buttons from the game this frame.
     pub fn block(&self, keys: &[i32]) {
@@ -126,6 +147,30 @@ impl Api {
     /// Keeps the pad's d-pad, A and B from the game this frame.
     pub fn block_pad(&self) {
         unsafe { (self.block_input)(BLOCK_PAD_NAV) }
+    }
+    /// Calls a native of the game's; each value is 8 bytes, as its answer. 0 where that cannot be.
+    pub fn native(&self, id: u64, cells: &[u64]) -> u64 {
+        let Some((init, push, call, _)) = self.native else { return 0 };
+        // SAFETY: ViceHook's own way to call one; it answers 0 off its script's thread.
+        unsafe {
+            init(id);
+            cells.iter().for_each(|&c| push(c));
+            let ret = call();
+            if ret.is_null() { 0 } else { *ret }
+        }
+    }
+    /// Whether a native that answers with somebody or something (two numbers) has one.
+    pub fn finds(&self, id: u64) -> bool {
+        let Some((init, _, call, _)) = self.native else { return false };
+        // SAFETY: as above; such an answer has 16 bytes.
+        unsafe {
+            init(id);
+            let ret = call();
+            !ret.is_null() && (*ret != 0 || *ret.add(1) != 0)
+        }
+    }
+    pub fn has_native(&self, id: u64) -> bool {
+        self.native.is_some_and(|n| unsafe { (n.3)(id) } != 0)
     }
     pub fn game_version(&self) -> u32 {
         unsafe { (self.game_version)() }
@@ -182,10 +227,13 @@ pub(crate) mod fake {
             draw_rect: rect,
             draw_text: text,
             notify: t,
+            in_view: None,
+            text_width: None,
             log_line: t,
             game_version: v,
             hook_version: v,
             game_base: p,
+            native: None,
         }
     }
 }

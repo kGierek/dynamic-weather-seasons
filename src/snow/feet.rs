@@ -1,0 +1,889 @@
+//! Footprints: where people and animals near the camera set their feet down, and where
+//! they lie. The snow is pressed down there, not gone. A foot is its bone in the skeleton, all read from the game's memory and never written.
+
+use std::collections::HashMap;
+
+use super::super::{rd, rd_all};
+use super::hands::Touch;
+use super::soles::{LARGE, LONG, RIGHT, SOLE};
+use super::{HALF_THIN, LAIN, Line, STEP as POINT, Whose, high, stay};
+
+const RVA_ROWS: usize = 0xABB_EEC8; // how many people the slots are for
+const RVA_DEAD: usize = 0x7C3_31D8; // a byte for each: 5 and 6 dead
+pub(super) const RVA_SLOTS_PER: usize = 0xABB_EECC; // as for vehicles (see the wheels), of people
+pub(super) const RVA_SLOTS: usize = 0xABB_EED8;
+pub(super) const RVA_POOLS: usize = 0xABB_EEE8;
+const RVA_KINDS: usize = 0xABB_F3B0; // a table for each kind of entity
+const KIND_SIZE: usize = 0x238;
+pub(super) const PERSON: u8 = 3;
+/// The slots of a person's body and of its state.
+const SLOT_BODY: usize = 0x14;
+pub(super) const SLOT_STATE: usize = 0x47;
+/// The slot only animals have, and that of the falling body, with its state (6: falls).
+const SLOT_ANIMAL: usize = 0x5;
+const SLOT_FALL: usize = 0x38;
+const FALLS: u32 = 6;
+/// The state's flag of one in a vehicle.
+pub(super) const IN_VEHICLE: u32 = 0x20;
+/// `skel_l_foot`, `skel_r_foot`, `skel_l_hand` and `skel_r_hand` (an animal's front feet),
+/// `skel_pelvis` and `skel_neck0`.
+const BONES: [u32; 6] = [0x3EC3_BB37, 0xAFCE_3373, 0xA49B_BD43, 0xB35A_BA83, 0x8133_DE19, 0x216B_0232];
+/// `skel_l_toe0` and `skel_r_toe0`: a foot points from its own bone to these.
+const TOES: [u32; 2] = [0x7E92_B994, 0xC5AE_0503];
+/// People this near the camera leave prints (m), looked for this often, and their feet
+/// looked at this often (ms).
+const NEAR: f32 = 40.0;
+const LOOK_FOR: u64 = 300;
+const LOOK: u64 = 40;
+/// A print from behind the ankle to before it (m), and how far a foot must have come.
+const PRINT: [f32; 2] = [-0.03, 0.11];
+const PRINT_ANIMAL: [f32; 2] = [-0.02, 0.03];
+/// A shoe reaches this part of its length behind the ankle. It is a large one if it is farther than this (m) from
+/// there to the toes, and if that is not known, as the feet then point so far outwards (rad).
+const HEEL: f32 = 0.217;
+const TO_TOES: f32 = 0.147;
+const OUTWARDS: f32 = 0.12;
+/// Half its width (m): a little less than any wheel's, as what is narrower keeps a steep edge.
+const PRINT_HALF: f32 = HALF_THIN - 0.001;
+/// An animal's hips are this high (m) at least to leave anything, and from the second on
+/// its paws are as wide as a print; smaller ones leave dots this wide (half, m), of their
+/// hind feet only, as these go where the front ones were.
+const HIPS: [f32; 2] = [0.1, 0.4];
+const DOT: f32 = 0.035;
+/// One lies when these are no more apart in height (m), and moved on when it came so far.
+const FLAT: f32 = 0.35;
+const DRAGGED: f32 = 0.15;
+const STEP: f32 = 0.3;
+const STEP_ANIMAL: f32 = 0.28;
+/// Who lies there by himself, without having fallen, leaves his print once his hips, his neck and his feet
+/// kept within so many m of a place for so long (ms); and not for so long (ms) after his hands or his legs
+/// held him up with his trunk as level: at the lowest of a push-up he looks as if he lay. He is looked at
+/// for it this often (ms).
+const SWAYS: f32 = 0.05;
+const SETTLES: u64 = 400;
+const HELD: u64 = 3000;
+const LOOK_LYING: u64 = 100;
+/// His hands hold him up if both are so far under his trunk (m). A foot or a hand no more than this under
+/// his hips or his neck, nor half as much over them, lies where they do. And he looks up if his left foot
+/// and hand are so far to that side of the right ones (m).
+const PROPS: f32 = 0.15;
+const AS_LOW: f32 = 0.2;
+const LEFT_OF: f32 = 0.1;
+/// Half as wide are his back, a bench and a leg (m). On a bench the line of his back begins and ends so far
+/// from his hips and his neck (m), as it goes on for half its width; and so far on from his neck is his head.
+const BACK: f32 = 0.2;
+const BENCH: f32 = 0.15;
+const LEG: f32 = 0.09;
+const HIPS_AT: f32 = 0.07;
+const BACK_TO: f32 = 0.19;
+const HEAD: f32 = 0.18;
+/// Of people far too plain to have feet of their own, prints this far apart along their
+/// way and to its sides (m), unless they go faster than this (m/s): then they ride.
+const STRIDE: f32 = 0.7;
+const ASIDE: f32 = 0.1;
+/// The same of animals.
+const STRIDE_ANIMAL: f32 = 0.2;
+const ASIDE_ANIMAL: f32 = 0.06;
+const WALKS: f32 = 5.0;
+
+/// Where many walk, the snow takes longer to cover the ground: feet set down in squares of
+/// this size (m) count half as much after this time (ms), and from this many on.
+const SQUARE: f32 = 0.5;
+const HALVES: f32 = 120_000.0;
+const MANY: f32 = 3.0;
+/// Each more makes a print stay this much longer (times the usual), up to so many times.
+const MORE: f32 = 0.25;
+const MOST: f32 = 6.0;
+
+/// The ground is this far under an ankle, a body that lies, and the middle of one that stands (m).
+const ANKLE: f32 = 0.08;
+const LIES: f32 = 0.1;
+const MIDDLE: f32 = 1.0;
+
+struct Foot {
+    at: [f32; 3],
+    /// Its last print.
+    print: Option<[f32; 2]>,
+}
+
+struct Person {
+    /// Those that ride have one; a passer-by may have none.
+    state: Option<usize>,
+    skeleton: Option<usize>,
+    /// Its bones, as in BONES; the last two may be missing. And a person's TOES.
+    bones: [Option<usize>; 6],
+    toes: [Option<usize>; 2],
+    animal: bool,
+    /// An animal's hips over its feet (m).
+    hips: f32,
+    fall: Option<usize>,
+    n: usize,
+    /// Where and when its lying body was last drawn.
+    lay: Option<([f32; 2], u64)>,
+    /// The same on a vehicle, and its hands there.
+    touch: Touch,
+    /// The same of one who lay down by himself.
+    rest: Rest,
+    /// The way since its last print, for one without feet of its own, and the side.
+    way: f32,
+    left: bool,
+    feet: [Foot; 4],
+    place: [f32; 3],
+    when: u64,
+    there: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Feet {
+    people: HashMap<usize, Person>,
+    next_look_for: u64,
+    next_look: u64,
+    /// How many bodies left a mark.
+    pub(super) bodies: u32,
+    /// Where feet stood at the last look.
+    pub(super) stood: Vec<[f32; 3]>,
+    /// What else of people came down on vehicles in it.
+    pub(super) touched: Vec<Line>,
+    /// How often feet were set down in a square lately, and when last.
+    worn: HashMap<[i32; 2], (f32, u64)>,
+}
+
+/// A place kept as metres and, in the last number's halves, squares of 32 m.
+pub(super) fn place(v: [f32; 4]) -> [f32; 3] {
+    let far = v[3].to_bits();
+    [v[0] + f32::from(far as u16 as i16) * 32.0, v[1] + f32::from((far >> 16) as u16 as i16) * 32.0, v[2]]
+}
+
+fn ptr(at: usize) -> Option<usize> {
+    rd::<usize>(at).filter(|&p| p > 0x10000)
+}
+
+/// One of a pool's things.
+fn thing(pools: usize, slot: usize, i: u16) -> Option<usize> {
+    one_of(rd::<[usize; 2]>(pools + slot * 0x10)?, i)
+}
+
+/// The same of a pool whose first thing and their size are known.
+fn one_of([first, size]: [usize; 2], i: u16) -> Option<usize> {
+    (i != 0xFFFF && first != 0 && (1..1 << 20).contains(&size)).then(|| first + usize::from(i) * size)
+}
+
+fn skeleton_of(base: usize, entity: usize, n: usize) -> Option<usize> {
+    let kind = base + RVA_KINDS + usize::from(PERSON) * KIND_SIZE;
+    let (per, slot) = (rd::<u32>(kind + 0x14)? as usize, usize::from(rd::<u8>(kind + 0x61)?));
+    let found = || {
+        let i = rd::<u16>(ptr(kind + 0x20)? + (n * per + slot) * 2)?;
+        // Without that part, one kept in the entity itself, if it says so.
+        let own = || (rd::<u8>(entity + 0xB0)? & 0x10 != 0).then(|| ptr(entity + 0x38))?;
+        let body = thing(ptr(kind + 0x30)?, slot, i).and_then(|t| ptr(t + 0x18)).or_else(own)?;
+        let Some(more) = ptr(body + 0x170) else { return ptr(body + 0x1A0) };
+        let of = |at: usize| ptr(ptr(at + 0x100)? + 0x1A0);
+        of(more).or_else(|| of(ptr(more + 0x468).or_else(|| ptr(more + 0x4A0))?))
+    };
+    found().or_else(|| ptr(ptr(entity + 0xF0)? + 0x10))
+}
+
+/// Where a bone of this name is among a skeleton's.
+fn bone(skeleton: usize, name: u32) -> Option<usize> {
+    let parts = rd::<u32>(skeleton + 0x14).filter(|c| (1..=16).contains(c))? as usize;
+    let mut before = 0;
+    for part in 0..parts {
+        let data = ptr(skeleton + 0x18 + part * 8)?;
+        let [size, count] = rd::<[u32; 2]>(data + 0x18)?;
+        if count != 0 && size.is_power_of_two() && size <= 4096 {
+            let table = ptr(data + 0x20)?;
+            for i in 0..size {
+                let [key, bone] = rd::<[u32; 2]>(table + ((name.wrapping_add(i)) & (size - 1)) as usize * 8)?;
+                if key == name {
+                    return Some(before + bone as usize).filter(|&b| b < 1024);
+                }
+                if key == u32::MAX {
+                    break;
+                }
+            }
+        }
+        before += usize::from(rd::<u16>(data + 0x6C)?);
+    }
+    None
+}
+
+/// Where these bones are in the world, and whether it is the bone itself: one not kept has
+/// the nearest before it that is. None for one there is not.
+fn bones_at(skeleton: usize, bones: &[Option<usize>]) -> Option<Vec<Option<([f32; 3], bool)>>> {
+    // Its places at +0 and its numbers at +0x1D4, in one read.
+    let head = rd::<[u32; 0x77]>(skeleton)?;
+    let [all, frame] = [0, 2].map(|i| head[i] as usize | (head[i + 1] as usize) << 32);
+    let [count, n] = [head[0x75], head[0x76]].map(|v| v as usize);
+    if !(1..=2048).contains(&n) || !(1..=2048).contains(&count) {
+        return None;
+    }
+    let m = rd::<[[f32; 4]; 4]>(frame)?;
+    let from = place(m[3]);
+    let index = |i: usize| usize::try_from(rd::<i16>(all + n * 0x60 + 0x30 + i * 2)?).ok();
+    let one = |b: usize| {
+        let (i, own) = match index(b) {
+            Some(i) => (i, true),
+            None => (index(index(count + b).filter(|&b| b < count)?)?, false),
+        };
+        let p = rd::<[f32; 3]>(all + (n + i) * 0x30 + 0x40)?;
+        let at: [f32; 3] = std::array::from_fn(|k| from[k] + p[0] * m[0][k] + p[1] * m[1][k] + p[2] * m[2][k]);
+        at.iter().all(|v| v.is_finite()).then_some((at, own))
+    };
+    Some(bones.iter().map(|b| b.and_then(one)).collect())
+}
+
+/// A body on the ground, as lines, if it lies: its trunk, then its legs and arms.
+fn lying(bones: &[Option<[f32; 3]>], hips: f32, now: u64, whose: Whose) -> Option<Vec<Line>> {
+    let (hip, neck) = ((*bones.get(4)?)?, (*bones.get(5)?)?);
+    let level = |a: [f32; 3], b: [f32; 3]| (a[2] - b[2]).abs() < FLAT;
+    let feet: Vec<[f32; 3]> = bones[..2].iter().flatten().copied().collect();
+    if !level(hip, neck) || !feet.iter().any(|&f| level(hip, f)) {
+        return None;
+    }
+    let flat = |p: [f32; 3]| [p[0], p[1]];
+    let to = |a: [f32; 3], b: [f32; 3], half: f32| Line { a: flat(a), b: flat(b), at: now, half, z: [high(a[2] - LIES), high(b[2] - LIES)], whose, pressed: true, pass: 0, tread: [0; 2] };
+    let mut out = vec![to(hip, neck, (hips * 0.3).clamp(HALF_THIN, 0.2))];
+    if hips < HIPS[1] {
+        return Some(out);
+    }
+    out.extend(feet.iter().filter(|&&f| level(hip, f)).map(|&f| to(hip, f, 0.09)));
+    out.extend(bones[2..4].iter().flatten().filter(|&&h| level(neck, h)).map(|&h| to(neck, h, HALF_THIN)));
+    Some(out)
+}
+
+/// Where one is whose trunk is level: on nothing but his hands or his legs, on something only his trunk
+/// lies on, or on what carries all of him.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum On {
+    Limbs,
+    Bench,
+    Ground,
+}
+
+/// Which of these, by where BONES are; none if his trunk is not level.
+///
+/// At push-ups, in a plank and as he crawls both his hands are far under him. Else he lies if his feet are
+/// where his trunk is. With a foot farther down only his trunk may lie on something, as at a bench press,
+/// and then he looks up: who stands, kneels or sits bent over, or gets over a wall, looks down.
+fn lies_on([left, right, by_left, by_right, hip, neck]: [[f32; 3]; 6]) -> Option<On> {
+    let along = [neck[0] - hip[0], neck[1] - hip[1]];
+    let long = along[0].hypot(along[1]);
+    // Bones that are nowhere yet are all in one place.
+    if (hip[2] - neck[2]).abs() > FLAT || long < 0.3 {
+        return None;
+    }
+    let side = [0, 1].map(|i| left[i] - right[i] + by_left[i] - by_right[i]);
+    let looks_up = side[0] * along[1] - side[1] * along[0] > LEFT_OF * long;
+    let hangs = [left, right].iter().any(|f| hip[2] - f[2] > AS_LOW);
+    let held = [by_left, by_right].iter().all(|h| hip[2].min(neck[2]) - h[2] > PROPS);
+    Some(if held || hangs && !looks_up { On::Limbs } else if hangs { On::Bench } else { On::Ground })
+}
+
+/// The print of one who lies there by himself, as lines. On a bench it is as wide as that, his back being
+/// wider but no snow beside it, and none under his arms: his back with his hips, and his head. Else it is all
+/// of him that lies as low as his trunk.
+fn at_rest([left, right, by_left, by_right, hip, neck]: [[f32; 3]; 6], bench: bool, now: u64, whose: Whose) -> Vec<Line> {
+    let to = |a: [f32; 3], b: [f32; 3], half: f32| Line { a: [a[0], a[1]], b: [b[0], b[1]], at: now, half, z: [high(a[2] - LIES), high(b[2] - LIES)], whose, pressed: true, pass: 0, tread: LAIN };
+    let lies = |p: [f32; 3], by: [f32; 3]| (-AS_LOW..AS_LOW * 0.5).contains(&(p[2] - by[2]));
+    let mut out = if bench {
+        let long = (neck[0] - hip[0]).hypot(neck[1] - hip[1]);
+        // So far on from his hips.
+        let at = |by: f32| [0, 1, 2].map(|i| hip[i] + (neck[i] - hip[i]) * by / long);
+        let head = at(long + HEAD);
+        vec![to(at(HIPS_AT), at((long - BACK_TO).max(HIPS_AT)), BENCH), to(head, head, HALF_THIN)]
+    } else {
+        vec![to(hip, neck, BACK)]
+    };
+    out.extend([left, right].into_iter().filter(|&f| lies(f, hip)).map(|f| to(hip, f, LEG)));
+    out.extend([by_left, by_right].into_iter().filter(|&h| !bench && lies(h, neck)).map(|h| to(neck, h, HALF_THIN)));
+    out
+}
+
+/// One who may lie there by himself.
+struct Rest {
+    /// When he is looked at next.
+    next: u64,
+    /// Where his hips, his neck and his feet were when he last moved, and from when on it is long enough
+    /// that he lies there.
+    at: [[f32; 3]; 4],
+    from: u64,
+    /// The print he left last.
+    left: Vec<Line>,
+}
+
+impl Rest {
+    /// Nobody knows what he did before.
+    fn new(now: u64) -> Rest {
+        Rest { next: now, at: [[0.0; 3]; 4], from: now + HELD, left: Vec::new() }
+    }
+
+    /// What he leaves now. `bones`: where BONES are, if all are known.
+    fn look(&mut self, bones: Option<[[f32; 3]; 6]>, now: u64, whose: Whose) -> Vec<Line> {
+        self.next = now + LOOK_LYING;
+        let Some(bones @ [left, right, .., hip, neck]) = bones else { return Vec::new() };
+        // How he swings his legs in the air is no matter.
+        let foot = |f: [f32; 3]| if f[2] > hip[2] + AS_LOW { hip } else { f };
+        let at = [hip, neck, foot(left), foot(right)];
+        if self.at.iter().zip(&at).any(|(a, b)| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() > SWAYS * SWAYS) {
+            (self.at, self.from) = (at, self.from.max(now + SETTLES));
+        }
+        let bench = match lies_on(bones) {
+            Some(On::Limbs) => {
+                self.from = now + HELD;
+                return Vec::new();
+            }
+            Some(on) if now >= self.from => on == On::Bench,
+            _ => return Vec::new(),
+        };
+        let new = at_rest(bones, bench, now, whose);
+        // While he is about where he left the last one it is the same print, however he moves on it.
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= DRAGGED;
+        match self.left.first().map(|l| (near(l.a, new[0].a) && near(l.b, new[0].b), now.saturating_sub(l.at))) {
+            Some((true, old)) if old <= stay(whose) / 4 => return Vec::new(),
+            Some((true, old)) if old < stay(whose) => self.left.iter_mut().for_each(|l| (l.at, l.whose) = (now, whose)),
+            _ => self.left = new,
+        }
+        self.left.clone()
+    }
+}
+
+/// A print at `foot` along `d`; `longer`: how much longer it stays (times the usual of whose it is).
+pub(super) fn print_at(foot: [f32; 3], d: [f32; 2], print: [f32; 2], longer: f32, now: u64, whose: Whose) -> Line {
+    let end = |by: f32| [foot[0] + d[0] * by, foot[1] + d[1] * by];
+    Line { a: end(print[0]), b: end(print[1]), at: now + (stay(whose) as f32 * longer) as u64, half: PRINT_HALF + longer * 0.01, z: [high(foot[2]); 2], whose, pressed: true, pass: 0, tread: [0; 2] }
+}
+
+/// The print of a shoe (`kind`: [`RIGHT`] and [`LARGE`]) that points along `d`: about its middle, which lies ahead
+/// of the ankle.
+pub(super) fn sole_at(ankle: [f32; 3], d: [f32; 2], kind: u16, longer: f32, now: u64, whose: Whose) -> Line {
+    let (mid, half) = (LONG[usize::from(kind & LARGE != 0)] * (0.5 - HEEL), (PRINT[1] - PRINT[0]) * 0.5);
+    Line { tread: [SOLE | kind, 0], ..print_at(ankle, d, [mid - half, mid + half], longer, now, whose) }
+}
+
+/// Which way a foot points and what kind its shoe is, by where its bone and its toes are, or else by which way he
+/// faces.
+fn shoe(foot: [f32; 3], toes: Option<[f32; 3]>, faces: [f32; 2], right: bool) -> ([f32; 2], u16) {
+    let kind = if right { RIGHT } else { 0 };
+    if let Some(d) = toes.map(|t| [t[0] - foot[0], t[1] - foot[1], t[2] - foot[2]]) {
+        let (flat, long) = (d[0].hypot(d[1]), d[0].hypot(d[1]).hypot(d[2]));
+        if flat > 0.06 && (0.1..0.25).contains(&long) {
+            return ([d[0] / flat, d[1] / flat], if long > TO_TOES { kind | LARGE } else { kind });
+        }
+    }
+    let (sin, cos) = if right { -OUTWARDS } else { OUTWARDS }.sin_cos();
+    ([faces[0] * cos - faces[1] * sin, faces[0] * sin + faces[1] * cos], kind | LARGE)
+}
+
+/// The print of a small paw: in the middle of the pictures' nearest point, as between them
+/// it would not be seen.
+pub(super) fn dot_at(foot: [f32; 3], longer: f32, now: u64, whose: Whose) -> Line {
+    let p = [foot[0], foot[1]].map(|v| ((v / POINT).floor() + 0.5) * POINT);
+    Line { a: p, b: p, at: now + (stay(whose) as f32 * longer) as u64, half: DOT, z: [high(foot[2]); 2], whose, pressed: true, pass: 0, tread: [0; 2] }
+}
+
+/// Notes a foot set down; how much longer its print stays (times the usual).
+fn wear(worn: &mut HashMap<[i32; 2], (f32, u64)>, p: [f32; 2], now: u64) -> f32 {
+    let w = worn.entry(p.map(|v| (v / SQUARE).floor() as i32)).or_insert((0.0, now));
+    w.0 = w.0 * 0.5f32.powf(now.saturating_sub(w.1) as f32 / HALVES) + 1.0;
+    w.1 = now;
+    ((w.0 - MANY) * MORE).clamp(0.0, MOST)
+}
+
+/// Whether a foot stands: slower than the person by far, and not the one in the air.
+fn stands(foot_speed: f32, speed: f32, height: f32, other: f32) -> bool {
+    foot_speed < 0.35 + speed * 0.45 && height < other + 0.12
+}
+
+impl Feet {
+    pub(super) fn clear(&mut self) {
+        self.people.clear();
+    }
+
+    fn look_for(&mut self, base: usize, cam: [f32; 3], now: u64) {
+        let (Some(per), Some(slots), Some(pools)) =
+            (rd::<u32>(base + RVA_SLOTS_PER), rd::<usize>(base + RVA_SLOTS), rd::<usize>(base + RVA_POOLS))
+        else {
+            return;
+        };
+        if slots == 0 || pools == 0 || !(SLOT_STATE as u32 + 1..=4096).contains(&per) {
+            return;
+        }
+        let per = per as usize;
+        let Some(there) = rd::<u32>(base + RVA_ROWS).filter(|n| (1..=4096).contains(n)) else { return };
+        let there = there as usize;
+        let mut table = vec![0xFFFFu16; there * per];
+        // Where the pools of the slots are, at once.
+        let mut pool = [[0usize; 2]; SLOT_STATE + 1];
+        if !rd_all(slots, &mut table) || !rd_all(pools, &mut pool) {
+            return;
+        }
+        self.people.values_mut().for_each(|p| p.there = false);
+        for n in 0..there {
+            let mut one = || {
+                let of = |slot: usize| one_of(pool[slot], table[n * per + slot]);
+                if table[n * per + SLOT_BODY] == 0xFFFF {
+                    return None;
+                }
+                let entity = ptr(of(SLOT_BODY)? + 8)? & !0xF;
+                let at = place(rd::<[f32; 4]>(entity + 0x70)?);
+                if !at.iter().all(|v| v.is_finite()) || (at[0] - cam[0]).hypot(at[1] - cam[1]) > NEAR || (at[2] - cam[2]).abs() > 15.0 {
+                    return None;
+                }
+                // Really this person.
+                if rd::<u8>(entity + 0x30)? != PERSON || rd::<u32>(entity + 0x9C)? as usize & 0x1FFFF != n {
+                    return None;
+                }
+                let (state, skeleton) = (of(SLOT_STATE), skeleton_of(base, entity, n));
+                if let Some(p) = self.people.get_mut(&entity) {
+                    if p.skeleton == skeleton {
+                        (p.state, p.there) = (state, true);
+                        return None;
+                    }
+                }
+                let bones = BONES.map(|name| skeleton.and_then(|s| bone(s, name)));
+                let animal = table[n * per + SLOT_ANIMAL] != 0xFFFF;
+                // An animal without feet (a bird, a fish) leaves nothing.
+                if animal && bones[..2].iter().any(Option::is_none) {
+                    return None;
+                }
+                let hips = || {
+                    let at = bones_at(skeleton?, &[bones[4], bones[0], bones[1]])?;
+                    Some(at[0]?.0[2] - at[1]?.0[2].min(at[2]?.0[2]))
+                };
+                let hips = if animal { hips().unwrap_or(HIPS[1]) } else { 1.0 };
+                if hips < HIPS[0] {
+                    return None;
+                }
+                let fall = of(SLOT_FALL).filter(|f| ptr(f + 8).is_some_and(|e| e & !0xF == entity));
+                let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
+                let toes = TOES.map(|name| skeleton.filter(|_| !animal).and_then(|s| bone(s, name)));
+                self.people.insert(entity, Person { state, skeleton, bones, toes, animal, hips, fall, n, lay: None, touch: Touch::default(), rest: Rest::new(now), way: 0.0, left: false, feet, place: at, when: now, there: true });
+                Some(())
+            };
+            one();
+        }
+        self.people.retain(|_, p| p.there);
+    }
+
+    /// The prints made since the last look. `player`: who of them he is; `beside` and `on`: whether a
+    /// vehicle is within reach of somebody there, and whether a place is on one.
+    pub(super) fn follow(&mut self, base: usize, cam: [f32; 3], now: u64, player: usize, beside: impl Fn([f32; 3]) -> bool, on: impl Fn([f32; 3]) -> bool) -> Vec<Line> {
+        let mut out = Vec::new();
+        self.touched.clear();
+        if now >= self.next_look_for {
+            self.next_look_for = now + LOOK_FOR;
+            self.look_for(base, cam, now);
+        }
+        if now < self.next_look {
+            return out;
+        }
+        self.next_look = now + LOOK;
+        // The byte of each, at once.
+        let mut dead = vec![0u8; self.people.values().map(|p| p.n + 1).max().unwrap_or(0)];
+        let known = ptr(base + RVA_DEAD).is_some_and(|d| rd_all(d, &mut dead));
+        let mut bodies = 0;
+        self.stood.clear();
+        if self.worn.len() > 60_000 {
+            self.worn.retain(|_, w| now.saturating_sub(w.1) < HALVES as u64);
+        }
+        let (stood, worn, touched) = (&mut self.stood, &mut self.worn, &mut self.touched);
+        for (&entity, p) in &mut self.people {
+            let whose = if entity == player { Whose::Player } else { Whose::Others };
+            let mut one = || {
+                if p.state.and_then(|s| rd::<u32>(s + 0x10)).is_some_and(|v| v & IN_VEHICLE != 0) {
+                    return None;
+                }
+                // Its forward, up and place.
+                let [ahead, up, at] = rd::<[[f32; 4]; 3]>(entity + 0x50)?;
+                let at = place(at);
+                let falls = p.fall.and_then(|f| rd::<u32>(f + 0x4AC)).is_some_and(|v| v & 0xF == FALLS)
+                    || known && matches!(dead[p.n], 5 | 6);
+                let small = p.animal && p.hips < HIPS[1];
+                let legs = if p.animal && !small { 4 } else { 2 };
+                let by_car = !p.animal && beside(at);
+                let rests = !p.animal && now >= p.rest.next;
+                let which = if falls || by_car || rests { &p.bones[..] } else { &p.bones[..legs] };
+                let mut bones = p.skeleton.and_then(|s| bones_at(s, which)).unwrap_or_else(|| vec![None; which.len()]);
+                let near = |f: &[f32; 3]| (f[0] - at[0]).hypot(f[1] - at[1]) < 2.0 && (f[2] - at[2]).abs() < 2.5;
+                for b in &mut bones {
+                    if b.is_some_and(|(p, _)| !near(&p)) {
+                        *b = None;
+                    }
+                }
+                let took = now.saturating_sub(p.when) as f32 / 1000.0;
+                let places: Vec<Option<[f32; 3]>> = bones.iter().map(|b| b.map(|b| b.0)).collect();
+                if by_car {
+                    touched.extend(p.touch.look(&places, &on, falls, took, now, whose));
+                }
+                if falls {
+                    let flat = up[2].abs() < 0.5 && places[4].is_none();
+                    let body = lying(&places, p.hips, now, whose).or_else(|| {
+                        // Without bones, along itself.
+                        let end = |by: f32| [at[0] + up[0] * by, at[1] + up[1] * by];
+                        flat.then(|| vec![Line { a: end(-0.6), b: end(0.6), at: now, half: 0.2, z: [high(at[2] - LIES); 2], whose, pressed: true, pass: 0, tread: [0; 2] }])
+                    })?;
+                    let mid = body[0].a;
+                    let new = p.lay.is_none_or(|(l, when)| (mid[0] - l[0]).hypot(mid[1] - l[1]) > DRAGGED || now.saturating_sub(when) > stay(whose) / 4);
+                    if new {
+                        p.lay = Some((mid, now));
+                        bodies += 1;
+                        out.extend(body);
+                    }
+                    return None;
+                }
+                p.lay = None;
+                // On a vehicle he left it above.
+                if rests && !(by_car && places[4].is_some_and(&on)) {
+                    let own: Option<Vec<[f32; 3]>> = bones.iter().map(|b| b.filter(|b| b.1).map(|b| b.0)).collect();
+                    let body = p.rest.look(own.and_then(|b| b.try_into().ok()), now, whose);
+                    bodies += u32::from(!body.is_empty());
+                    out.extend(body);
+                }
+                let by = [at[0] - p.place[0], at[1] - p.place[1]];
+                let far = by[0].hypot(by[1]);
+                let speed = far / took.max(0.001);
+                (p.place, p.when) = (at, now);
+                if bones[..2].iter().any(|b| b.is_none_or(|b| !b.1)) {
+                    if !(0.02..0.3).contains(&took) || speed > WALKS || far < 0.005 {
+                        return None;
+                    }
+                    p.way += far;
+                    let (stride, aside, print) = if p.animal { (STRIDE_ANIMAL, ASIDE_ANIMAL, PRINT_ANIMAL) } else { (STRIDE, ASIDE, PRINT) };
+                    if p.way < stride {
+                        return None;
+                    }
+                    (p.way, p.left) = (0.0, !p.left);
+                    let (d, side) = ([by[0] / far, by[1] / far], if p.left { aside } else { -aside });
+                    let foot = [at[0] - d[1] * side, at[1] + d[0] * side, at[2] - if p.animal { p.hips } else { MIDDLE }];
+                    let longer = wear(worn, [foot[0], foot[1]], now);
+                    out.push(if small {
+                        dot_at(foot, longer, now, whose)
+                    } else if p.animal {
+                        print_at(foot, d, print, longer, now, whose)
+                    } else {
+                        let (d, kind) = shoe(foot, None, d, !p.left);
+                        sole_at(foot, d, kind, longer, now, whose)
+                    });
+                    return None;
+                }
+                let long = ahead[0].hypot(ahead[1]);
+                for i in 0..legs {
+                    // Each with the other of its pair.
+                    let (Some((new, true)), Some((other, _))) = (bones[i], bones[i ^ 1]) else { continue };
+                    let foot = &mut p.feet[i];
+                    let was = std::mem::replace(&mut foot.at, new);
+                    let own = (new[0] - was[0]).hypot(new[1] - was[1]) / took.max(0.001);
+                    let come = foot.print.is_none_or(|l| (new[0] - l[0]).hypot(new[1] - l[1]) > if p.animal { STEP_ANIMAL } else { STEP });
+                    // Not a number the first time: then it does not stand.
+                    if !(0.02..0.3).contains(&took) || !come || !stands(own, speed, new[2], other[2]) || long < 0.1 {
+                        continue;
+                    }
+                    foot.print = Some([new[0], new[1]]);
+                    stood.push(new);
+                    let longer = wear(worn, [new[0], new[1]], now);
+                    let faces = [ahead[0] / long, ahead[1] / long];
+                    out.push(if small {
+                        dot_at(new, longer, now, whose)
+                    } else if p.animal {
+                        print_at(new, faces, PRINT_ANIMAL, longer, now, whose)
+                    } else {
+                        let toes = p.skeleton.and_then(|s| bones_at(s, &p.toes[i..=i])).and_then(|t| t[0]).filter(|t| t.1).map(|t| t.0);
+                        let (d, kind) = shoe(new, toes, faces, i == 1);
+                        sole_at([new[0], new[1], new[2] - ANKLE], d, kind, longer, now, whose)
+                    });
+                }
+                Some(())
+            };
+            one();
+        }
+        self.bodies += bodies;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_have_their_square() {
+        let far = f32::from_bits(u32::from(-3i16 as u16) | u32::from(41i16 as u16) << 16);
+        assert_eq!(place([1.5, 2.0, 7.0, far]), [-94.5, 1314.0, 7.0]);
+    }
+
+    #[test]
+    fn the_foot_on_the_ground_stands() {
+        assert!(stands(0.1, 1.4, 0.1, 0.25)); // walking, the other one swings
+        assert!(!stands(2.8, 1.4, 0.2, 0.1)); // the one that swings
+        assert!(!stands(0.3, 1.4, 0.4, 0.1)); // lifted
+        assert!(!stands(3.2, 5.0, 0.12, 0.5)); // not yet
+        assert!(!stands(f32::NAN, 0.0, 0.1, 0.1));
+        assert!(stands(1.0, 5.0, 0.12, 0.5)); // running
+    }
+
+    #[test]
+    fn only_one_on_the_ground_lies() {
+        let up = [Some([0.1, 0.0, 0.1]), Some([-0.1, 0.0, 0.1]), None, None, Some([0.0, 0.0, 1.0]), Some([0.0, 0.0, 1.5])];
+        assert!(lying(&up, 1.0, 1, Whose::Others).is_none());
+        let sits = [Some([0.1, 0.6, 0.1]), None, None, None, Some([0.0, 0.0, 0.2]), Some([0.0, 0.0, 0.8])];
+        assert!(lying(&sits, 1.0, 1, Whose::Others).is_none());
+        let lies = [Some([0.1, 1.0, 0.1]), Some([-0.1, 1.0, 0.1]), Some([0.6, -0.4, 0.1]), None, Some([0.0, 0.0, 0.2]), Some([0.0, -0.6, 0.2])];
+        let l = lying(&lies, 1.0, 7, Whose::Player).unwrap();
+        assert!(l.len() == 4 && l[0].half == 0.2 && l.iter().all(|l| l.at == 7 && l.whose == Whose::Player));
+        assert!(lying(&lies[..4], 1.0, 1, Whose::Others).is_none());
+    }
+
+    type Bones = [[f32; 3]; 6];
+
+    /// `b` (east, north and up), turned round and put elsewhere.
+    fn turned(b: Bones, turn: f32) -> Bones {
+        let (sin, cos) = turn.sin_cos();
+        b.map(|[x, y, z]| [40.0 + x * cos - y * sin, -7.0 + x * sin + y * cos, 12.3 + z])
+    }
+
+    /// What one leaves within so many s who is so by the time (s), whichever way he is turned.
+    fn leaves(long: f32, by: impl Fn(f32) -> Bones) -> Vec<Line> {
+        let of = |turn: f32| {
+            let mut r = Rest::new(20_000);
+            (0..(long * 10.0) as u64).flat_map(|i| r.look(Some(turned(by(i as f32 * 0.1), turn)), 20_000 + i * LOOK_LYING, Whose::Player)).collect::<Vec<_>>()
+        };
+        let all: Vec<Vec<Line>> = (0..8).map(|i| of(i as f32 * 0.8)).collect();
+        assert!(all.iter().all(|l| l.len() == all[0].len() && l.iter().zip(&all[0]).all(|(a, b)| (a.at, a.half, a.z) == (b.at, b.half, b.z))));
+        all[0].clone()
+    }
+
+    /// On his back on a bench so high, his head to the north and his feet on the ground beside it; the bar
+    /// goes up and down over him, and he moves a little with it.
+    fn presses(bench: f32) -> impl Fn(f32) -> Bones {
+        move |t| {
+            let up = (t * 2.5).sin();
+            let (low, bar) = (bench + 0.1, bench + 0.42 + up * 0.22);
+            [[0.32, -0.2, 0.08], [-0.32, -0.22, 0.08], [0.35, 0.4, bar], [-0.35, 0.4, bar], [0.0, 0.01 * up, low], [0.01 * up, 0.5 + 0.015 * up, low + 0.02 + 0.015 * up]]
+        }
+    }
+
+    /// He leaves his back and his head on the bench, as wide as that is, at its height: one print as long as he
+    /// is there, which only gets younger.
+    #[test]
+    fn who_lies_on_a_bench_leaves_his_trunk_there() {
+        for bench in [0.35, 0.45, 0.6] {
+            let l: Vec<[Line; 2]> = leaves(60.0, presses(bench)).chunks(2).map(|l| [l[0], l[1]]).collect();
+            let now = |at: u64| l[0].map(|l| Line { at, ..l });
+            assert!((12..18).contains(&l.len()) && l.iter().all(|p| *p == now(p[0].at)), "{l:?}");
+            assert!((23_000..23_200).contains(&l[0][0].at) && l.windows(2).all(|w| (3_700..4_500).contains(&(w[1][0].at - w[0][0].at))));
+            assert!(l[0].map(|l| l.half) == [BENCH, HALF_THIN] && l[0].iter().all(|l| l.pressed && l.z.iter().all(|z| (f32::from(*z) / 16.0 - 12.3 - bench).abs() < 0.07)), "{:?}", l[0]);
+        }
+        // He sits down, lies down, takes the bar, sits up and gets up: nothing but that.
+        let all = |t: f32| {
+            let back = |by: f32| {
+                let [left, right, .., hip, _] = presses(0.45)(0.0);
+                let neck = [0.0, 0.5 * by.sin(), hip[2] + 0.5 * by.cos()];
+                [left, right, [0.3, neck[1] - 0.1, neck[2] - 0.2], [-0.3, neck[1] - 0.1, neck[2] - 0.2], hip, neck]
+            };
+            match t {
+                ..2.0 => back(0.0),
+                2.0..3.0 => back((t - 2.0) * 1.5),
+                3.0..8.0 => presses(0.45)(t),
+                8.0..9.0 => back((9.0 - t) * 1.5),
+                _ => back(0.0).map(|p| [p[0] + 0.5, p[1], p[2] + if p[2] > 0.1 { 0.45 } else { 0.0 }]),
+            }
+        };
+        let l = leaves(12.0, all);
+        assert!(l.len() == 4 && (23_300..23_700).contains(&l[0].at) && l[2].at < 28_100 && l[2] == Line { at: l[2].at, ..l[0] }, "{l:?}");
+    }
+
+    /// On the ground, or on what is as long as he is, all of him is there that touches it.
+    #[test]
+    fn who_lies_down_by_himself_leaves_all_that_lies() {
+        let back = [[0.12, -0.85, 0.09], [-0.12, -0.85, 0.09], [0.45, 0.0, 0.05], [-0.45, 0.0, 0.05], [0.0, 0.0, 0.11], [0.0, 0.52, 0.12]];
+        // As he breathes.
+        let breathes = |b: Bones| move |t: f32| b.map(|p| [p[0], p[1], p[2] + 0.006 * (t * 1.5).sin()]);
+        let l = leaves(3.5, breathes(back));
+        assert!(l.len() == 5 && l[0].half == BACK && l[1].half == LEG && l[4].half == HALF_THIN && l.iter().all(|p| p.pressed && p.at == l[0].at), "{l:?}");
+        // On his belly, with his shins up, which he swings.
+        let reads = |t: f32| [[-0.12, -0.45 + 0.1 * (t * 4.0).sin(), 0.42], [0.12, -0.45 - 0.1 * (t * 4.0).sin(), 0.42], [-0.2, 0.75, 0.08], [0.2, 0.75, 0.08], [0.0, 0.0, 0.11], [0.0, 0.5, 0.3]];
+        assert_eq!(leaves(3.5, reads).iter().map(|l| l.half).collect::<Vec<_>>(), [BACK]);
+        // On his side on a bench, his knees bent, with an arm that hangs down.
+        let sleeps = [[0.35, -0.55, 0.52], [0.35, -0.5, 0.62], [0.45, 0.3, 0.1], [0.2, 0.7, 0.5], [0.0, 0.0, 0.63], [0.0, 0.5, 0.62]];
+        let l = leaves(3.5, breathes(sleeps));
+        assert!(l.len() == 4 && l[0].half == BACK && l.iter().flat_map(|l| l.z).all(|z| (0.3..0.65).contains(&(f32::from(z) / 16.0 - 12.3))), "{l:?}");
+        // Once he lies elsewhere, there too.
+        assert_eq!(leaves(6.0, |t| back.map(|p| [p[0] + if t < 3.5 { 0.0 } else { 0.3 }, p[1], p[2]])).len(), 10);
+    }
+
+    /// Whose trunk is level but touches nothing leaves no print, wherever he looks.
+    #[test]
+    fn who_only_seems_to_lie_leaves_nothing() {
+        // On his hands and feet, his hips and his neck so high; looks down.
+        let props = |hip: f32, neck: f32| [[-0.1, -0.85, 0.13], [0.1, -0.85, 0.13], [-0.3, 0.45, 0.07], [0.3, 0.45, 0.07], [0.0, 0.0, hip], [0.0, 0.5, neck]];
+        // So long for one push-up (s), and so much of it he waits at the lowest.
+        let pushes = |long: f32, waits: f32| {
+            move |t: f32| {
+                let part = (t % long / long - waits).max(0.0) / (1.0 - waits);
+                let up = 0.5 - 0.5 * (part * std::f32::consts::TAU).cos();
+                props(0.2 + 0.28 * up, 0.2 + 0.4 * up)
+            }
+        };
+        for (long, waits) in [(0.8, 0.0), (1.5, 0.0), (3.0, 0.0), (5.0, 0.0), (3.0, 0.5), (5.0, 0.4)] {
+            assert!(leaves(30.0, pushes(long, waits)).is_empty(), "{long} {waits}");
+        }
+        let one_arm = |t: f32| {
+            let mut b = pushes(2.0, 0.2)(t);
+            b[2] = [-0.1, 0.1, b[4][2] + 0.15]; // the other one on his back
+            b
+        };
+        let crawls = |speed: f32| {
+            move |t: f32| {
+                let step = (t * 4.0).sin();
+                let b = [[-0.12, -0.45 + 0.1 * step, 0.07], [0.12, -0.45 - 0.1 * step, 0.07], [-0.2, 0.5 - 0.15 * step, 0.08 + 0.3 * step.max(0.0)], [0.2, 0.5 + 0.15 * step, 0.08], [0.0, 0.0, 0.48], [0.0, 0.5, 0.5]];
+                b.map(|p| [p[0], p[1] + t * speed, p[2]])
+            }
+        };
+        // Stands so, kneels at some work, sits on a bench with his head in his hands, squats.
+        let stands = |t: f32| [[-0.12, 0.05, 0.08], [0.12, 0.0, 0.08], [-0.2, 0.55, 0.8 + 0.05 * t.sin()], [0.2, 0.6, 0.8], [0.0, 0.0, 0.95], [0.0, 0.5, 1.05]];
+        let kneels = |t: f32| [[-0.1, -0.4, 0.06], [0.1, -0.4, 0.06], [-0.15, 0.6, 0.4 + 0.05 * t.sin()], [0.15, 0.6, 0.35], [0.0, 0.0, 0.5], [0.0, 0.45, 0.65]];
+        let sits = |_: f32| [[-0.15, 0.4, 0.08], [0.15, 0.4, 0.08], [-0.1, 0.45, 0.6], [0.1, 0.45, 0.6], [0.0, 0.0, 0.55], [0.0, 0.4, 0.85]];
+        let squats = |_: f32| [[-0.12, 0.05, 0.08], [0.12, -0.2, 0.12], [-0.1, 0.4, 0.5], [0.1, 0.4, 0.5], [0.0, 0.0, 0.45], [0.0, 0.42, 0.78]];
+        // Leans over a wall he gets over, his hands on it.
+        let climbs = |_: f32| [[-0.1, -0.6, 0.3], [0.1, -0.5, 0.45], [-0.3, 0.3, 1.1], [0.3, 0.3, 1.1], [0.0, 0.0, 1.2], [0.0, 0.5, 1.3]];
+        // On his hands and feet with his belly up, and on one hand with the other one up.
+        let bridge = |_: f32| [[0.15, -0.5, 0.08], [-0.15, -0.5, 0.08], [0.25, 0.4, 0.07], [-0.25, 0.4, 0.07], [0.0, 0.0, 0.45], [0.0, 0.5, 0.5]];
+        let side = |_: f32| [[0.0, -0.85, 0.05], [0.0, -0.85, 0.15], [0.0, 0.45, 0.07], [0.0, 0.45, 1.0], [0.0, 0.0, 0.32], [0.0, 0.5, 0.5]];
+        // Flies ahead or falls, swims, and is in the water on his back where he is, with his legs going.
+        let flat = |z: f32| [[-0.1, -0.85, z], [0.1, -0.85, z], [-0.2, 0.9, z], [0.2, 0.9, z], [0.0, 0.0, z], [0.0, 0.5, z]];
+        let flies = |t: f32| flat(1.5 - 4.9 * (t % 0.5 - 0.25).powi(2)).map(|p| [p[0], p[1] + 5.0 * t, p[2]]);
+        let jumps = |t: f32| flat(1.5 - 4.9 * (t % 1.0 - 0.5).powi(2));
+        let swims = |t: f32| flat(0.0).map(|p| [p[0], p[1] + 0.8 * t, p[2]]);
+        let floats = |t: f32| {
+            let mut b = flat(0.03 * (t * 2.0).sin()).map(|p| [-p[0], p[1], p[2]]);
+            (b[0][2], b[1][2]) = (b[0][2] - 0.1 + 0.1 * (t * 9.0).sin(), b[1][2] - 0.1 - 0.1 * (t * 9.0).sin());
+            b
+        };
+        // Turns over and over on the ground.
+        let rolls = |t: f32| {
+            let (sin, cos) = (t * 5.0).sin_cos();
+            flat(0.2).map(|p| [p[0] * cos + t, p[1], p[2] + p[0] * sin])
+        };
+        let walks = |t: f32| [[-0.1, 1.4 * t + 0.3 * (t * 6.0).sin(), 0.1], [0.1, 1.4 * t - 0.3 * (t * 6.0).sin(), 0.1], [-0.3, 1.4 * t, 0.8], [0.3, 1.4 * t, 0.8], [0.0, 1.4 * t, 0.95], [0.0, 1.4 * t + 0.03, 1.48]];
+        let ways: [(&str, &dyn Fn(f32) -> Bones); 20] = [
+            ("one arm", &one_arm),
+            ("plank", &|_| props(0.45, 0.55)),
+            ("on his elbows", &|_| props(0.27, 0.35)),
+            ("crawls", &crawls(0.5)),
+            ("crawls where he is", &crawls(0.0)),
+            ("stands", &stands),
+            ("kneels", &kneels),
+            ("sits", &sits),
+            ("squats", &squats),
+            ("climbs", &climbs),
+            ("bridge", &bridge),
+            ("side", &side),
+            ("flies", &flies),
+            ("jumps", &jumps),
+            ("swims", &swims),
+            ("floats", &floats),
+            ("rolls", &rolls),
+            ("walks", &walks),
+            ("nowhere", &|_| [[0.0; 3]; 6]),
+            ("falls", &|t| flat(400.0 - 50.0 * t)),
+        ];
+        for (name, way) in ways {
+            let level = (0..100).any(|i| lies_on(way(i as f32 * 0.1)).is_some());
+            assert!(leaves(20.0, way).is_empty() && level != ["walks", "nowhere"].contains(&name), "{name}");
+        }
+    }
+
+    /// Of those near, each who lies there by himself leaves it, and is known for it by the picture. On a
+    /// vehicle that is not for here, and an animal has its back level at all times.
+    #[test]
+    fn who_lies_is_found_by_his_bones() {
+        use super::super::super::there;
+        let [entity, skeleton, all, frame] = [0x1000_0000usize, 0x2000_0000, 0x3000_0000, 0x4000_0000];
+        there(skeleton, [0u32; 0x77]);
+        there(skeleton, [all, frame]);
+        there(skeleton + 0x1D4, [6u32; 2]);
+        there(frame, [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]]);
+        there(entity + 0x50, [[0.0f32, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, -7.0, 13.3, 0.0]]);
+        (0..6).for_each(|i| there(all + 6 * 0x60 + 0x30 + i * 2, i as i16));
+        let looks = |animal: bool, beside: bool, on: bool| {
+            let mut f = Feet::default();
+            let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
+            let p = Person { state: None, skeleton: Some(skeleton), bones: std::array::from_fn(Some), toes: [None; 2], animal, hips: 1.0, fall: None, n: 0, lay: None, touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [40.0, -7.0, 13.3], when: 1000, there: true };
+            f.people.insert(entity, p);
+            let mut out = Vec::new();
+            for i in 1..200 {
+                turned(presses(0.45)(i as f32 * 0.04), 1.0).iter().enumerate().for_each(|(i, p)| there(all + (6 + i) * 0x30 + 0x40, *p));
+                out.extend(f.follow(0x5000_0000, [40.0, -7.0, 14.0], 1000 + i * LOOK, entity, |_| beside, |_| on));
+            }
+            assert_eq!(f.bodies as usize * 2, out.iter().filter(|l| l.tread == LAIN).count());
+            out
+        };
+        for beside in [false, true] {
+            let l = looks(false, beside, false);
+            // His feet, once; then his back and his head, twice in 8 s.
+            assert!(l.iter().map(|l| l.tread == LAIN).eq([false, false, true, true, true, true]) && l.iter().all(|l| l.whose == Whose::Player) && l[2].half == BENCH, "{l:?}");
+        }
+        assert!([looks(false, true, true), looks(true, false, false)].iter().all(|l| l.iter().all(|l| l.tread != LAIN)));
+    }
+
+    /// A walker's shoes come one after the other, each where its foot stands and as long as that is, and point
+    /// where its toes do; without those a little outwards. The middle of each lies ahead of the ankle.
+    #[test]
+    fn a_shoe_lies_as_its_foot_does() {
+        use super::super::super::there;
+        let [entity, skeleton, all, frame] = [0x1100_0000usize, 0x2100_0000, 0x3100_0000, 0x4100_0000];
+        there(skeleton, [0u32; 0x77]);
+        there(skeleton, [all, frame]);
+        there(skeleton + 0x1D4, [8u32; 2]);
+        there(frame, [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]]);
+        (0..8).for_each(|i| there(all + 8 * 0x60 + 0x30 + i * 2, i as i16));
+        // He goes north, 1.4 m a second, and each foot stands for half a second of each. So far to the left the toes are turned.
+        let walks = |toes: Option<[f32; 2]>, long: f32| {
+            let mut f = Feet::default();
+            let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
+            f.people.insert(entity, Person { state: None, skeleton: Some(skeleton), bones: [Some(0), Some(1), None, None, None, None], toes: toes.map_or([None; 2], |_| [Some(6), Some(7)]), animal: false, hips: 1.0, fall: None, n: 0, lay: None, touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [40.0, -7.0, 13.3], when: 1000, there: true });
+            f.next_look_for = u64::MAX;
+            let mut out = Vec::new();
+            for i in 1..150 {
+                let t = i as f32 * 0.04;
+                let y = 1.4 * t - 7.0;
+                there(entity + 0x50, [[0.0f32, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, y, 13.3, 0.0]]);
+                for (foot, side) in [(0, -0.1), (1, 0.1)] {
+                    let (step, of) = ((t + 0.5 * foot as f32).floor(), (t + 0.5 * foot as f32).fract());
+                    let swings = ((of - 0.5) * 2.0).max(0.0);
+                    let at = [40.0 + side, 1.4 * (step - 0.5 * foot as f32 + swings) - 6.65, 12.38 + (swings * std::f32::consts::PI).sin() * 0.2];
+                    there(all + (8 + foot) * 0x30 + 0x40, at);
+                    if let Some(turn) = toes {
+                        let (sin, cos) = turn[foot].sin_cos();
+                        there(all + (8 + 6 + foot) * 0x30 + 0x40, [at[0] - sin * long, at[1] + cos * long, at[2] - 0.05]);
+                    }
+                }
+                out.extend(f.follow(0x5000_0000, [40.0, -7.0, 14.0], 1000 + i * LOOK, 0, |_| false, |_| false));
+            }
+            out
+        };
+        for (toes, long, turned, large) in [(Some([0.3, 0.05]), 0.15, [0.3, 0.05], true), (Some([0.2, -0.2]), 0.12, [0.2, -0.2], false), (None, 0.0, [OUTWARDS, -OUTWARDS], true), (Some([0.4, 0.4]), 0.02, [OUTWARDS, -OUTWARDS], true)] {
+            let l = walks(toes, long);
+            assert!(l.len() >= 10 && l.windows(2).all(|w| w[0].tread[0] ^ w[1].tread[0] == RIGHT), "{l:?}");
+            for l in &l {
+                let (right, d) = (l.tread[0] & RIGHT != 0, [l.b[0] - l.a[0], l.b[1] - l.a[1]]);
+                assert!(l.is_sole() && l.tread[0] & !RIGHT == SOLE | if large { LARGE } else { 0 }, "{l:?}");
+                assert!((-d[0].atan2(d[1]) - turned[usize::from(right)]).abs() < 0.01, "{l:?}");
+                // The ankle is so far behind the middle, to the side of the foot.
+                let back = if large { 0.0835 } else { 0.0722 };
+                let ankle = [0, 1].map(|i| (l.a[i] + l.b[i]) * 0.5 - d[i] / 0.14 * back);
+                assert!((ankle[0] - 40.0 - if right { 0.1 } else { -0.1 }).abs() < 0.002 && ((ankle[1] + 6.65) / 0.7 - ((ankle[1] + 6.65) / 0.7).round()).abs() < 0.01, "{ankle:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_forms_where_many_walk() {
+        let mut worn = HashMap::new();
+        assert_eq!((0..3).map(|i| wear(&mut worn, [1.1, 2.1], i * 100)).fold(0.0, f32::max), 0.0);
+        let many = (0..40).map(|i| wear(&mut worn, [1.2, 2.2], 1000 + i * 100)).fold(0.0, f32::max);
+        assert_eq!(many, MOST);
+        assert_eq!(wear(&mut worn, [9.0, 2.2], 5000), 0.0);
+        assert_eq!(wear(&mut worn, [1.2, 2.2], 2_000_000), 0.0); // long ago
+    }
+}

@@ -8,6 +8,9 @@
 //! after every dynamic update, including the first one after a save load.
 //! This avoids keeping a table of stale pointers or hooking save loading.
 //! F10 publishes a choice. Only the weather thread touches title memory.
+//!
+//! Only the rain is put in, and the wind where a storm has more: a weather keeps
+//! its own light, sky and clouds ([`Preset`]). And it rains in waves ([`wave`]).
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -21,12 +24,18 @@ const NEXT_TYPE_IDX: usize = 0x0AB4_6194;
 const INTERP: usize = 0x0AB4_6198;
 /// Negative values let the game sample the weather at the camera.
 const RAIN_FX_OVERRIDE: usize = 0x09E6_FFD0;
+/// From there: how much of that is to fall as snow.
+const SNOW: usize = 8;
 
 /// A weather type's record.
 const TYPE_STRIDE: usize = 0x38;
 const TYPE_PRESET: usize = 0x28;
 const TYPE_KIND: usize = 0x30;
 const PRESET_RAIN: usize = 0x18;
+/// The wind: how strong (from, to, m/s), from where, and how it turns and comes in gusts.
+const PRESET_WIND: [std::ops::Range<usize>; 2] = [0x08..0x18, 0x50..0x98];
+const PRESET_WIND_TO: usize = 0x0C;
+const PRESET_SIZE: usize = 0x170;
 /// The cycle's types start here; below are the base types (by their own name).
 const FIRST_CYCLE_TYPE: usize = 17;
 const MAX_TYPES: u32 = 512;
@@ -57,6 +66,38 @@ fn sanitize_interp(interp: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Rain gets stronger and weaker all the time, by the game's own clock: it stays as it is while that stands, and is
+/// the same again after a load. How long it is from one strength to the next (in-game seconds: the first is about 80
+/// seconds, the other 22), and how much of it each has.
+const WAVES: [(i64, f32); 2] = [(40 * 60, 0.7), (11 * 60, 0.3)];
+/// So much of a weather's rain falls at the least, and at the most.
+const LEAST: f32 = 0.5;
+const MOST: f32 = 1.3;
+/// The steps of what is asked for: none is seen, and there are so few of them that ours is known again
+/// ([`State::written`]).
+const STEPS: f32 = 64.0;
+
+/// How strong a rain of this `amount` (0 to 1) is at in-game second `now`.
+fn wave(amount: f32, now: i64) -> f32 {
+    // As far apart as can be for one that comes after the other.
+    let drawn = |n: i64, every: i64| {
+        let mut x = (n as u64 ^ (every as u64) << 40).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (x >> 40) as f32 / (1u32 << 24) as f32
+    };
+    let smooth = |p: f32| p * p * (3.0 - 2.0 * p);
+    let part: f32 = WAVES
+        .iter()
+        .map(|&(every, of)| {
+            let (n, p) = (now.div_euclid(every), smooth(now.rem_euclid(every) as f32 / every as f32));
+            of * (drawn(n, every) * (1.0 - p) + drawn(n + 1, every) * p)
+        })
+        .sum();
+    let strong = (amount * (LEAST + (MOST - LEAST) * smooth(part))).min(1.0);
+    (strong * STEPS).round().max(1.0) / STEPS
 }
 
 fn blend_rain(prev: f32, next_idx: i32, next: f32, interp: f32) -> f32 {
@@ -254,6 +295,49 @@ fn preset_rain(preset: usize) -> Option<f32> {
     preset_rain_with(preset, &mut cache)
 }
 
+/// What a weather type is like. How much it rains is one number of many: above all a preset names the
+/// table of the light, the sky and the colours by the time of day (+0x14C) and two pictures for the
+/// clouds (+0x154, +0x158), and it has the wind. With that of a rainy base type in its place a weather
+/// rained, but in the light of the other one. So it gets a copy of its own, and only [`PRESET_RAIN`] is
+/// the other's, and [`PRESET_WIND`] where that is stronger: the free roam's thunderstorms have hardly any
+/// (2 m/s, those with rain 16).
+///
+/// The rain needs no more than that: how wet the ground gets, thunder and lightning come from the
+/// modules a type's record names, which the title puts over whatever table is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(16))]
+struct Preset([u32; PRESET_SIZE / 4]);
+
+impl Preset {
+    /// The title's at `at`. None: it cannot be read in whole.
+    fn read(at: usize, cache: &mut MappedCache) -> Option<Self> {
+        (at.is_multiple_of(4) && cache.check(at, PRESET_SIZE, false))
+            // SAFETY: checked. The title fills its presets in once, when it loads the weathers.
+            .then(|| Self(unsafe { (at as *const [u32; PRESET_SIZE / 4]).read_volatile() }))
+    }
+
+    /// Where there is one like this, but with the rain of `rainy`. `made`: those made before. None of
+    /// them is changed or freed again: another of the title's threads may still read it when the weather
+    /// is long another. A weather that comes back gets the one it had, so there are no more than there
+    /// are wet weathers.
+    fn with_rain(mut self, rainy: &Self, made: &mut Vec<&'static Self>) -> usize {
+        self.0[PRESET_RAIN / 4] = rainy.0[PRESET_RAIN / 4];
+        let wind = |of: &Self| f32::from_bits(of.0[PRESET_WIND_TO / 4]);
+        if wind(rainy) > wind(&self) {
+            for at in PRESET_WIND.into_iter().flat_map(|r| r.step_by(4)) {
+                self.0[at / 4] = rainy.0[at / 4];
+            }
+        }
+        let one = made.iter().copied().find(|p| **p == self).unwrap_or_else(|| {
+            let new: &'static Self = Box::leak(Box::new(self));
+            made.push(new);
+            new
+        });
+        std::ptr::from_ref(one) as usize
+    }
+
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Types {
     table: usize,
@@ -265,6 +349,7 @@ struct Patch {
     index: usize,
     kind: u32,
     original: usize,
+    /// Ours ([`Preset::with_rain`]).
     replacement: usize,
 }
 
@@ -334,31 +419,34 @@ impl Types {
         &self,
         index: usize,
         old: &[Option<Patch>; 2],
+        made: &mut Vec<&'static Preset>,
         cache: &mut MappedCache,
     ) -> Option<(f32, Option<Patch>)> {
         let current = self.preset(index)?;
         let kind = self.kind(index, cache)?;
-        let rain = preset_rain_with(current, cache)?;
-        let Some(base) = rainy_base(kind) else {
-            return Some((rain, None));
-        };
         let ours = old
             .iter()
             .flatten()
             .find(|p| p.index == index && p.kind == kind && p.replacement == current);
-        if rain > 0.0 && ours.is_none() {
-            return Some((rain, None));
+        let base = rainy_base(kind);
+        if ours.is_none() {
+            let rain = preset_rain_with(current, cache)?;
+            if rain > 0.0 || base.is_none() {
+                return Some((rain, None));
+            }
         }
         let original = ours.map_or(current, |p| p.original);
-        let replacement = self.preset(base)?;
-        let amount = if replacement == current {
-            rain
-        } else {
-            preset_rain_with(replacement, cache)?
-        };
+        let rainy = self.preset(base?)?;
+        let amount = preset_rain_with(rainy, cache)?;
         if amount <= 0.0 || (ours.is_some() && preset_rain_with(original, cache)? > 0.0) {
             return None;
         }
+        let replacement = match ours {
+            Some(p) => p.replacement,
+            // It has none to keep.
+            None if original == 0 => rainy,
+            None => Preset::read(original, cache)?.with_rain(&Preset::read(rainy, cache)?, made),
+        };
         Some((
             amount,
             Some(Patch {
@@ -374,13 +462,14 @@ impl Types {
         &self,
         blend: Blend,
         old: &[Option<Patch>; 2],
+        made: &mut Vec<&'static Preset>,
         cache: &mut MappedCache,
     ) -> Option<Plan> {
-        let (prev, a) = self.sample(usize::try_from(blend.prev).ok()?, old, cache)?;
+        let (prev, a) = self.sample(usize::try_from(blend.prev).ok()?, old, made, cache)?;
         let (next, b) = if blend.next == -1 || blend.next == blend.prev {
             (prev, None)
         } else {
-            self.sample(usize::try_from(blend.next).ok()?, old, cache)?
+            self.sample(usize::try_from(blend.next).ok()?, old, made, cache)?
         };
         let amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
         if amount <= 0.0 {
@@ -434,6 +523,8 @@ struct Plan {
 struct State {
     table: Option<Types>,
     patches: [Option<Patch>; 2],
+    /// The presets with rain made so far.
+    made: Vec<&'static Preset>,
     // Original and last written bits, so even a nonstandard override round-trips exactly.
     fx: Option<(u32, u32)>,
     // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
@@ -443,6 +534,8 @@ struct State {
     // back after the rain, which then falls on in dry weather.
     sentinel: Option<u32>,
     written: Vec<u32>,
+    /// The in-game second, for the waves; none: it rains as strong all the time.
+    time: Option<i64>,
     // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
     last_roots: (usize, usize),
     mapped_cache: MappedCache,
@@ -481,7 +574,7 @@ impl State {
             self.patches = [None; 2];
         }
         self.table = Some(types);
-        let plan = blend.and_then(|b| types.plan(b, &self.patches, &mut self.mapped_cache));
+        let plan = blend.and_then(|b| types.plan(b, &self.patches, &mut self.made, &mut self.mapped_cache));
         let wanted = plan.as_ref().map_or([None; 2], |p| p.patches);
         let mut kept_unresolved = [None; 2];
         let mut unresolved_n = 0usize;
@@ -524,7 +617,8 @@ impl State {
                 .compare_exchange(
                     patch.original,
                     patch.replacement,
-                    Ordering::Relaxed,
+                    // Whoever finds it there finds all of it filled in.
+                    Ordering::Release,
                     Ordering::Relaxed,
                 )
                 .is_err()
@@ -558,7 +652,7 @@ impl State {
             }
         }
         let original = owned.map_or(now, |(saved, _)| saved);
-        let mine = plan.intensity.to_bits();
+        let mine = self.time.map_or(plan.intensity, |now| wave(plan.intensity, now)).to_bits();
         if self.fx == Some((original, mine)) && now == mine {
             return;
         }
@@ -571,7 +665,7 @@ impl State {
                 self.sentinel = Some(original);
             }
             if !self.written.contains(&mine) {
-                if self.written.len() >= 16 {
+                if self.written.len() > STEPS as usize {
                     self.written.remove(0);
                 }
                 self.written.push(mine);
@@ -589,10 +683,12 @@ static SITE: OnceLock<Site> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State {
     table: None,
     patches: [None; 2],
+    made: Vec::new(),
     fx: None,
     logged_active: None,
     sentinel: None,
     written: Vec::new(),
+    time: None,
     last_roots: (0, 0),
     mapped_cache: MappedCache::new(),
 });
@@ -606,6 +702,7 @@ fn valid_image(base: usize, size: usize, w: &Weather) -> bool {
         (NEXT_TYPE_IDX, 4),
         (INTERP, 4),
         (RAIN_FX_OVERRIDE, 4),
+        (RAIN_FX_OVERRIDE + SNOW, 4),
         (g.on_mission_flag, 1),
         (g.atmos_preset_mgr_ptr, 8),
         (g.force_type_idx, 4),
@@ -706,10 +803,15 @@ impl Site {
 /// Call only synchronously on the title's weather thread immediately after the
 /// dynamic weather update, while the title owns and keeps the active records live.
 /// `STATE` serializes only Rust-side bookkeeping, not foreign game writers.
-pub(crate) unsafe fn tick() {
+/// `now`: the in-game second, if the clock is known.
+pub(crate) unsafe fn tick(now: Option<i64>) {
     let Some(site) = SITE.get() else { return };
     let enabled = crate::settings::rain_fix();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Snow falls as strong as its weather has it.
+    // SAFETY: checked with the word before it, 16 bytes of the title's own.
+    let snows = f32::from_bits(unsafe { word(site.base + RAIN_FX_OVERRIDE + SNOW) }) > 0.0;
+    state.time = now.filter(|_| !snows);
     // SAFETY: SITE was validated at install and the caller keeps the records live.
     unsafe { tick_at(site, &mut state, enabled) }
 }
@@ -774,9 +876,9 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
 
 /// Sets the rain fix up for the title at `base`; `weather`'s hook calls
 /// [`tick`]. VODKA hooks the weather update for its own rain fix even while that
-/// is off, so a hook says nothing about it: ours always runs, first. Theirs (the
-/// same code) then finds the weather raining and leaves it, and takes over when
-/// ours is switched off.
+/// is off, so a hook says nothing about it: ours always runs, first. Theirs then
+/// finds the weather raining and leaves it, and takes over when ours is switched
+/// off (with the whole preset of a rainy base type, so in the light of that).
 pub(crate) fn install(w: &Weather, base: usize, size: usize) {
     if !valid_image(base, size, w) {
         tracing::warn!("rain fix: invalid weather image ranges");
@@ -797,6 +899,57 @@ mod tests {
         assert_eq!(sanitize_interp(-0.2), 0.0);
         assert_eq!(blend_rain(0.75, -1, 0.0, 1.0), 0.75);
         assert_eq!(blend_rain(0.75, 8, 0.25, 0.5), 0.5);
+    }
+
+    #[test]
+    fn rain_comes_in_waves() {
+        for amount in [0.2f32, 0.4, 0.6, 0.8, 1.0] {
+            let day = 20_000 * 86_400i64;
+            let all: Vec<f32> = (0..20 * 86_400).map(|s| wave(amount, day + s)).collect();
+            let (least, most) = all.iter().fold((9.0f32, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+            let mean = all.iter().map(|&v| f64::from(v)).sum::<f64>() / all.len() as f64;
+            println!("{amount}: {least:.3} to {most:.3}, {mean:.3} as a rule");
+            // Never next to none, never more than the title knows, and as a rule about as much as the weather's.
+            assert!(least > amount * 0.45 && most <= (amount * MOST).min(1.0) + 1.0 / STEPS && most > (amount * 1.1).min(0.99));
+            assert!((0.75..1.05).contains(&(mean / f64::from(amount))));
+            // No jump, and no long time without a change.
+            assert!(all.windows(2).all(|w| (w[0] - w[1]).abs() <= 1.0 / STEPS + 1e-6));
+            let by = |h: &[f32]| h.iter().fold(0.0f32, |a, &v| a.max(v)) - h.iter().fold(9.0f32, |a, &v| a.min(v));
+            let still = all.chunks(3 * 3600).filter(|h| by(h) < amount * 0.15).count();
+            println!("   {still} of {} times three hours all but the same", all.len() / (3 * 3600));
+            assert!(still <= all.len() / (3 * 3600) / 8);
+            // The same clock, the same rain.
+            assert_eq!(wave(amount, day + 12_345), all[12_345]);
+        }
+        // Before 1970, too.
+        assert!((-100_000..0).all(|s| (0.2..0.8).contains(&wave(0.6, s))));
+    }
+
+    /// As it goes up and down what is asked for goes with it, and all of it is known as ours again.
+    #[test]
+    fn what_is_asked_for_goes_with_the_waves() {
+        let world = World::new();
+        let types = world.fill();
+        let mut state = knows(&[&world]);
+        let mut seen = std::collections::BTreeSet::new();
+        for s in (0..40 * 3600).step_by(20) {
+            state.time = Some(s);
+            state.update(Some(types), Some(WET), &world.fx);
+            assert_eq!(world.intensity(), wave(0.75, s));
+            assert!(world.rains(&types, 17));
+            seen.insert(world.fx.load(Ordering::Relaxed));
+        }
+        assert!(seen.len() > 20 && seen.iter().all(|v| state.written.contains(v)));
+        // Snow comes: as strong as the weather has it. Then it is over, and nothing is left of it.
+        state.time = None;
+        state.update(Some(types), Some(WET), &world.fx);
+        assert_eq!(world.intensity(), 0.75);
+        state.update(Some(types), Some(DRY), &world.fx);
+        assert_eq!(world.intensity(), -1.0);
+        // One that somebody put back later goes, too.
+        world.fx.store(*seen.iter().next().unwrap(), Ordering::Relaxed);
+        state.update(Some(types), Some(DRY), &world.fx);
+        assert_eq!(world.intensity(), -1.0);
     }
 
     #[test]
@@ -833,8 +986,8 @@ mod tests {
     // Synthetic title layout, including real pointers and the field offsets used by the hook.
     struct World {
         records: [AtomicUsize; 19 * TYPE_STRIDE / 8],
-        wet: [AtomicU32; 7],
-        dry: [AtomicU32; 7],
+        wet: [AtomicU32; PRESET_SIZE / 4],
+        dry: [AtomicU32; PRESET_SIZE / 4],
         kind: AtomicU32,
         fx: AtomicU32,
     }
@@ -843,16 +996,24 @@ mod tests {
         fn new() -> Self {
             Self {
                 records: std::array::from_fn(|_| AtomicUsize::new(0)),
-                wet: std::array::from_fn(|_| AtomicU32::new(0.75f32.to_bits())),
-                dry: std::array::from_fn(|_| AtomicU32::new(0)),
+                // No wind: each has its own.
+                wet: std::array::from_fn(|w| AtomicU32::new(if PRESET_WIND.iter().any(|r| r.contains(&(w * 4))) { 0 } else { 0.75f32.to_bits() })),
+                // Each number another, to know it again. It does not rain.
+                dry: std::array::from_fn(|w| AtomicU32::new(if w == PRESET_RAIN / 4 { 0 } else { 0x1000 + w as u32 })),
                 kind: AtomicU32::new(0x54A6_9840),
                 fx: AtomicU32::new((-1.0f32).to_bits()),
             }
         }
 
         fn init(&self) -> Types {
-            let table = self.records.as_ptr() as usize;
-            let types = Types::checked(table, 19).unwrap();
+            let types = self.fill();
+            assert_eq!(Types::checked(types.table, 19), Some(types));
+            types
+        }
+
+        /// The same, but asks the system nothing.
+        fn fill(&self) -> Types {
+            let types = Types { table: self.records.as_ptr() as usize, count: 19 };
             for i in RAINY_BASE_TYPES {
                 types
                     .slot(i)
@@ -873,6 +1034,127 @@ mod tests {
         fn intensity(&self) -> f32 {
             f32::from_bits(self.fx.load(Ordering::Relaxed))
         }
+
+        /// Whether type `i` is as wet as the base types, and what it is like else is this world's own.
+        fn rains(&self, types: &Types, i: usize) -> bool {
+            let mut own: [u32; PRESET_SIZE / 4] = std::array::from_fn(|w| self.dry[w].load(Ordering::Relaxed));
+            own[PRESET_RAIN / 4] = self.wet[PRESET_RAIN / 4].load(Ordering::Relaxed);
+            words(types.preset(i).unwrap()) == own
+        }
+    }
+
+    fn words(preset: usize) -> [u32; PRESET_SIZE / 4] {
+        // SAFETY: a world's or one of ours: live, and as large.
+        unsafe { (preset as *const [u32; PRESET_SIZE / 4]).read() }
+    }
+
+    /// A state that knows the memory of these already. It asks the system nothing, so that a test
+    /// with it runs on any.
+    fn knows(worlds: &[&World]) -> State {
+        let mut state = State::default();
+        for world in worlds {
+            let base = std::ptr::from_ref(*world) as usize;
+            state.mapped_cache.record(MappedRegion { base, end: base + size_of::<World>(), writable: true });
+        }
+        state
+    }
+
+    /// VODKA's copy of this fix, for `theirs`: it puts in the rainy base type's own preset.
+    fn borrow(types: &Types, theirs: &mut State) {
+        for patch in theirs.patches.iter_mut().flatten() {
+            patch.replacement = types.preset(rainy_base(patch.kind).unwrap()).unwrap();
+            types.slot(patch.index).unwrap().store(patch.replacement, Ordering::Relaxed);
+        }
+    }
+
+    /// All but the rain stays the weather's own, for two at once as well. The title's presets are never
+    /// written to, and each weather has its own back when it is over.
+    #[test]
+    fn a_weather_made_to_rain_keeps_its_look() {
+        let (world, second) = (World::new(), World::new());
+        let types = world.fill();
+        second.dry[0x14C / 4].store(0xCAFE, Ordering::Relaxed);
+        let own = [world.dry.as_ptr() as usize, second.dry.as_ptr() as usize];
+        types.slot(18).unwrap().store(own[1], Ordering::Relaxed);
+        let titles = [own[0], own[1], world.wet.as_ptr() as usize];
+        let were = titles.map(words);
+
+        let mut state = knows(&[&world, &second]);
+        let blend = Blend { next: 18, interp: 0.25, ..WET };
+        let mut had = None;
+        for _ in 0..3 {
+            state.update(Some(types), Some(blend), &world.fx);
+            assert!(world.rains(&types, 17) && second.rains(&types, 18));
+            assert_eq!(world.intensity(), 0.75);
+            // When they come back they have the same as before.
+            let now = [17, 18].map(|i| types.preset(i).unwrap());
+            assert_eq!(*had.get_or_insert(now), now);
+            state.update(Some(types), Some(DRY), &world.fx);
+            assert_eq!([17, 18].map(|i| types.preset(i).unwrap()), own);
+            assert_eq!(world.intensity(), -1.0);
+        }
+        assert!(titles.map(words) == were);
+        assert_eq!(state.made.len(), 2);
+
+        // The weathers loaded anew, in the same place, look otherwise: so does the rain. What was in
+        // before is as it was, for a thread that still reads it.
+        let (before, was) = (had.unwrap()[0], words(had.unwrap()[0]));
+        state.update(Some(types), Some(WET), &world.fx);
+        world.dry[0x154 / 4].store(0xBEEF, Ordering::Relaxed);
+        world.fill();
+        state.update(Some(types), Some(WET), &world.fx);
+        assert!(world.rains(&types, 17) && types.preset(17) != Some(before) && words(before) == was);
+        state.update(Some(types), None, &world.fx);
+        assert_eq!(types.preset(17), Some(own[0]));
+    }
+
+    /// With VODKA's fix on as well: it runs after ours, finds a weather that rains, and the look stays
+    /// the weather's own. Only one it had before ours was switched on is in the other light, until the
+    /// weather changes.
+    #[test]
+    fn vodkas_fix_beside_ours_leaves_the_look() {
+        let world = World::new();
+        let types = world.fill();
+        let (mut ours, mut theirs) = (knows(&[&world]), knows(&[&world]));
+        let mut tick = |on: bool, blend: Blend| {
+            ours.update(Some(types), on.then_some(blend), &world.fx);
+            theirs.update(Some(types), Some(blend), &world.fx);
+            borrow(&types, &mut theirs);
+        };
+        let borrowed = || types.preset(17) == types.preset(8);
+        for _ in 0..3 {
+            for _ in 0..3 {
+                tick(true, WET);
+                assert!(world.rains(&types, 17) && world.intensity() == 0.75);
+            }
+            for on in [false, false, true] {
+                tick(on, WET);
+                assert!(borrowed() && world.intensity() == 0.75);
+            }
+            tick(true, DRY);
+            assert_eq!((types.preset(17), world.intensity()), (Some(world.dry.as_ptr() as usize), -1.0));
+        }
+    }
+
+    /// A storm that had hardly any wind has that of the one that rains, all of it; one that had more
+    /// keeps its own. The rest is its own in either.
+    #[test]
+    fn a_storm_has_its_wind() {
+        let preset = |own: u32, wind: [f32; 2], rain: f32| {
+            let mut p = Preset(std::array::from_fn(|w| own + w as u32));
+            (p.0[0x08 / 4], p.0[0x0C / 4], p.0[PRESET_RAIN / 4]) = (wind[0].to_bits(), wind[1].to_bits(), rain.to_bits());
+            p
+        };
+        let (rainy, mut made) = (preset(0x2000, [13.5, 16.0], 0.6), Vec::new());
+        for (wind, blows) in [([1.6, 2.4], true), ([16.0, 20.0], false), ([13.5, 16.0], false)] {
+            let own = preset(0x1000, wind, 0.0);
+            let is = words(own.with_rain(&rainy, &mut made));
+            for (w, is) in is.iter().enumerate() {
+                let its = w * 4 == PRESET_RAIN || blows && PRESET_WIND.iter().any(|r| r.contains(&(w * 4)));
+                assert_eq!(*is, if its { rainy.0[w] } else { own.0[w] }, "{:x} {wind:?}", w * 4);
+            }
+        }
+        assert_eq!(made.len(), 3);
     }
 
     /// Ours and VODKA's, one after the other every tick, whichever is on: the
@@ -880,8 +1162,8 @@ mod tests {
     #[test]
     fn two_rain_fixes_do_not_mind_each_other() {
         let (both, alone) = (World::new(), World::new());
-        let (a, b) = (both.init(), alone.init());
-        let (mut ours, mut theirs, mut one) = (State::default(), State::default(), State::default());
+        let (a, b) = (both.fill(), alone.fill());
+        let (mut ours, mut theirs, mut one) = (knows(&[&both]), knows(&[&both]), knows(&[&alone]));
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut dice = |n: u64| {
             x ^= x << 13;
@@ -905,6 +1187,7 @@ mod tests {
             for _ in 0..2 {
                 ours.update(Some(a), go(on), &both.fx);
                 theirs.update(Some(a), go(their_on), &both.fx);
+                borrow(&a, &mut theirs);
                 one.update(Some(b), go(on || their_on), &alone.fx);
             }
             let got = see(&both, &a, dry_a);
@@ -952,10 +1235,10 @@ mod tests {
                 &world.fx,
             );
             assert_eq!(world.intensity(), 0.375);
-            assert_eq!(types.preset(17), types.preset(8));
+            assert!(world.rains(&types, 17));
             assert_eq!(types.preset(18), Some(world.dry.as_ptr() as usize));
             state.update(Some(types), Some(Blend { next: 18, ..WET }), &world.fx);
-            assert_eq!(types.preset(18), types.preset(8));
+            assert!(world.rains(&types, 18));
             assert_eq!(world.intensity(), 0.75);
             state.update(Some(types), stop, &world.fx);
             for index in [17, 18] {
@@ -974,13 +1257,13 @@ mod tests {
         state.update(Some(first), Some(WET), &a.fx);
         a.init();
         state.update(Some(first), Some(WET), &a.fx);
-        assert_eq!(first.preset(17), first.preset(8));
+        assert!(a.rains(&first, 17));
         let second = b.init();
         state.update(Some(second), Some(WET), &a.fx);
-        assert_eq!(second.preset(17), second.preset(8));
+        assert!(b.rains(&second, 17));
         state.update(Some(second), None, &a.fx);
         assert_eq!(second.preset(17), Some(b.dry.as_ptr() as usize));
-        assert_eq!(first.preset(17), first.preset(8));
+        assert!(a.rains(&first, 17));
         assert_eq!(a.intensity(), -1.0);
         state.update(Some(second), Some(WET), &a.fx);
         state.update(None, None, &a.fx);
@@ -994,7 +1277,7 @@ mod tests {
         let mut state = State::default();
         // Patch index 18 at count = 19.
         state.update(Some(full), Some(Blend { prev: 18, next: -1, interp: 0.0 }), &world.fx);
-        assert_eq!(full.preset(18), full.preset(8));
+        assert!(world.rains(&full, 18));
         assert_eq!(world.intensity(), 0.75);
         // Transiently shrunk count = 18 at the same table address hides index 18.
         let shrunk = Types::checked(full.table, 18).unwrap();
@@ -1013,7 +1296,7 @@ mod tests {
         let mut state = State::default();
         // valid -> unavailable (None) -> same table -> off
         state.update(Some(types), Some(WET), &world.fx);
-        assert_eq!(types.preset(17), types.preset(8));
+        assert!(world.rains(&types, 17));
         assert_eq!(world.intensity(), 0.75);
         state.update(None, Some(WET), &world.fx);
         assert_eq!(world.intensity(), -1.0);
@@ -1046,6 +1329,7 @@ mod tests {
         types.slot(17).unwrap().store(0, Ordering::Relaxed);
         world.fx.store(0.1f32.to_bits(), Ordering::Relaxed);
         state.update(Some(types), Some(WET), &world.fx);
+        // It has no look of its own now: the other one's as a whole.
         assert_eq!(types.preset(17), types.preset(8));
         assert_eq!(world.intensity(), 0.1);
         state.update(Some(types), None, &world.fx);
@@ -1149,7 +1433,7 @@ mod tests {
         let types = world.init();
         let mut state = State::default();
         state.update(Some(types), Some(site.active_blend()), &world.fx);
-        assert_eq!(types.preset(18), types.preset(8));
+        assert!(world.rains(&types, 18));
         assert_eq!(world.intensity(), 0.75);
 
         // Mission flag and cutscene atmosphere manager DO yield ownership.
@@ -1210,8 +1494,8 @@ mod tests {
             Some(Blend { prev: 17, next: 18, interp: 0.5 }),
             &world.fx,
         );
-        assert_eq!(types.preset(17), types.preset(8));
-        assert_eq!(types.preset(18), types.preset(8));
+        assert!(world.rains(&types, 17));
+        assert!(world.rains(&types, 18));
 
         // Same tick: table shrinks to hide index 18 while blend changes to keep
         // only index 17 wanted. Index 17 must be restored before bailing out,
@@ -1223,7 +1507,7 @@ mod tests {
             &world.fx,
         );
         assert_eq!(types.preset(17), orig_17);
-        assert_eq!(types.preset(18), types.preset(8));
+        assert!(world.rains(&types, 18));
         assert_eq!(world.intensity(), -1.0);
 
         // Once count recovers and weather clears, index 18 is restored too.

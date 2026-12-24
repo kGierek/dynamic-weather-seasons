@@ -9,6 +9,8 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::names::Group;
+
 const WEATHER_TYPE_COUNT: usize = 0x0AB4_5E80;
 const WEATHER_TYPES_PTR: usize = 0x0AB4_5EB8;
 const PREV_TYPE_IDX: usize = 0x0AB4_6190;
@@ -19,6 +21,8 @@ const TYPE_STRIDE: usize = 0x38;
 const TYPE_PRESET: usize = 0x28;
 const TYPE_KIND: usize = 0x30;
 const PRESET_RAIN: usize = 0x18;
+/// The most wind it has, but for gusts (m/s).
+const PRESET_WIND: usize = 0x0C;
 /// The cycle's types start here; below are the base types (by their own name).
 const FIRST_CYCLE_TYPE: usize = 17;
 const MAX_TYPES: u32 = 512;
@@ -377,16 +381,20 @@ pub(crate) unsafe fn kinds_to_preview(base: usize) -> Vec<(usize, u32, Option<&'
 
 /// Every weather type, for the preview: the base types, then every cycle type
 /// (the seasons' and the missions' own versions of a weather each have their
-/// own light): (type, name).
+/// own light): (type, name without its season, what it is for).
 ///
 /// # Safety
 /// As [`wet_level`].
-pub(crate) unsafe fn types_to_preview(base: usize) -> Vec<(usize, String)> {
+pub(crate) unsafe fn types_to_preview(base: usize) -> Vec<(usize, String, Group)> {
     let Some(types) = (unsafe { Types::now(base) }) else { return Vec::new() };
+    let missions: Vec<usize> = unsafe { mission_types(base) }.into_iter().map(|m| m.0).collect();
     (0..types.count)
-        .filter_map(|i| {
-            let kind = unsafe { types.kind(i) };
-            (kind != 0).then(|| (i, unsafe { label(&types, i) }))
+        .filter(|&i| unsafe { types.kind(i) } != 0)
+        .map(|i| {
+            let (name, by_name) = crate::names::group(&unsafe { label(&types, i) });
+            // Not every mission's has a known name.
+            let group = if i < FIRST_CYCLE_TYPE { Group::Basic } else if missions.contains(&i) { Group::Missions } else { by_name };
+            (i, name, group)
         })
         .collect()
 }
@@ -484,6 +492,54 @@ pub(crate) unsafe fn kind_of(base: usize, idx: i32) -> Option<u32> {
     let types = unsafe { Types::now(base) }?;
     let i = usize::try_from(idx).ok().filter(|&i| i < types.count)?;
     Some(unsafe { types.kind(i) })
+}
+
+/// `idx`, or for a base type, which has no name, picture or temperature for the phone, the type
+/// nearest to `near` that has them and is of its kind, or at least looks like it.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn with_name(base: usize, idx: i32, near: i32) -> i32 {
+    let Some(types) = (unsafe { Types::now(base) }) else { return idx };
+    let named = |i: usize| types.rec(i).is_some_and(|r| plausible_ptr(unsafe { get::<usize>(r + TYPE_KIND) }));
+    let Some(i) = usize::try_from(idx).ok().filter(|&i| i < types.count && !named(i)) else { return idx };
+    let kind = match unsafe { types.kind(i) } {
+        PASTEL_CLOUDY => PASTEL,
+        kind => kind,
+    };
+    let find = |like: &dyn Fn(u32) -> bool| {
+        (FIRST_CYCLE_TYPE..types.count)
+            .filter(|&i| named(i) && like(unsafe { types.kind(i) }))
+            .min_by_key(|&i| i.abs_diff(near.max(0) as usize))
+    };
+    find(&|k| k == kind).or_else(|| find(&|k| look_of_kind(k) == look_of_kind(kind))).map_or(idx, |i| i as i32)
+}
+
+/// What the title's files call weather type `idx`, as far as that is known: "am_rain_su", or
+/// "rain" for a base type (or one of a mission's, by its kind).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn file_name(base: usize, idx: i32) -> Option<&'static str> {
+    // The kinds in [`SEEN_KINDS`], by what is most like them.
+    const LIKE: [(u32, &str); 5] =
+        [(PASTEL, "highpressure"), (PASTEL_CLOUDY, "highpressure"), (0xCD48_9A71, "scattered_clouds"), (0xD978_B73F, "mixed"), (0xE772_2212, "mixed")];
+    let types = unsafe { Types::now(base) }?;
+    let i = usize::try_from(idx).ok().filter(|&i| i < types.count)?;
+    let own = types.rec(i).map_or(0, |r| unsafe { get::<u32>(r) });
+    let kind = unsafe { types.kind(i) };
+    let named = crate::names::TYPE_NAMES.iter().find(|n| n.0 == own).map(|n| n.2).filter(|n| !n.starts_with("am_mission_"));
+    named.or_else(|| NAMES.iter().map(|n| n.0).find(|n| joaat(n) == kind)).or_else(|| LIKE.iter().find(|l| l.0 == kind).map(|l| l.1))
+}
+
+/// How strong the wind of weather type `idx` gets (m/s).
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn wind_of(base: usize, idx: i32) -> f32 {
+    let preset = unsafe { Types::now(base) }.zip(usize::try_from(idx).ok()).map_or(0, |(types, i)| unsafe { types.preset(i) });
+    let wind = if plausible_ptr(preset) { unsafe { get::<f32>(preset + PRESET_WIND) } } else { 0.0 };
+    if wind.is_finite() { wind } else { 0.0 }
 }
 
 /// What weather type `idx` is for the falling snow: wet as [`wet_level`] has
@@ -716,8 +772,48 @@ pub(crate) fn install(w: &crate::hooks::Weather, base: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{LINE_WIDTH, Look, blend_rain, joaat, look_of_kind, name_of_hash, pack, rainy_base, sanitize_interp, season_of};
+pub(crate) mod tests {
+    use super::*;
+
+    /// What the preview gets from a table such as build 1.0.2.1 has: 17 base types, every
+    /// type with a known name, the missions' last, and one of these without a name.
+    pub(crate) fn types() -> Vec<(usize, String, Group)> {
+        const BASE: [&str; 15] = [
+            "highpressure", "sunny", "misty", "fog", "clouds", "overcast", "overcastdark", "drizzle", "rain", "thunder", "thunderstorm",
+            "hurricane", "shower", "hail", "sandstorm",
+        ];
+        static KIND: u32 = 0xE772_2212;
+        let mission = |n: &&(u32, &str, &str)| n.1.ends_with(" (mission)");
+        let known = crate::names::TYPE_NAMES;
+        let own = BASE.iter().map(|n| joaat(n)).chain([PASTEL_CLOUDY, 0xCD48_9A71]).chain(known.iter().filter(|n| !mission(n)).map(|n| n.0));
+        let own: Vec<u32> = own.chain(known.iter().filter(mission).map(|n| n.0)).chain([0x8547_D6E5]).collect();
+        let mut table = vec![0u8; own.len() * TYPE_STRIDE];
+        for (i, (hash, rec)) in own.iter().zip(table.chunks_exact_mut(TYPE_STRIDE)).enumerate() {
+            rec[..4].copy_from_slice(&hash.to_le_bytes());
+            if i >= FIRST_CYCLE_TYPE {
+                rec[TYPE_KIND..][..8].copy_from_slice(&(std::ptr::from_ref(&KIND) as usize).to_le_bytes());
+            }
+        }
+        const PTR: usize = WEATHER_TYPES_PTR - WEATHER_TYPE_COUNT;
+        let mut head = [0u8; PTR + 8];
+        head[..4].copy_from_slice(&(own.len() as u32).to_le_bytes());
+        head[PTR..].copy_from_slice(&(table.as_ptr() as usize).to_le_bytes());
+        // SAFETY: only these two are read of the title, then the table they give.
+        unsafe { types_to_preview((head.as_ptr() as usize).wrapping_sub(WEATHER_TYPE_COUNT)) }
+    }
+
+    #[test]
+    fn every_type_is_for_something() {
+        let all = types();
+        let of = |g: Group| all.iter().filter(|t| t.2 == g).map(|t| t.1.as_str()).collect::<Vec<_>>();
+        use Group::*;
+        assert_eq!([Winter, Spring, Summer, Autumn, Missions, NoSeason, Basic].map(|g| of(g).len()), [16, 23, 33, 35, 13, 31, 17]);
+        assert_eq!((all.len(), of(Basic)[8], *of(Missions).last().unwrap()), (168, "Rain #8", "Fair #167"));
+        assert!(of(Winter).iter().any(|n| n.starts_with("Bright Overcast #")) && of(NoSeason).iter().any(|n| n.starts_with("Heavy Rain #")));
+        // Where two have one name, they are for something else.
+        let bare = |t: &(usize, String, Group)| (t.1.split(" #").next().unwrap().to_owned(), t.2);
+        assert!(all.iter().filter(|t| t.2 != Basic).all(|t| all.iter().filter(|o| bare(o) == bare(t)).count() == 1));
+    }
 
     #[test]
     fn interp_and_missing_next_type_preserve_rain() {

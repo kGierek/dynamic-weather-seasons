@@ -34,6 +34,8 @@ pub struct Weather {
     pub find_weather_in_season: Function,
     pub handoff_to_dynamic: Function,
     pub eval_offset_hours: Function,
+    /// Where the natives for the weather and for the rain to come go on after they have called it.
+    pub forecasts: [usize; 2],
     pub get_prev_day_pattern: Function,
     pub update_dynamic: Function,
     pub update_overtime: Function,
@@ -139,6 +141,7 @@ pub static WEATHER: Weather = Weather {
         entry: &[0x48, 0x83, 0xEC, 0x38, 0x49, 0x89, 0xD0],
         rip_relative: &[],
     },
+    forecasts: [0x3EA_EFD5, 0x434_451B],
     // mov edx, [rcx]; mov rax, [rip + 0x087D562F] (m_weatherSetsPtr).
     get_prev_day_pattern: Function {
         rva: 0x237_0F00,

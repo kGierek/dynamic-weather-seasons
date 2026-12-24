@@ -15,6 +15,7 @@ mod rain;
 mod settings;
 mod sky;
 mod snow;
+mod update;
 mod vh;
 mod weather;
 
@@ -62,6 +63,8 @@ fn start(api: &vh::Api) {
     if let Some(dir) = folder(api.module) {
         if let Ok(file) = std::fs::File::create(dir.join(format!("{NAME}.log"))) {
             let _ = tracing_subscriber::fmt().with_writer(Mutex::new(file)).with_ansi(false).with_target(false).try_init();
+            // Only this library's own: else a thread of it would end without a word.
+            std::panic::set_hook(Box::new(|e| tracing::error!("{e}")));
         }
         settings::load(dir.join(format!("{NAME}.ini")));
         weather::keep_season_in(dir.join(format!("{NAME}.season")));
@@ -81,6 +84,7 @@ fn start(api: &vh::Api) {
     };
     menu::set_problem(problem);
     snow::native::start();
+    update::start();
     let pads = pad::install();
     tracing::info!("pad: PlayStation pads {}", if pads { "read beside the game" } else { "only as ViceHook sees them" });
     let state = problem.map_or("running".to_owned(), |p| format!("not running ({p:?})"));
@@ -103,6 +107,9 @@ unsafe extern "C" fn script() {
         // After a reload the script runs again; an older one left over idles.
         if TURN.load(Acquire) == turn {
             menu::frame(api);
+            snow::native::shed::frame(api);
+            snow::native::flakes::frame();
+            update::frame(api);
         }
         api.wait();
     }

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+use crate::names::Group;
+
 pub(crate) struct Choice {
     pub key: &'static str,
     pub label: &'static str,
@@ -23,6 +25,8 @@ const SHARE: &[&str] = &["default", "0%", "10%", "25%", "50%", "75%", "100%"];
 const SHARE_LESS: &[&str] = &["default", "less", "0%", "10%", "25%", "50%", "75%", "100%"];
 /// How often in 100 a weather brings snow.
 const SNOW_SHARE: &[&str] = &["0%", "5%", "10%", "15%", "25%", "35%", "50%", "75%", "100%"];
+/// How far the bubble reaches.
+const RADII: &[&str] = &["25 m", "50 m", "75 m", "100 m"];
 const TIMES: &[&str] = &["50%", "75%", "100%", "125%", "150%", "175%", "200%", "250%", "300%", "400%"];
 
 pub(crate) const MODE: usize = 0;
@@ -66,8 +70,63 @@ pub(crate) const WEATHERS_FROM: usize = 26;
 pub(crate) const MISSIONS: usize = 27;
 /// Native snow: white ground all the snow season.
 pub(crate) const SNOW_GROUND: usize = 28;
+/// Tire tracks in the snow: off, or how far they show.
+pub(crate) const TRACKS: usize = 29;
+/// How long they stay, of all but the player.
+pub(crate) const TRACKS_STAY: usize = 30;
+/// From how far cars leave them.
+pub(crate) const TRACKS_CARS: usize = 31;
+/// How long they stay while snow falls.
+pub(crate) const TRACKS_SNOWING: usize = 32;
+/// People leave them too.
+pub(crate) const FOOTPRINTS: usize = 33;
+/// Vehicles that stood, explosions and fires.
+pub(crate) const MARKS: usize = 34;
+/// Snow on the paint of vehicles.
+pub(crate) const SNOW_CARS: usize = 35;
+/// Helicopters blow the snow away, and from how high.
+pub(crate) const HELI: usize = 36;
+pub(crate) const HELI_HIGH: usize = 37;
+/// The heights of its choices (m).
+pub(crate) const HELI_HIGHS: [f32; 6] = [6.0, 9.0, 12.0, 15.0, 20.0, 30.0];
+/// The same as [`TRACKS_STAY`] and [`TRACKS_SNOWING`] for the player's own, which can be as those.
+pub(crate) const YOUR_TRACKS_STAY: usize = 38;
+pub(crate) const YOUR_TRACKS_SNOWING: usize = 39;
+/// How far around snow is seen to fall.
+pub(crate) const SNOW_FAR: usize = 40;
+/// How much snow lies on trees, roofs and slopes, and how well it covers.
+pub(crate) const SNOW_STRENGTH: usize = 41;
+/// How many flakes fall.
+pub(crate) const SNOW_AMOUNT: usize = 42;
+/// How thick the snow is that flies off cars.
+pub(crate) const POWDER: usize = 43;
+/// What kind of snow falls: by the weather, or always the same.
+pub(crate) const SNOW_TYPE: usize = 44;
+/// Whether GitHub is asked for a newer version.
+pub(crate) const CHECK_UPDATES: usize = 45;
+/// How long the ground stays bare where nobody left a track: helicopters, fires, explosions.
+pub(crate) const BARE_STAYS: usize = 46;
+/// Falling snow and rain that look like blood: neither, the one, the other, both.
+pub(crate) const BLOOD: usize = 47;
+/// The bubble about the camera where all that is left in the snow stays longer: whether there is one, how far
+/// it reaches and how long all stays in it, then the same while snow falls.
+pub(crate) const BUBBLE: usize = 48;
+pub(crate) const BUBBLE_RADIUS: usize = 49;
+pub(crate) const BUBBLE_STAY: usize = 50;
+pub(crate) const BUBBLE_RADIUS_SNOWING: usize = 51;
+pub(crate) const BUBBLE_STAY_SNOWING: usize = 52;
+/// How far around rain is seen to fall.
+pub(crate) const RAIN_FAR: usize = 53;
+/// The weather goes from one to the next along a map of the mod's own.
+pub(crate) const FLOW: usize = 54;
+/// Whether the menu's chances of rain, storms, fog and clouds count there too.
+pub(crate) const FLOW_OVERRIDE: usize = 55;
+/// No snow on what is under the sea.
+pub(crate) const DRY_SEA: usize = 56;
+/// Tires take no snow, however often they roll there; only those that spin do.
+pub(crate) const NEVER_BARE: usize = 57;
 
-pub(crate) const CHOICES: [Choice; 29] = [
+pub(crate) const CHOICES: [Choice; 58] = [
     choice("season_mode", "Season mode", &["vanilla seasons", "florida overhaul", "random seasons"], 1,
         "Vanilla: as the game. Florida: one after another, any weather, rain rarer in winter. Random: any season."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
@@ -84,9 +143,9 @@ pub(crate) const CHOICES: [Choice; 29] = [
         "Rainy: Summer 2, Autumn 1. The others keep their rain."),
     choice("day_length", "Day length", TIMES, 2, "How long 06:00 to 20:00 lasts. 50%: twice as fast."),
     choice("night_length", "Night length", TIMES, 2, "How long 20:00 to 06:00 lasts. 50%: twice as fast."),
-    choice("rain_fix", "Rain fix", SWITCH, 1, "Wet weather that only had clouds really rains."),
+    choice("rain_fix", "Rain fix", SWITCH, 1, "Improved: wet weather really rains, in waves. Your launcher's Rain Fix can stay on or off."),
     choice("menu_size", "Size", &["70%", "80%", "90%", "100%", "110%", "120%", "130%"], 3, "How big this menu is."),
-    choice("menu_place", "Place", &["top left", "bottom left", "middle", "top right", "bottom right"], 0, "Where this menu is on the screen."),
+    choice("menu_place", "Place", &["top left", "bottom left", "middle", "top right", "bottom right"], 4, "Where this menu is on the screen."),
     choice("menu_opacity", "Background", &["40%", "60%", "75%", "90%", "100%"], 3, "How solid the menu's background is."),
     choice("menu_colours", "Colours", &["vice city", "sunset", "ocean", "palm", "plain"], 0, "The menu's colours."),
     choice("rain", "Rain", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
@@ -108,6 +167,54 @@ pub(crate) const CHOICES: [Choice; 29] = [
     choice("mission_weathers", "Mission weathers", SWITCH, 0, "On: the missions' own weathers come in free roam too. Pick them below."),
     choice("snow_on_the_ground", "Snow on the ground", SWITCH, 1,
         "White ground all the snow season, rain or not. It shows after about half a minute."),
+    choice("tire_tracks", "Tire tracks", &["off", "low", "normal", "high", "ultra"], 1,
+        "Wheels clear the snow. How far you see it: about 100, 150, 200 or 300 m. Lower is lighter for slower PCs."),
+    choice("tire_tracks_stay", "Others' tracks stay", &["15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes"], 0,
+        "How long everyone else's tracks stay before the snow covers them again. Shorter is lighter for slower PCs."),
+    choice("tire_tracks_bubble", "Cars leave tracks", &["100 m", "200 m", "300 m", "500 m", "700 m"], 1,
+        "Cars this close around you leave tracks. Smaller is lighter for slower PCs."),
+    choice("tire_tracks_snowing", "Others' tracks, snowing", &["5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes"], 1,
+        "How long everyone else's tracks stay while snow falls."),
+    choice("footprints", "Footprints", SWITCH, 1, "You, people and animals near you leave footprints, and marks where they lie. Only with tire tracks on."),
+    choice("other_marks", "Other marks", SWITCH, 1, "No snow where cars were parked or slid on their roof and where it burned. Only with tire tracks on."),
+    choice("snow_on_cars", "Snow on cars", SWITCH, 1, "Parked cars are white as the ground is, others get snow while it falls. Driving blows it off. Only with tire tracks on."),
+    choice("helicopter_wind", "Helicopter wind", SWITCH, 1, "Low helicopters blow the snow away. Only with tire tracks on."),
+    choice("helicopter_height", "Wind height", &["6 m", "9 m", "12 m", "15 m", "20 m", "30 m"], 2,
+        "How low a helicopter has to be to blow snow away. It gets stronger the lower it is."),
+    choice("your_tracks_stay", "Your tracks stay", &["as others", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 0,
+        "How long your own tracks stay, on foot and in a vehicle."),
+    choice("your_tracks_snowing", "Your tracks, snowing",
+        &["as others", "5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 0,
+        "How long your own tracks stay while snow falls."),
+    choice("snowfall_distance", "Snowfall distance", &["27 m", "43 m", "54 m", "68 m", "86 m", "108 m"], 1,
+        "How far around you flakes fall. Less is lighter for slower PCs. More than at the start may need a restart."),
+    choice("snow_strength", "Snow strength", &["25%", "50%", "75%", "100%", "125%", "150%", "200%", "300%"], 3,
+        "How much snow lies on trees, roofs and slopes, and how white the ground gets."),
+    choice("snowfall_amount", "Snowfall amount", &["less", "normal", "more", "most"], 1,
+        "How many flakes fall. Fewer is lighter for slower PCs. More may reach less far until a restart."),
+    choice("snow_off_cars", "Snow blown off cars", &["off", "5%", "10%", "15%", "20%"], 0,
+        "How thick the snow is that flies off driving cars, as long as there is some on them."),
+    choice("snowfall_type", "Snowfall type", &["auto", "light snow", "heavy snow", "blizzard", "blizzard 2", "ground blizzard", "sleet"], 0,
+        "Auto goes with the weather: drizzle light snow, rain heavy snow, storms a blizzard, hurricanes blizzard 2."),
+    choice("check_updates", "Check for updates", &["off", "on"], 1,
+        "Asks GitHub once at each start if a newer version is out. Nothing is downloaded."),
+    choice("bare_ground_stays", "Bare ground stays", &["30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 1,
+        "How long until snow covers again what a helicopter, a fire or an explosion cleared."),
+    choice("blood", "Blood", &["off", "snowfall", "rain", "snowfall and rain"], 0,
+        "Falling snow or rain turns blood red, with rain the puddles too. The snow that lies stays white."),
+    choice("tracks_bubble", "Bubble", SWITCH, 1, "Tracks, footprints and bare ground near you stay longer than elsewhere."),
+    choice("bubble_radius", "Radius", RADII, 1, "How far around you, while no snow falls."),
+    choice("bubble_stay", "Tracks stay", &["5 min", "10 min", "20 min", "30 min", "until you leave"], 4, "How long they stay in the bubble while no snow falls."),
+    choice("bubble_radius_snowing", "Radius in snowfall", RADII, 1, "How far around you, while snow falls."),
+    choice("bubble_stay_snowing", "Tracks stay in snowfall", &["1 min", "2 min", "5 min", "10 min", "until you leave"], 2, "How long they stay in the bubble while snow falls."),
+    choice("rain_distance", "Rain distance", &["20 m", "40 m", "60 m", "90 m"], 1,
+        "How far around you rain falls. Near you it is always as the game has it."),
+    choice("weather_flow", "Weather flow", &["off", "natural", "eventful"], 2,
+        "Season mode picks the season, this sets how its weather changes. Natural: builds up as in Florida. Eventful: something between any two clear skies."),
+    choice("weather_flow_override", "Override Weather flow", SWITCH, 0,
+        "On: the chances below change Weather flow too. Off: it goes by its own."),
+    choice("no_snow_under_sea", "No snow under the sea", SWITCH, 0, "On: no snow on the bottom of the sea near you. Only with tire tracks on."),
+    choice("tracks_never_bare", "Tracks stay snowy", SWITCH, 1, "On: tires only press the snow, however often they pass. Only burnouts clear it."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -119,6 +226,130 @@ static VALUES: [AtomicU8; CHOICES.len()] = {
     }
     v
 };
+
+// ---- New and changed, for whoever comes from an older version -------------
+
+/// A choice marked in the menu until it is looked at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mark {
+    New,
+    /// Its default (or what its choices mean) changed: an older ini keeps the old value.
+    /// None yet in this mod.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Changed,
+}
+
+/// What each release added or changed against the one before (0.9.0 against
+/// 0.8.3), oldest first. An ini written by an older version than the release
+/// shows the mark; a first start shows none.
+const RELEASES: [(usize, Mark, &str); 28] = [
+    (FLOW, Mark::New, "0.9.0"),
+    (FLOW_OVERRIDE, Mark::New, "0.9.0"),
+    (RAIN_FAR, Mark::New, "0.9.0"),
+    (SNOW_STRENGTH, Mark::New, "0.9.0"),
+    (BLOOD, Mark::New, "0.9.0"),
+    (SNOW_FAR, Mark::New, "0.9.0"),
+    (SNOW_AMOUNT, Mark::New, "0.9.0"),
+    (TRACKS, Mark::New, "0.9.0"),
+    (YOUR_TRACKS_STAY, Mark::New, "0.9.0"),
+    (YOUR_TRACKS_SNOWING, Mark::New, "0.9.0"),
+    (TRACKS_STAY, Mark::New, "0.9.0"),
+    (TRACKS_SNOWING, Mark::New, "0.9.0"),
+    (TRACKS_CARS, Mark::New, "0.9.0"),
+    (NEVER_BARE, Mark::New, "0.9.0"),
+    (FOOTPRINTS, Mark::New, "0.9.0"),
+    (MARKS, Mark::New, "0.9.0"),
+    (DRY_SEA, Mark::New, "0.9.0"),
+    (HELI, Mark::New, "0.9.0"),
+    (HELI_HIGH, Mark::New, "0.9.0"),
+    (BARE_STAYS, Mark::New, "0.9.0"),
+    (BUBBLE, Mark::New, "0.9.0"),
+    (BUBBLE_RADIUS, Mark::New, "0.9.0"),
+    (BUBBLE_STAY, Mark::New, "0.9.0"),
+    (BUBBLE_RADIUS_SNOWING, Mark::New, "0.9.0"),
+    (BUBBLE_STAY_SNOWING, Mark::New, "0.9.0"),
+    (SNOW_CARS, Mark::New, "0.9.0"),
+    (POWDER, Mark::New, "0.9.0"),
+    (CHECK_UPDATES, Mark::New, "0.9.0"),
+];
+
+const SEEN: u8 = 0;
+const UNSEEN: u8 = 1;
+/// Looked at, but still selected: the menu shows its mark, the ini has it as seen.
+const LOOKED: u8 = 2;
+static LEFT: [AtomicU8; CHOICES.len()] = [const { AtomicU8::new(SEEN) }; CHOICES.len()];
+
+/// What `i` is marked as by its latest release, seen or not.
+pub(crate) fn marked(i: usize) -> Option<Mark> {
+    #[cfg(test)]
+    if tests::ALL.get().is_some() {
+        return tests::ALL.get();
+    }
+    RELEASES.iter().rev().find(|m| m.0 == i).map(|m| m.1)
+}
+
+/// Its mark while it is not seen yet.
+pub(crate) fn mark(i: usize) -> Option<Mark> {
+    if LEFT[i].load(Relaxed) == SEEN { None } else { marked(i) }
+}
+
+/// Looked at in the menu and left: whether it had its mark until now.
+pub(crate) fn see(i: usize) -> bool {
+    LEFT[i].swap(SEEN, Relaxed) != SEEN
+}
+
+/// Looked at in the menu, but not left yet: whether that is new to the ini.
+pub(crate) fn look(i: usize) -> bool {
+    LEFT[i].compare_exchange(UNSEEN, LOOKED, Relaxed, Relaxed).is_ok()
+}
+
+/// What an ini says of the version that wrote it.
+#[derive(Default, PartialEq, Debug)]
+struct Wrote {
+    /// None: before 0.9.0, which wrote none.
+    version: Option<[u32; 3]>,
+    unseen: Vec<usize>,
+}
+
+fn wrote(text: &str) -> Wrote {
+    let mut out = Wrote::default();
+    for (key, val) in text.lines().filter_map(|l| l.split_once('=')) {
+        match key.trim() {
+            "version" => out.version = version(val.trim()),
+            "unseen" => out.unseen = val.split(',').filter_map(|k| CHOICES.iter().position(|c| c.key == k.trim())).collect(),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// "1.2.3", "v1.2" or "1": the numbers, missing ones 0. Nothing after them ("-rc1").
+pub(crate) fn version(tag: &str) -> Option<[u32; 3]> {
+    let tag = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let mut out = [0; 3];
+    let mut parts = tag.split('.');
+    for slot in &mut out {
+        match parts.next() {
+            Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => *slot = p.parse().ok()?,
+            Some(_) => return None,
+            None => break,
+        }
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// Which marks are to be seen. No ini: none, it is a first start. An ini: those of
+/// releases newer than the version that wrote it, and those it keeps as unseen.
+fn pending(wrote: Option<&Wrote>) {
+    for (i, left) in LEFT.iter().enumerate() {
+        let on = wrote.is_some_and(|w| {
+            let newer = RELEASES.iter().any(|&(m, _, since)| m == i && version(since) > Some(w.version.unwrap_or_default()));
+            marked(i).is_some() && (newer || w.unseen.contains(&i))
+        });
+        left.store(if on { UNSEEN } else { SEEN }, Relaxed);
+    }
+}
+
 /// How often a season comes: as the season mode has it, never, or this often.
 pub(crate) const SEASON_CHANCES: [&str; 7] = ["on", "off", "10%", "25%", "50%", "75%", "100%"];
 const SEASON_OFF: u8 = 1;
@@ -140,8 +371,8 @@ static SNOW_MISSIONS_OFF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SNOW_KINDS: Mutex<Vec<(u32, String, bool)>> = Mutex::new(Vec::new());
 /// The weather type the preview holds (-1: none). Not kept.
 static PREVIEW_TYPE: AtomicI32 = AtomicI32::new(-1);
-/// Every weather type with its name, for the preview.
-static TYPE_NAMES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+/// Every weather type with its name and what it is for, for the preview.
+static TYPE_NAMES: Mutex<Vec<(usize, String, Group)>> = Mutex::new(Vec::new());
 /// The mission weathers: own name hash and name.
 static MISSION_LIST: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 /// After a sleep through the night, how long after the clock jumps the season
@@ -232,6 +463,30 @@ pub(crate) fn hurricanes() -> Hurricanes {
         1 => Hurricanes::Rare,
         v => Hurricanes::Chance([10, 25, 50, 75, 100][usize::from(v - 2).min(4)]),
     }
+}
+
+/// How the weather goes along the mod's own map ([`FLOW`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlowStyle {
+    /// Florida's day.
+    Natural,
+    /// Between two clear skies there is always rain, a storm, fog or wind.
+    Eventful,
+}
+
+pub(crate) fn weather_flow() -> Option<FlowStyle> {
+    [None, Some(FlowStyle::Natural), Some(FlowStyle::Eventful)][usize::from(value(FLOW)).min(2)]
+}
+
+/// Whether the weather is the flow's alone: the menu's chances count for nothing then.
+pub(crate) fn flow_decides() -> bool {
+    weather_flow().is_some() && value(FLOW_OVERRIDE) == 0
+}
+
+/// What the flow is to have of [`weather_types`] and [`rain_length`].
+pub(crate) fn flow_types() -> (Types, f32) {
+    let all = weather_types();
+    if flow_decides() { (Types { florida: all.florida, ..Types::default() }, 1.0) } else { (all, rain_length()) }
 }
 
 /// The season of the last session goes on.
@@ -440,12 +695,13 @@ pub(crate) fn kinds() -> Vec<(u32, Option<&'static str>)> {
     KINDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-pub(crate) fn set_type_names(names: Vec<(usize, String)>) {
+pub(crate) fn set_type_names(names: Vec<(usize, String, Group)>) {
     *lock(&TYPE_NAMES) = names;
 }
 
-pub(crate) fn type_names() -> Vec<(usize, String)> {
-    lock(&TYPE_NAMES).clone()
+/// The weather types that are for `group`, in the game's order.
+pub(crate) fn types_for(group: Group) -> Vec<usize> {
+    lock(&TYPE_NAMES).iter().filter(|t| t.2 == group).map(|t| t.0).collect()
 }
 
 pub(crate) fn type_name(ty: usize) -> Option<String> {
@@ -501,8 +757,10 @@ const HEAD: &str = "\
 ;   Create Options Touchpad. Xbox: A B X Y, LB RB LT RT LS RS, View Menu.
 ;   Examples: R1 + Left, L2 + Square, Touchpad
 ; menu_language: auto (as Windows), en, fr, de, es, pt-BR, it, pl, cs, hu, uk, ru, tr, ar, zh-CN, ja, ko.
+; check_updates: on asks GitHub once at each start if a newer version is out (nothing is downloaded), off never asks.
 ; mission_weathers_off: the mission weathers switched off in the menu (Weather types), by their hash.
 ; snow_weathers_off, snow_mission_weathers_off: the weathers with no snow (Snow), by their hash.
+; version: the mod's version that wrote this file. unseen: options still marked NEW or CHANGED in the menu.
 ";
 
 /// The text of the file for what is chosen now.
@@ -520,6 +778,11 @@ fn text() -> String {
         let off: Vec<String> = lock(off_list(t)).iter().map(|h| format!("{h:#010x}")).collect();
         out.push_str(&format!("{key} = {}\r\n", off.join(", ")));
     }
+    out.push_str(concat!("version = ", env!("CARGO_PKG_VERSION"), "\r\n"));
+    let unseen: Vec<&str> = CHOICES.iter().zip(&LEFT).filter(|(_, left)| left.load(Relaxed) == UNSEEN).map(|(c, _)| c.key).collect();
+    if !unseen.is_empty() {
+        out.push_str(&format!("unseen = {}\r\n", unseen.join(", ")));
+    }
     out
 }
 
@@ -530,6 +793,38 @@ const OFF_KEYS: [(&str, Ticks); 3] =
 /// `season_winter_1` and so on.
 fn season_key(rank: usize) -> String {
     format!("season_{}", crate::sky::SEASONS[rank].to_ascii_lowercase().replace(' ', "_"))
+}
+
+/// Which of a setting's choices this is, by its name now or the one older versions wrote.
+fn named(i: usize, val: &str) -> Option<u8> {
+    let at = |v: &str| CHOICES[i].choices.iter().position(|&c| c == v).map(|v| v as u8);
+    at(val).or_else(|| {
+        at(match (i, val) {
+            // As versions before 0.6 named the season modes.
+            (MODE, "off" | "vanilla") => "vanilla seasons",
+            (MODE, "random jumps") => "random seasons",
+            // As versions before 0.4 wrote them.
+            (FOG | CLOUDS, "none") => "0%",
+            (HURRICANES, "on") => "rare",
+            // As its first test versions wrote them.
+            (SNOW_FAR, "normal") => "27 m",
+            (SNOW_FAR, "far") => "43 m",
+            (_, "vanilla" | "normal") => "default",
+            _ => return None,
+        })
+    })
+}
+
+/// What the file says for one setting, for what must be known before all of it is read
+/// ([`load`]); its default if it says nothing.
+pub(crate) fn peek(path: &std::path::Path, i: usize) -> u8 {
+    let said = || said(&String::from_utf8_lossy(&std::fs::read(path).ok()?), i);
+    said().unwrap_or(CHOICES[i].default)
+}
+
+fn said(text: &str, i: usize) -> Option<u8> {
+    let of = |l: &str| l.split_once('=').filter(|(k, _)| k.trim() == CHOICES[i].key).and_then(|(_, v)| named(i, v.trim()));
+    text.lines().filter_map(of).next_back()
 }
 
 /// Takes over what `text` chooses; anything unknown is left at its default.
@@ -547,18 +842,8 @@ fn read(text: &str) {
                 tracing::warn!("settings: {key} = {val} is not known; kept the default");
             }
         } else if let Some(i) = CHOICES.iter().position(|c| c.key == key) {
-            // As versions before 0.4 wrote them.
-            let val = match (i, val) {
-                // As versions before 0.6 named the season modes.
-                (MODE, "off" | "vanilla") => "vanilla seasons",
-                (MODE, "random jumps") => "random seasons",
-                (FOG | CLOUDS, "none") => "0%",
-                (HURRICANES, "on") => "rare",
-                (_, "vanilla" | "normal") => "default",
-                _ => val,
-            };
-            if let Some(v) = CHOICES[i].choices.iter().position(|&c| c == val) {
-                VALUES[i].store(v as u8, Relaxed);
+            if let Some(v) = named(i, val) {
+                VALUES[i].store(v, Relaxed);
             }
         } else if key == "sleep_delay_seconds" {
             match val.parse::<f64>() {
@@ -587,14 +872,24 @@ fn read(text: &str) {
     if seasons_allowed() == 0 {
         SEASONS.iter().for_each(|s| s.store(0, Relaxed));
     }
+    // From before there was a weather flow: chances somebody chose go on to count.
+    let chosen = |i: usize| value(i) != CHOICES[i].default;
+    if said(text, FLOW).is_none() && said(text, FLOW_OVERRIDE).is_none() && [RAIN, STORMS, FOG, CLOUDS, RAIN_LENGTH, DRY_RAIN].into_iter().any(chosen) {
+        VALUES[FLOW_OVERRIDE].store(1, Relaxed);
+    }
 }
 
 /// Reads `path`, or the test versions' `.cfg` beside it when there is none yet.
 pub(crate) fn load(path: PathBuf) {
     let old = path.with_extension("cfg");
     let from = if !path.exists() && old.exists() { &old } else { &path };
+    pending(None);
     match std::fs::read(from) {
-        Ok(bytes) => read(&String::from_utf8_lossy(&bytes)),
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            read(&text);
+            pending(Some(&wrote(&text)));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => tracing::warn!("settings: {} not read: {e}", path.display()),
     }
@@ -616,11 +911,85 @@ pub(crate) fn save() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Every choice is marked as this, for how the menu looks.
+        pub(crate) static ALL: std::cell::Cell<Option<Mark>> = const { std::cell::Cell::new(None) };
+    }
+    /// For tests that change the settings: one at a time.
+    pub(crate) static ONE: Mutex<()> = Mutex::new(());
+
+    /// As a start with this ini (or none) leaves the marks.
+    pub(crate) fn start_with(ini: Option<&str>) {
+        pending(ini.map(wrote).as_ref());
+        if ALL.get().is_some() {
+            LEFT.iter().for_each(|left| left.store(UNSEEN, Relaxed));
+        }
+    }
+    pub(crate) fn ini() -> String {
+        text()
+    }
+
+    #[test]
+    fn versions_are_read() {
+        let v = version;
+        assert_eq!((v("0.9.0"), v("v1.2"), v("3"), v("1.2.3.4"), v("0.9.0-rc1"), v("")), (Some([0, 9, 0]), Some([1, 2, 0]), Some([3, 0, 0]), None, None, None));
+        // Those of the marks are, and none is of a later version than this one.
+        assert!(RELEASES.iter().all(|m| v(m.2).is_some() && v(m.2) <= v(env!("CARGO_PKG_VERSION"))));
+        assert!(RELEASES.iter().all(|m| !CHOICES[m.0].key.starts_with("test_")), "gone before the release");
+    }
+
+    #[test]
+    fn marks_are_for_those_who_come_from_an_older_version() {
+        let _one = lock(&ONE);
+        let shown = || (0..CHOICES.len()).filter(|&i| mark(i).is_some()).collect::<Vec<_>>();
+        start_with(None);
+        assert!(shown().is_empty() && !text().contains("unseen ="), "a first start");
+        // An ini of 0.8.3: all.
+        start_with(Some("; Dynamic Weather & Seasons\r\nfalling_snow = winter only\r\n"));
+        let mut all: Vec<_> = RELEASES.iter().map(|m| m.0).collect();
+        all.sort();
+        assert_eq!((shown(), all.len()), (all.clone(), 28));
+        // Seen ones do not come back, the others stay. One looked at but still
+        // selected is marked in the menu, but not after the next start.
+        assert!(see(TRACKS) && !see(TRACKS) && !see(FOG) && look(POWDER) && !look(POWDER) && !look(TRACKS));
+        assert!(mark(POWDER).is_some() && mark(TRACKS).is_none());
+        let kept = text();
+        assert!(kept.contains(concat!("\r\nversion = ", env!("CARGO_PKG_VERSION"), "\r\n")), "{kept}");
+        start_with(Some(&kept));
+        all.retain(|&i| i != TRACKS && i != POWDER);
+        assert_eq!(shown(), all);
+        assert_eq!(text(), kept);
+        all.iter().for_each(|&i| assert!(see(i)));
+        start_with(Some(&text()));
+        assert!(shown().is_empty());
+        // Only what is known, and marked, counts.
+        assert_eq!(wrote("version = soon\r\nunseen = fog, nonsense,, tire_tracks\r\n"), Wrote { version: None, unseen: vec![FOG, TRACKS] });
+        start_with(Some("version = 0.9.0\r\nunseen = fog, tire_tracks\r\n"));
+        assert_eq!(shown(), [TRACKS]);
+        start_with(Some("version = 1.0\r\n"));
+        assert!(shown().is_empty());
+        start_with(None);
+    }
+
+    /// Also one that has the name older versions had for the default ("normal").
+    #[test]
+    fn every_choice_is_known_by_its_name() {
+        for (i, c) in CHOICES.iter().enumerate() {
+            assert!(c.choices.iter().enumerate().all(|(n, v)| named(i, v) == Some(n as u8)), "{}", c.key);
+        }
+        assert_eq!((named(TRACKS, "normal"), named(FOG, "normal"), named(HURRICANES, "on"), named(FOG, "soon")), (Some(2), Some(0), Some(1), None));
+        let far = |text: &str| said(text, SNOW_FAR);
+        assert_eq!((far("a = b\r\n snowfall_distance = normal \r\n"), far("; none\r\n"), far("snowfall_distance = near\r\n")), (Some(0), None, None));
+        assert_eq!((far("snowfall_distance = far\r\n"), far("snowfall_distance = 68 m\r\nsnowfall_amount = more\r\n")), (Some(1), Some(3)));
+        assert_eq!((said("snowfall_amount = normal\r\n", SNOW_AMOUNT), said("snowfall_amount = far\r\n", SNOW_AMOUNT)), (Some(1), None));
+    }
 
     #[test]
     fn the_file_gives_back_what_was_chosen() {
+        let _one = lock(&ONE);
         read("");
         step(DAYS, 2);
         step(CHANCE, -1);
@@ -632,6 +1001,15 @@ mod tests {
         assert_eq!(seasons_allowed(), 0xFF);
         read(&kept);
         assert_eq!((season_days(), rain_chance(), seasons_allowed()), (Some(5), Some(1.0), !0b10_1000));
+        // Who chose chances before there was a weather flow goes on with them; whoever did not has the flow's own.
+        for (ini, to) in [("rain = 25%\r\n", (2, 1)), ("season_length = 3 days\r\n", (2, 0)), ("rain = 25%\r\nweather_flow = natural\r\n", (1, 0))] {
+            reset();
+            read(ini);
+            assert_eq!((value(FLOW), value(FLOW_OVERRIDE)), to, "{ini}");
+        }
+        reset();
+        // Without it, for the rest.
+        read("weather_flow = off\r\n");
         // The last season cannot go.
         read("");
         assert_eq!((0..8).filter(|&r| step_season(r, 1)).count(), 7);
@@ -658,7 +1036,7 @@ mod tests {
         read("rain = default\r\n");
         assert!(!weather_types().rain_wet_season);
         read("rain_where = all seasons\r\n");
-        assert!(text().contains("season_mode = vanilla seasons\r\n") && text().contains("rain_chance = default\r\n") && !text().contains("= normal"));
+        assert!(text().contains("season_mode = vanilla seasons\r\n") && text().contains("rain_chance = default\r\n") && !text().contains("rain_chance = normal"));
         read("season_mode = random jumps\r\n");
         assert!(text().contains("season_mode = random seasons\r\n"));
         read("season_mode = off\r\n");
@@ -673,6 +1051,12 @@ mod tests {
         for (i, c) in CHOICES.iter().enumerate() {
             assert!(usize::from(c.default) < c.choices.len() && usize::from(value(i)) < c.choices.len());
         }
+        // A choice that has an older one's name is that choice.
+        read("tire_tracks = normal\r\nsnowfall_distance = normal\r\nsnowfall_amount = normal\r\nfog = normal\r\n");
+        assert_eq!((value(TRACKS), value(SNOW_FAR), value(SNOW_AMOUNT), value(FOG)), (2, 0, 1, 0));
+        read("snowfall_distance = far\r\nsnowfall_amount = most\r\n");
+        assert_eq!((value(SNOW_FAR), value(SNOW_AMOUNT)), (1, 3));
+        assert!(text().contains("snowfall_distance = 43 m\r\n") && text().contains("snowfall_amount = most\r\n"));
         // The sleep delay (seconds in the file).
         read("sleep_delay_seconds = 2.75\r\n");
         assert_eq!(sleep_delay_ms(), 2750);
@@ -702,6 +1086,6 @@ mod tests {
         toggle(Ticks::Missions, 7);
         reset();
         assert!(mission_on(7) && ticked(Ticks::SnowKinds, 0x54A6_9840) && every_season() && snow().when == crate::snow::When::Off);
-        assert_eq!((snow().dry, snow().rain), (15, 0), "the defaults");
+        assert_eq!((snow().dry, snow().rain), (0, 100), "the defaults");
     }
 }
