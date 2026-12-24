@@ -7,8 +7,8 @@
 //! A deeper box alone would thin them out near the camera, so as many more come as it is larger.
 //! But it is higher, too, and a flake is there for 3 to 6 s and no longer: from the game's own box
 //! most are on the ground by then, from a higher one more are still in the air. With as many made in
-//! each part of the box there are 1.6 times the game's own near the camera with the menu's default,
-//! and would be twice that with the largest ([`FULLER`]).
+//! each part of the box there are 1.6 times the game's own near the camera with one of 43 m, and would
+//! be twice that with the largest ([`FULLER`]).
 //!
 //! And one deeper box is not enough. Most of what is seen is far off then, two of three flakes in a box
 //! of 43 m and nine of ten in one of 108 m. And what the wind takes out of it at the far end comes in again
@@ -136,7 +136,7 @@ const AMOUNTS: [f32; 4] = [0.5, 1.0, 1.5, 2.5];
 /// what the game's shaders do. It is about how much higher the box is, but no flake falls farther
 /// than some 38 m in its time.
 const FULLER: [f32; 6] = [1.0, 1.6, 1.9, 2.4, 2.9, 3.2];
-/// Which of them is the menu's default. There, and with a smaller box, as many are made in each part
+/// Which of them is 43 m deep. There, and with a smaller box, as many are made in each part
 /// of it as the game does; with a larger one so many that there are no more near the camera than there.
 /// All that is for one box alone.
 const USUAL_SIZE: usize = 1;
@@ -1373,7 +1373,7 @@ mod tests {
     const FALLS: [[f32; 2]; 2] = [[6.9, 9.9], [5.0, 6.0]];
     const SPEEDS: [usize; 4] = [KEYS + 0x4000, KEYS + 0x4100, KEYS + 0x4200, KEYS + 0x4300];
     const COME: [usize; 3] = [KEYS + 0x5000, KEYS + 0x5100, KEYS + 0x5200];
-    /// As it is without a choice: 43 m, and as many as the game has.
+    /// 43 m, and as many as the game has.
     const USUAL: [u8; 2] = [1, 1];
 
     /// What falls in one box, of the game's own kind.
@@ -1648,17 +1648,21 @@ mod tests {
         assert!((to.many / all - FIRST_GETS / (FIRST_GETS + 3.0 * EACH_GETS)).abs() < 1e-3);
     }
 
-    /// What the menu says is what falls, and its defaults are as before there was a choice.
+    /// What the menu says is what falls.
     #[test]
     fn the_choices_are_what_the_menu_says() {
         let far = &CHOICES[SNOW_FAR];
         let said: Vec<String> = SIZES.iter().map(|s| format!("{:.0} m", depth(*s))).collect();
         assert_eq!((far.choices.to_vec(), CHOICES[SNOW_AMOUNT].choices.len()), (said.iter().map(String::as_str).collect(), AMOUNTS.len()));
-        assert_eq!([far.default, CHOICES[SNOW_AMOUNT].default], USUAL);
+        // By default all of it has room in the list asked for without a large memory.
+        let chosen = [far.default, CHOICES[SNOW_AMOUNT].default];
+        assert_eq!((chosen, asks(chosen, Kind::OWN, false)), ([4, 1], SOME_ROOM));
+        let to = falls(chosen, SOME_ROOM, &RATES, (Kind::OWN, 1.0), true);
+        assert_eq!((depth(to.whole()).round(), to), (86.0, falls(chosen, MOST_ROOM, &RATES, (Kind::OWN, 1.0), true)));
         let usual = Fall { many: 4.0, size: 4.0, room: SOME_ROOM, ..OWN };
         assert!(ROOMS[1..].iter().all(|made| fall(USUAL, *made, &RATES) == usual));
         assert!(ROOMS.iter().all(|made| fall([0, 1], *made, &RATES) == OWN), "27 m is the game's own");
-        // With the list of the menu's defaults most is there at once, all else as far as it has room.
+        // With that list and one box most is there at once, all else as far as it has room.
         let deep = |chosen: [u8; 2]| depth(fall(chosen, SOME_ROOM, &RATES).size).round();
         assert_eq!([0, 1, 2, 3].map(|amount| deep([5, amount])), [108.0, 88.0, 73.0, 57.0]);
         assert_eq!((depth(fall([5, 1], OWN_ROOM, &RATES).size).round(), depth(fall([5, 0], OWN_ROOM, &RATES).size).round()), (46.0, 64.0));

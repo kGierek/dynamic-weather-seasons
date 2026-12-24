@@ -11,7 +11,18 @@
 //! A drop is 3 mm wide. At the far end of the game's own box that is a quarter of a pixel, and farther off
 //! nobody would see one. So the farther ones are drawn wider the farther off they are: at each distance as
 //! wide in the picture as the game's own near the end of their box, and as long for that. Near the camera
-//! they are thinner than those, and right at it there is nothing of them ([`drawn`]).
+//! they are thinner than those, and right at it there is nothing of them ([`drawn`]). Where the menu has rain
+//! better seen they are some times wider and longer than that ([`seen::Step`]), as far as they are made wide enough.
+//!
+//! A drop far off crosses the picture slowly. One that is as large there as those near by looks like them in slow
+//! motion then. So a box is the game's own made larger as a whole: its drops fall as many times as fast as it is
+//! deeper, and go as many times as far with the wind. They cross the picture as the game's own do then, along the
+//! same lines. But of the game's own only the nearer ones are seen, and those cross it faster than the rest, while here
+//! all are seen alike. So that both look as fast these are some more times as fast ([`NEARER`]). And as they are down
+//! sooner, more of them come: so as many are in the air as before ([`Place::more`]).
+//!
+//! The menu can have all rain fall a little faster or slower than the game has it ([`QUICK`]). For the drops near the
+//! camera, too, more or fewer come then, and as many are in the air as ever.
 //!
 //! They need more room than the game's list of particles has, which the hardest rain fills by itself. So
 //! that is longer while no snow falls ([`super::flakes`] sees to it). But in a longer one there is room for
@@ -25,16 +36,23 @@ use super::super::builder::fnv1a;
 use super::blood::RAINS;
 use super::drops::{RECORD, Record};
 use super::flakes::{DEPTH, DEPTH_COPY, HERE, KIND_LEN, KINDS, LIKE_OURS, LONGEST, MOST_ALL, Mem, NEAR_COPY, OWN_ROOM, RISE_COPY, RVA_KINDS, RVA_KINDS_COUNT, RVA_RAINS, RVA_ROOM, Words, come, keep_ours, listed_for};
-use super::rd_all;
+use super::{rd_all, seen};
 
 /// How far off it rains with each choice in the menu after the game's own (m), and what part of the rain
 /// comes in each box then: there are as many of them as the place of the choice.
 const FAR: [f32; 3] = [40.0, 60.0, 90.0];
 const PARTS: [f32; 3] = [0.35, 0.3, 0.25];
+/// How many times as fast as they would be in the game's own box made larger those are. What is seen of that box is as
+/// fast in the picture, all taken together, as a drop at a third of its depth: the nearer one is, the larger it is there.
+/// Of a box where all are as large in the picture it is as fast as at two thirds.
+const NEARER: f32 = 2.0;
+/// How fast rain falls with each choice in the menu, against the game.
+const QUICK: [f32; 10] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
 /// The kinds that fall there, by their place in the table and their name, the first in the deepest box:
-/// "ground_blizzard_drop", "sleet_drop" and "blizzard_drop". The larger they are made, the farther off
-/// they can still be drawn wider.
-const FREE: [(usize, u32); 3] = [(3, 0x5F2D_3EF0), (7, 0x28A1_EEFC), (0, 0xFA37_E4E2)];
+/// "blizzard2_ground", "blizzard_ground" and "ground_blizzard_drop". Those are made the largest of all that
+/// nothing asks for (6.5, 5.5 and 3.8 cm wide), and the larger they are, the farther off they can still be drawn
+/// wider. The first two lie on the ground by themselves, but here they fall as the rain does ([`put_in`]).
+const FREE: [(usize, u32); 3] = [(14, 0xB46D_48C2), (13, 0x1396_FA50), (3, 0x5F2D_3EF0)];
 /// So deep the game's own box is at the most (m).
 const DEEPEST: f32 = 30.0;
 
@@ -48,7 +66,7 @@ const SPLASHES: usize = 0x21C;
 /// faster it is. That is so many times at the most, from this speed on (m/s), and one over how much faster
 /// it is with the most.
 const DOES: usize = 0xE4;
-const LONGER: [usize; 3] = [0x50, 0x54, 0x58];
+pub(super) const LONGER: [usize; 3] = [0x50, 0x54, 0x58];
 /// The farther ones are as wide in the picture as the game's own so far off, for how deep its box is.
 const SEEN_AT: f32 = 0.75;
 
@@ -104,6 +122,13 @@ struct Told {
     like: AtomicU32,
     deep: [AtomicU32; FREE.len()],
     part: AtomicU32,
+    /// How many times as fast as the game's own those of each fall (the bits).
+    fast: [AtomicU32; FREE.len()],
+    /// How fast all rain is to fall against the game (the bits), and which kind of it fell last near the camera. Its
+    /// numbers for that in the frame: what the game had there, and what was put in.
+    quick: AtomicU32,
+    near: AtomicU32,
+    falls: [[AtomicU32; 2]; 3],
     /// How much of the game's own rain has room, for the log (the bits).
     held: AtomicU32,
     /// Where the function for the highest thing is. 0: it is not known.
@@ -120,6 +145,10 @@ impl Told {
             like: AtomicU32::new(KINDS),
             deep: [const { AtomicU32::new(0) }; FREE.len()],
             part: AtomicU32::new(0),
+            fast: [const { AtomicU32::new(1.0f32.to_bits()) }; FREE.len()],
+            quick: AtomicU32::new(1.0f32.to_bits()),
+            near: AtomicU32::new(KINDS),
+            falls: [const { [const { AtomicU32::new(0) }; 2] }; 3],
             held: AtomicU32::new(1.0f32.to_bits()),
             highest: AtomicUsize::new(0),
             records: [const { AtomicUsize::new(0) }; FREE.len()],
@@ -153,20 +182,25 @@ fn size(entry: usize, m: &Mem) -> Option<[f32; 2]> {
 
 /// How the shaders are to draw drops of one size as more of a `rain` of another: (where, what). They are as
 /// wide as they are far off, from nothing at the camera. And they have the shape of the rain's at every
-/// speed: those are made in some shape and get longer with it, up to so many times, and so do these.
-fn drawn(rain: &Record, own: [f32; 2], made: [f32; 2]) -> Option<[(usize, f32); 5]> {
-    let of = |o: usize| f32::from_bits(rain[o / 4]);
-    let (at, near) = (of(DEPTH_COPY) * SEEN_AT, of(NEAR_COPY));
-    let wide = own[0] * (near + (at * of(RISE_COPY)).min(1.0) * (1.0 - near)) / at;
-    let long = own[1] / own[0] * made[0] / made[1];
-    let [most, from, by] = LONGER.map(of);
+/// speed: those are made in some shape and get longer with it, up to so many times, and so do these. All that
+/// goes by how large the game draws its own. With a `step` they are some times as wide and as long, but for a
+/// picture that stands still, and longer in slow rain, too ([`seen::soon`]). `fast`: they fall so many times as fast.
+fn drawn(rain: &Rain, made: [f32; 2], step: Option<&seen::Step>, fast: f32) -> Option<[(usize, f32); 7]> {
+    let of = |o: usize| f32::from_bits(rain.own[o / 4]);
+    let (at, near, own) = (of(DEPTH_COPY) * SEEN_AT, of(NEAR_COPY), rain.size);
+    let times = step.map_or([1.0; 2], |s| [s.wide, s.long]);
+    let wide = times[0] * own[0] * (near + (at * of(RISE_COPY)).min(1.0) * (1.0 - near)) / at;
+    let long = times[1] / times[0] * own[1] / own[0] * made[0] / made[1];
+    let [most, from, by] = step.and_then(|_| seen::soon(&rain.own)).unwrap_or(LONGER.map(of));
+    let (from, by) = (from * fast, by / fast);
     let [most, from, by] = if by > 0.0 && most > 1.0 && most * long > 1.0 {
         let first = from + (1.0 / long - 1.0) / (by * (most - 1.0));
         [most * long, first, 1.0 / (from + 1.0 / by - first)]
     } else {
         [long, 0.0, 1.0]
     };
-    let to = [(NEAR_COPY, 0.0), (RISE_COPY, wide / made[0]), (LONGER[0], most), (LONGER[1], from), (LONGER[2], by)];
+    let [still_wide, still_long] = seen::still(&rain.own, times);
+    let to = [(NEAR_COPY, 0.0), (RISE_COPY, wide / made[0]), (LONGER[0], most), (LONGER[1], from), (LONGER[2], by), still_wide, still_long];
     to.iter().all(|(_, v)| v.is_finite()).then_some(to)
 }
 
@@ -208,20 +242,37 @@ fn highest(base: usize, [x, y, x_to, y_to]: [f32; 4]) -> Option<f32> {
 
 fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     let ours = told.records.each_ref().map(|r| r.load(Ordering::Acquire));
-    let on = told.on.load(Ordering::Acquire);
-    if !on && ours == [0; FREE.len()] {
+    let (on, quick) = (told.on.load(Ordering::Acquire), f32::from_bits(told.quick.load(Ordering::Acquire)));
+    if !on && quick == 1.0 && ours == [0; FREE.len()] {
         return None;
     }
     let (table, frame) = (table(base, m)?, m.ptr(base + RVA_FRAME)?);
-    // They fall as the rain does, to the last one: a drop lies along its way.
-    let like = told.like.load(Ordering::Acquire);
-    if like < KINDS {
-        for o in FALLS.step_by(4) {
-            let is = m.word(frame + like as usize * FRAME_LEN + o)?;
-            FREE.iter().for_each(|(kind, _)| _ = (m.write)(frame + kind * FRAME_LEN + o, is));
+    let rains = m.ptr(base + RVA_RAINS);
+    if let Some(kind) = rains.and_then(|at| m.word(at)).filter(|kind| *kind < KINDS) {
+        told.near.store(kind, Ordering::Release);
+    }
+    let near = told.near.load(Ordering::Acquire);
+    if quick != 1.0 && near < KINDS {
+        for (o, [own, put]) in FALLS.step_by(4).zip(&told.falls) {
+            let at = frame + near as usize * FRAME_LEN + o;
+            // The game puts its own there in each frame. Should it not, that is not taken as many times again.
+            let is = m.word(at).map(|is| if is == put.load(Ordering::Acquire) { own.load(Ordering::Acquire) } else { is })?;
+            let to = (f32::from_bits(is) * quick).to_bits();
+            own.store(is, Ordering::Release);
+            put.store(to, Ordering::Release);
+            (m.write)(at, to);
         }
     }
-    if !on {
+    // They fall as the rain does, only faster, to the last one: a drop lies along its way.
+    let like = told.like.load(Ordering::Acquire);
+    let fast = told.fast.each_ref().map(|f| f32::from_bits(f.load(Ordering::Acquire)));
+    if like < KINDS {
+        for o in FALLS.step_by(4) {
+            let is = f32::from_bits(m.word(frame + like as usize * FRAME_LEN + o)?);
+            FREE.iter().zip(fast).for_each(|((kind, _), fast)| _ = (m.write)(frame + kind * FRAME_LEN + o, (is * fast).to_bits()));
+        }
+    }
+    if !on && quick == 1.0 {
         return None;
     }
     let mut list = [0; MOST_ALL as usize];
@@ -231,9 +282,13 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     }
     // In this order they get their places: the game's own first.
     list.sort_by_key(|at| ours.contains(at));
-    let rains = m.ptr(base + RVA_RAINS);
     let longer = m.word(base + RVA_ROOM)? > OWN_ROOM;
-    let (mut room, mut rain) = (OWN_ROOM as f32, 0.0);
+    let place = |kind: usize| Place::of(base, frame + kind * FRAME_LEN, m);
+    let two = |at: usize| Some(between(m.float(at)?, m.float(at + 4)?));
+    let speed = |kind: usize| two(frame + kind * FRAME_LEN + FALLS.start);
+    // What there is of the rain, for the farther ones: how much comes, how long a drop is there at the most, and how
+    // high what it lands on is.
+    let (mut room, mut rain, mut life, mut ground) = (OWN_ROOM as f32, 0.0, 0.0, None);
     for (at, instead) in list.iter_mut().zip(&told.instead) {
         let record = *at;
         let (part, hard) = (m.float(record + PART)?, m.float(record + HARD)?);
@@ -241,22 +296,44 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
         let kind = m.word(record + if about { COMES_WITH } else { 0 }).filter(|kind| *kind < KINDS)? as usize;
         let entry = table + kind * KIND_LEN;
         let comes = if part > 0.0 { come(entry, hard, m)? } else { 0.0 };
-        let to = if ours.contains(&record) {
-            // A part of what comes of the rain, for what comes of this kind.
-            let to = rain * f32::from_bits(told.part.load(Ordering::Acquire)) / comes;
+        let to = if let Some(i) = ours.iter().position(|ours| *ours == record) {
+            // A part of what comes of the rain, for what comes of this kind, and more of it as it is there for less.
+            let to = if on && rain > 0.0 && comes > 0.0 {
+                let ground = match ground {
+                    Some(ground) => ground,
+                    None => *ground.insert(place(near as usize)?.ground(highest)),
+                };
+                rain * f32::from_bits(told.part.load(Ordering::Acquire)) * fast[i] / NEARER * place(kind)?.more(ground, life, speed(kind)?, NEARER) / comes
+            } else {
+                0.0
+            };
             if to.is_finite() { to } else { 0.0 }
         } else {
-            let mut has = 1.0;
-            if longer && comes > 0.0 {
-                let fills = comes * part * 1000.0 * if about { SPLASH } else { lasts(base, entry, frame + kind * FRAME_LEN, highest, m)? };
-                has = (room / fills).min(1.0);
-                room = (room - fills).max(0.0);
+            let quicker = quick != 1.0 && kind == near as usize && !about;
+            let (mut has, mut more) = (1.0, 1.0);
+            if comes > 0.0 && (longer || quicker) {
+                let fills = if about {
+                    SPLASH
+                } else {
+                    let (is, life) = (place(kind)?, two(entry + LIVES)?);
+                    let on = is.ground(highest);
+                    if kind == near as usize {
+                        ground = Some(on);
+                        more = if quicker { is.more(on, life, speed(kind)?, quick) } else { 1.0 };
+                    }
+                    more * is.lasts(on, life, speed(kind)?, SPLASH)
+                };
+                if longer {
+                    let fills = comes * part * 1000.0 * fills;
+                    has = (room / fills).min(1.0);
+                    room = (room - fills).max(0.0);
+                }
             }
             if Some(record) == rains {
-                rain = comes * part * has;
+                (rain, life) = (comes * part * more * has, two(entry + LIVES)?);
                 told.held.store(has.to_bits(), Ordering::Release);
             }
-            part * has
+            part * more * has
         };
         if to != part {
             for (i, word) in instead.0.iter().enumerate() {
@@ -272,42 +349,65 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     Some(())
 }
 
-/// How long a drop has its place in the list, taken together (s): until it is down, and then as a splash. One
-/// that leaves the box comes in again on the other side, so where it is out before it lands it is there for
-/// all its time. Worked out with some of them, made all over the box.
-fn lasts(base: usize, entry: usize, frame: usize, highest: Highest, m: &Mem) -> Option<f32> {
-    let two = |at: usize| Some(between(m.float(at)?, m.float(at + 4)?));
-    let three = |at: usize| Some([m.float(at)?, m.float(at + 4)?, m.float(at + 8)?]);
-    let (life, speed) = (two(entry + LIVES)?, two(frame + FALLS.start)?);
-    let (middle, sides) = (three(frame + MIDDLE)?, three(frame + BOX)?);
-    let [Some(right), Some(ahead), Some(up)] = RVA_AXES.map(|at| three(base + at)) else { return None };
-    let axes = [right, ahead, up];
-    let half = |i: usize| (0..3).map(|k| (axes[k][i] * sides[k]).abs()).sum::<f32>() * 0.5;
-    let high = highest([middle[0] - half(0), middle[1] - half(1), middle[0] + half(0), middle[1] + half(1)]);
-    // The ground is below the feet of whoever looks: the highest thing may be a house beside him. And it is
-    // never below the sea.
-    let eyes = middle[2] - ahead[2] * sides[1] * 0.5;
-    let ground = high.unwrap_or(f32::MAX).max(0.0).min(eyes - STANDS);
-    let one = |n: usize| {
-        let at = [n % SOME, n / SOME % SOME, n / SOME / SOME].map(|i| (i as f32 + 0.5) / SOME as f32 - 0.5);
-        let over = middle[2] - ground + (0..3).map(|k| at[k] * sides[k] * axes[k][2]).sum::<f32>();
-        let out = (0..3).map(|k| (0.5 + at[k] * axes[k][2].signum()) * sides[k] / axes[k][2].abs().max(1.0e-6)).fold(f32::MAX, f32::min);
-        match over {
-            _ if over <= 0.0 => 0.0,
-            _ if over > out => life,
-            _ => (over / speed).min(life) + SPLASH,
-        }
-    };
-    let all = SOME * SOME * SOME;
-    Some((0..all).map(one).sum::<f32>() / all as f32)
+/// The box a kind falls in, in this frame: its middle, how wide, deep and high it is, and where those point.
+struct Place {
+    middle: [f32; 3],
+    sides: [f32; 3],
+    axes: [[f32; 3]; 3],
+}
+
+impl Place {
+    fn of(base: usize, frame: usize, m: &Mem) -> Option<Place> {
+        let three = |at: usize| Some([m.float(at)?, m.float(at + 4)?, m.float(at + 8)?]);
+        let [Some(right), Some(ahead), Some(up)] = RVA_AXES.map(|at| three(base + at)) else { return None };
+        Some(Place { middle: three(frame + MIDDLE)?, sides: three(frame + BOX)?, axes: [right, ahead, up] })
+    }
+
+    /// How high what drops land on is. That is below the feet of whoever looks: the highest thing may be a house beside
+    /// him. And it is never below the sea.
+    fn ground(&self, highest: Highest) -> f32 {
+        let Place { middle, sides, axes } = self;
+        let half = |i: usize| (0..3).map(|k| (axes[k][i] * sides[k]).abs()).sum::<f32>() * 0.5;
+        let high = highest([middle[0] - half(0), middle[1] - half(1), middle[0] + half(0), middle[1] + half(1)]);
+        let eyes = middle[2] - axes[1][2] * sides[1] * 0.5;
+        high.unwrap_or(f32::MAX).max(0.0).min(eyes - STANDS)
+    }
+
+    /// How long a drop has its place in the list, taken together (s): until it is down, and then so long as a `splash`.
+    /// One that leaves the box comes in again on the other side, so where it is out before it lands it is there for all
+    /// its `life`. Worked out with some of them, made all over the box.
+    fn lasts(&self, ground: f32, life: f32, speed: f32, splash: f32) -> f32 {
+        let Place { middle, sides, axes } = self;
+        let one = |n: usize| {
+            let at = [n % SOME, n / SOME % SOME, n / SOME / SOME].map(|i| (i as f32 + 0.5) / SOME as f32 - 0.5);
+            let over = middle[2] - ground + (0..3).map(|k| at[k] * sides[k] * axes[k][2]).sum::<f32>();
+            let out = (0..3).map(|k| (0.5 + at[k] * axes[k][2].signum()) * sides[k] / axes[k][2].abs().max(1.0e-6)).fold(f32::MAX, f32::min);
+            match over {
+                _ if over <= 0.0 => 0.0,
+                _ if over > out => life,
+                _ => (over / speed).min(life) + splash,
+            }
+        };
+        let all = SOME * SOME * SOME;
+        (0..all).map(one).sum::<f32>() / all as f32
+    }
+
+    /// How many times as many have to come of what falls so many `times` as fast as it would, for as many to be in the
+    /// air: as many where all of them land, and no more where none does.
+    fn more(&self, ground: f32, life: f32, speed: f32, times: f32) -> f32 {
+        let more = self.lasts(ground, life, speed / times, 0.0) / self.lasts(ground, life, speed, 0.0);
+        if more.is_finite() { more.clamp(times.min(1.0), times.max(1.0)) } else { times }
+    }
 }
 
 // ------------------------------------------------------------------ the worker's part
 
-/// The rain that falls now, as the table and the shaders have it.
+/// The rain that falls now, as the table and the shaders have it: with its light of now, blood or whatever, and with
+/// the game's `own` numbers for how large it is drawn.
 struct Rain {
     entry: usize,
     copy: Record,
+    own: Record,
     size: [f32; 2],
     depth: f32,
 }
@@ -317,8 +417,9 @@ pub(super) struct Showers {
     told: &'static Told,
     /// The program is the one known.
     known: bool,
-    /// What is in: which kind of rain, how many boxes there are to be, and which of them there are.
-    is: Option<(u32, usize, [bool; FREE.len()])>,
+    /// What is in: which kind of rain, how many boxes there are to be, how well it is seen, and which of the boxes
+    /// there are.
+    is: Option<(u32, usize, u8, [bool; FREE.len()])>,
     /// The log has it that the game's own rain was held to what its list has room for.
     said: bool,
 }
@@ -346,9 +447,15 @@ impl Showers {
         }
     }
 
-    /// At each look while no snow of ours falls; `choice` in the menu, and whether kinds of ours `can` be kept.
+    /// How fast all rain is to fall, by the choice in the menu; at each look.
+    pub(super) fn quick(&self, choice: u8) {
+        self.told.quick.store(QUICK[usize::from(choice).min(QUICK.len() - 1)].to_bits(), Ordering::Release);
+    }
+
+    /// At each look while no snow of ours falls, after that of the rain near the camera (`near`); `choice` and how well
+    /// it is `seen`, both in the menu, and whether kinds of ours `can` be kept.
     /// Whether it is to rain farther off: then the list has to be longer, in dry weather already.
-    pub(super) fn look(&mut self, base: usize, choice: u8, can: bool, m: &Mem, words: Words) -> bool {
+    pub(super) fn look(&mut self, base: usize, [choice, seen]: [u8; 2], near: &seen::Rain, can: bool, m: &Mem, words: Words) -> bool {
         let n = usize::from(choice).min(FAR.len());
         if n == 0 || !can || !self.known {
             self.none();
@@ -363,20 +470,24 @@ impl Showers {
             self.told.like.store(kind, Ordering::Release);
         }
         self.told.part.store(PARTS[n - 1].to_bits(), Ordering::Release);
-        let rain = rain(base, kind as usize, m, words);
+        let rain = rain(base, kind as usize, near, m, words);
+        let step = seen::step(seen);
         let made: [Option<String>; FREE.len()] = std::array::from_fn(|i| {
-            let made = rain.as_ref().filter(|_| i < n).and_then(|rain| self.same(base, i, boxes(n, rain.depth)[i], rain, m, words));
+            let made = rain.as_ref().filter(|_| i < n).and_then(|rain| self.same(base, i, boxes(n, rain.depth)[i], rain, step, m, words));
             if made.is_none() {
                 self.told.deep[i].store(0, Ordering::Release);
             }
             made
         });
-        let is = (kind, n, made.each_ref().map(Option::is_some));
+        let is = (kind, n, seen, made.each_ref().map(Option::is_some));
         if self.is.replace(is) != Some(is) {
             let own = rain.map_or_else(|| "not as known".to_owned(), |r| format!("{:.2} x {:.2} cm, up to {:.0} m", r.size[0], r.size[1], r.depth));
             let boxes: Vec<String> = made.into_iter().flatten().collect();
             let missing = if boxes.len() < n { "; another kind is not as known" } else { "" };
-            tracing::info!("snow: rain up to {:.0} m: beside the game's own of kind {kind} ({own}) {:.2} of it in each of {} more boxes{}{missing}", FAR[n - 1], PARTS[n - 1], boxes.len(), boxes.concat());
+            tracing::info!(
+                "snow: rain up to {:.0} m: beside the game's own of kind {kind} ({own}) {:.2} of it in each of {} more boxes{}, seen {} ({} times as wide and {} as long){missing}",
+                FAR[n - 1], PARTS[n - 1], boxes.len(), boxes.concat(), seen::word(seen), step.map_or(1.0, |s| s.wide), step.map_or(1.0, |s| s.long)
+            );
         }
         let held = f32::from_bits(self.told.held.load(Ordering::Acquire));
         if held < 1.0 && !std::mem::replace(&mut self.said, true) {
@@ -387,12 +498,13 @@ impl Showers {
 
     /// Makes the drops of one of the free kinds more of that rain, in a box so deep, and lets them fall: what
     /// they are, for the log. While anything of it changes none falls. None: something is not as known.
-    fn same(&self, base: usize, i: usize, deep: f32, rain: &Rain, m: &Mem, words: Words) -> Option<String> {
+    fn same(&self, base: usize, i: usize, deep: f32, rain: &Rain, step: Option<&seen::Step>, m: &Mem, words: Words) -> Option<String> {
         let (kind, name) = FREE[i];
         let at = table(base, m)? + kind * KIND_LEN;
         come(at, 1.0, m).filter(|v| *v > 0.0 && m.word(at) == Some(name))?;
         let made = size(at, m)?;
-        let drawn = drawn(&rain.copy, rain.size, made)?;
+        let fast = NEARER * deep / rain.depth;
+        let drawn = drawn(rain, made, step, fast)?;
         // The names of its pictures, as the game has loaded only the rain's, and what else it reads there in
         // each frame. But no more splashes about the camera come with it.
         let mut entry = vec![(at + DEPTH, deep.to_bits())];
@@ -415,9 +527,10 @@ impl Showers {
                 return None;
             }
         }
+        self.told.fast[i].store(fast.to_bits(), Ordering::Release);
         self.told.deep[i].store(deep.to_bits(), Ordering::Release);
         let [_, (_, rise), (_, most), ..] = drawn;
-        Some(format!(", {deep:.0} m of kind {kind} ({:.2} x {:.2} cm, {:.2} wide at 20 m, up to {most:.1} times as long)", made[0], made[1], made[0] * (rise * 20.0).min(1.0)))
+        Some(format!(", {deep:.0} m of kind {kind} ({:.2} x {:.2} cm, {:.2} wide at 20 m, up to {most:.1} times as long, {fast:.1} times as fast)", made[0], made[1], made[0] * (rise * 20.0).min(1.0)))
     }
 
     /// None falls any more, and nothing is held.
@@ -435,18 +548,18 @@ impl Showers {
 }
 
 /// The rain of that kind; None: it is not as known.
-fn rain(base: usize, kind: usize, m: &Mem, words: Words) -> Option<Rain> {
+fn rain(base: usize, kind: usize, near: &seen::Rain, m: &Mem, words: Words) -> Option<Rain> {
     let entry = table(base, m)? + kind * KIND_LEN;
     m.word(entry).filter(|name| RAINS.contains(name))?;
     let depth = m.float(entry + DEPTH).filter(|d| (1.0..=DEEPEST).contains(d))?;
     let copy = words(kind, &[]).filter(|c| c[DEPTH_COPY / 4] == depth.to_bits() && c[DOES / 4] & 1 != 0)?;
-    Some(Rain { entry, copy, size: size(entry, m)?, depth })
+    Some(Rain { entry, copy, own: near.own(kind, &copy), size: size(entry, m)?, depth })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{CHOICES, RAIN_FAR};
+    use crate::settings::{CHOICES, RAIN_FAR, RAIN_QUICK};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
@@ -487,8 +600,8 @@ mod tests {
         Has(11, 0xF469_8119, 15.0, [0.0, 5.0], [1.0, 0.0, 0.0], [2.27, 3.33], [25, -1, -1, -1], &[(0.0, [0.5, 15.0, 1.0, 25.0])], &[(0.0, [5.0])], &[(0.0, [5.0, 6.0])], &[(0.0, [1.0])]),
         Has(HAIL, 0x62F8_544C, 27.0, [1.0, 1.0 / 3.0], [1.0, 0.0, 0.0], [3.0, 6.0], [-1; 4], &[(0.0, [0.7, 0.7, 3.7, 3.7])], &[(0.0, [1.75])], &[(0.0, [6.9, 9.9])], &[(0.0, [1.0])]),
         Has(3, 0x5F2D_3EF0, 15.0, [1.0, 8.4e6], [1.0, 0.0, 0.0], [0.8, 1.5], [-1; 4], &[(0.0, [3.5, 3.5, 4.0, 4.0])], &[(0.0, [0.3])], &[(0.0, [5.0, 6.0])], &[(0.0, [1.0])]),
-        Has(7, 0x28A1_EEFC, 15.0, [1.0, 8.4e6], [1.0, 0.0, 0.0], [3.0, 5.0], [-1; 4], &[(0.0, [0.7, 3.5, 2.2, 14.5])], &[(0.0, [0.3])], &[(0.0, [5.0, 6.0])], &[(0.0, [1.0])]),
-        Has(0, 0xFA37_E4E2, 15.0, [1.0, 8.4e6], [1.0, 0.0, 0.0], [3.0, 7.0], [-1; 4], &[(0.0, [1.0, 1.0, 1.3, 1.4])], &[(0.0, [0.3])], &[(0.0, [5.0, 6.0])], &[(0.0, [1.0])]),
+        Has(13, 0x1396_FA50, 15.0, [1.0, 8.4e6], [1.0, 0.0, 0.0], [1.7, 2.1], [-1; 4], &[(0.0, [5.0, 3.5, 6.0, 4.6])], &[(0.0, [0.3])], &[(0.0, [0.0, 0.0])], &[(0.0, [1.0])]),
+        Has(14, 0xB46D_48C2, 15.0, [1.0, 8.4e6], [1.0, 0.0, 0.0], [3.0, 4.0], [-1; 4], &[(0.0, [5.0, 5.0, 8.0, 8.0])], &[(0.0, [0.3])], &[(0.0, [0.0, 0.0])], &[(0.0, [1.0])]),
     ];
 
     /// What the weather asks for: which rain, how hard, how strong, how much of it, and whether a gust blows.
@@ -539,6 +652,9 @@ mod tests {
                 let copy = &mut self.copies.borrow_mut()[kind];
                 [0x00, 0x04, 0x08, 0x0C].iter().for_each(|o| copy[o / 4] = u32::MAX);
                 [0x6C, 0xB8, 0xC0, 0xD0].iter().for_each(|o| copy[o / 4] = 0.01f32.to_bits());
+                // And by how much wider and longer it is while the game stands still.
+                let still = if kind == STORM { [4.0f32, 0.1] } else { [1.0; 2] };
+                [0x108, 0x10C].iter().zip(still).for_each(|(o, v)| copy[o / 4] = v.to_bits());
             }
             for Has(kind, name, depth, [near, rise], longer, lives, comes, sizes, rates, speeds, wind) in &ALL {
                 let at = TABLE + kind * KIND_LEN;
@@ -618,12 +734,21 @@ mod tests {
             put.iter().for_each(|(at, v)| copy[at / 4] = *v);
             Some(*copy)
         }
-        /// The worker's look.
+        /// The worker's look, where rain is to be seen as the game has it.
         fn look(&self, showers: &mut Showers, choice: u8) -> bool {
+            self.look_at(showers, [choice, 0], &seen::Rain::default())
+        }
+        /// The same with rain that is seen better, and what was made of it near the camera.
+        fn look_at(&self, showers: &mut Showers, to: [u8; 2], near: &seen::Rain) -> bool {
             self.looks.set(true);
-            let is = self.run(|m, words| showers.look(AT, choice, true, m, words));
+            let is = self.run(|m, words| showers.look(AT, to, near, true, m, words));
             self.looks.set(false);
             is
+        }
+        /// The look at the rain near the camera that comes before it: blood or not, and how well it is seen.
+        fn near(&self, near: &mut seen::Rain, to: (bool, u8)) {
+            let read = |at: usize| self.word(at);
+            near.look(AT, to, 1, &Mem { read: &read, write: &|_, _| false, byte: &|_, _| false }, |kind, put| self.words_of(kind, put));
         }
 
         /// The game's function that keeps a record: made with the first drops, gone 5 s after the last.
@@ -719,6 +844,10 @@ mod tests {
             };
             (0..n).map(|i| made(self.ptr(AT + RVA_LIST + i * 8))).collect()
         }
+        /// How many times as fast as the rain a farther kind falls: by how much deeper its box is.
+        fn faster(&self, kind: usize, rain: usize) -> f32 {
+            NEARER * self.deep(kind)[0] / self.deep(rain)[0]
+        }
         /// The depth of a kind's box in the table and for the shaders.
         fn deep(&self, kind: usize) -> [f32; 2] {
             [self.float(TABLE + kind * KIND_LEN + DEPTH), f32::from_bits(self.copies.borrow()[kind][DEPTH_COPY / 4])]
@@ -739,12 +868,23 @@ mod tests {
     const LONG: u32 = 0x1_0000;
     const RAIN: Asks = Asks(STORM as i32, 0.6, 0.5, 1.0, false);
 
+    /// The snow's light is for none of the kinds the farther rain is made of: with it that is white, and
+    /// looks like snow (as in 0.9.0).
+    #[test]
+    fn farther_rain_has_not_the_light_of_snow() {
+        let tail = crate::snow::patch::FLAKES.tail;
+        // v_bfe_u32 v82, which, v12, 1: the number is which kinds.
+        let at = tail.windows(8).position(|w| w == [0x52, 0, 0x48, 0xD5, 0xFF, 0x18, 0x06, 0x02]).unwrap() + 8;
+        let lit = u32::from_le_bytes(tail[at..at + 4].try_into().unwrap());
+        assert!(lit & 1 << 4 != 0 && FREE.iter().all(|(kind, _)| lit & 1 << kind == 0));
+    }
+
     /// What the menu says is how far the deepest box goes, and each is deeper than the game's own.
     #[test]
     fn the_choices_are_what_the_menu_says() {
         let menu = &CHOICES[RAIN_FAR];
         let said: Vec<String> = std::iter::once(20.0).chain(FAR).map(|m: f32| format!("{m:.0} m")).collect();
-        assert_eq!((menu.choices.to_vec(), menu.choices[usize::from(menu.default)]), (said.iter().map(String::as_str).collect(), "40 m"));
+        assert_eq!((menu.choices.to_vec(), menu.choices[usize::from(menu.default)]), (said.iter().map(String::as_str).collect(), "60 m"));
         let deep = |n: usize, own: f32| boxes(n, own).map(|d| d.round() as i32);
         assert_eq!([1, 2, 3].map(|n| deep(n, 20.0)), [[40, 0, 0], [60, 35, 0], [90, 55, 33]]);
         assert_eq!([deep(3, 5.0), deep(1, 15.0)], [[90, 34, 13], [40, 0, 0]]);
@@ -771,8 +911,8 @@ mod tests {
     }
 
     /// Each rain, however hard and with each choice: of the game's own nothing is another than ever, and as much of
-    /// it comes. Beyond it comes a part of that, in boxes as deep as they should be, which falls as fast and goes
-    /// as far with the wind.
+    /// it comes. Beyond it comes a part of that, in boxes as deep as they should be, which falls as many times as fast,
+    /// and goes as many times as far with the wind, as its box is deeper; and as many times as much of it.
     #[test]
     fn near_the_camera_nothing_changes_and_beyond_it_rains() {
         for kind in RAINING {
@@ -790,10 +930,11 @@ mod tests {
                     let far: Vec<(u32, i32)> = now[own..].to_vec();
                     for (i, (free, _)) in FREE.into_iter().enumerate().take(n) {
                         let comes = far.iter().find(|f| f.0 == free as u32).unwrap().1;
-                        assert!((comes as f32 - was[0].1 as f32 * PARTS[n - 1]).abs() <= 1.01, "{kind} {n} {hard}: {comes} of {}", was[0].1);
                         assert_eq!(w.deep(free), [boxes(n, plain.deep(kind)[0])[i]; 2]);
-                        let of = |kind: usize| FALLS.step_by(4).map(|o| w.float(FRAME + kind * FRAME_LEN + o)).collect::<Vec<_>>();
-                        assert_eq!(of(free), of(kind));
+                        let fast = w.faster(free, kind);
+                        assert!((comes as f32 - was[0].1 as f32 * PARTS[n - 1] * fast).abs() <= 1.01 + PARTS[n - 1] * fast, "{kind} {n} {hard}: {comes} of {}", was[0].1);
+                        let of = |kind: usize, fast: f32| FALLS.step_by(4).map(|o| fast * w.float(FRAME + kind * FRAME_LEN + o)).collect::<Vec<_>>();
+                        assert_eq!(of(free, 1.0), of(kind, fast));
                         // What it looks like and what comes of it are the rain's, but no splashes about the camera.
                         for o in LIKE_OURS.into_iter().flat_map(|o| o.step_by(4)) {
                             let (is, rain) = (w.word(TABLE + free * KIND_LEN + o).unwrap(), w.word(TABLE + kind * KIND_LEN + o).unwrap());
@@ -870,7 +1011,8 @@ mod tests {
             seen[falls.len()] += 1;
             for (i, n) in falls {
                 let (kind, rain) = (FREE[i].0, asks.0 as usize);
-                assert!(asks.0 >= 0 && n as f32 <= was[0].1 as f32 * 0.35 + 1.0, "{t}: {n} of {}", was[0].1);
+                let most = 0.35 * w.faster(kind, rain);
+                assert!(asks.0 >= 0 && n as f32 <= (was[0].1 as f32 + 1.0) * most + 1.0, "{t}: {n} of {}", was[0].1);
                 let same = |o: usize| w.copies.borrow()[kind][o / 4] == w.copies.borrow()[rain][o / 4];
                 assert!([0, 4, 8, 12, DOES].into_iter().all(same) && w.deep(kind)[0] == w.deep(kind)[1] && w.deep(kind)[0] > w.deep(rain)[0], "{t}: {kind} for {rain}");
             }
@@ -881,17 +1023,22 @@ mod tests {
 
     /// How wide and long a drop is drawn so far off (m), going so fast (m/s), by a kind's numbers.
     fn seen(w: &World, kind: usize, off: f32, fast: f32) -> [f32; 2] {
+        slowed(w, kind, off, fast, 1.0)
+    }
+    /// The same while the game goes at a part of its speed.
+    fn slowed(w: &World, kind: usize, off: f32, fast: f32, speed: f32) -> [f32; 2] {
         let [across, along] = w.run(|m, _| size(TABLE + kind * KIND_LEN, m)).unwrap();
         let of = |o: usize| f32::from_bits(w.copies.borrow()[kind][o / 4]);
         let by = of(NEAR_COPY) + (off * of(RISE_COPY)).min(1.0) * (1.0 - of(NEAR_COPY));
         let [most, from, slope] = LONGER.map(of);
-        [across * by, along * by * (1.0 + ((fast - from) * slope).clamp(0.0, 1.0) * (most - 1.0))]
+        let [wide, long] = [0x108, 0x10C].map(|o| of(o) + speed * (1.0 - of(o)));
+        [across * by * wide, along * by * long * (1.0 + ((fast - from) * slope).clamp(0.0, 1.0) * (most - 1.0))]
     }
 
     /// The farther ones are as wide in the picture at each distance to the end of their box as the game's own at
     /// three quarters of theirs, and nearer by than that never wider than those. Only thunder's are so large that
-    /// these are not made wide enough for all of it. And they are as long for their width as the game's own,
-    /// however fast they are.
+    /// these are not made wide enough for all of it. And they are as long for their width as the game's own that
+    /// cross the picture as fast, however fast that is.
     #[test]
     fn they_are_seen_as_far_as_they_fall_and_are_thin_near_by() {
         for kind in RAINING {
@@ -913,12 +1060,130 @@ mod tests {
                         assert!(off > at || is <= seen(&w, kind, off, 5.0)[0] * 1.001, "{kind} {free} {off}: {is}");
                     }
                     for fast in [3.6f32, 4.0, 5.5, 7.0, 9.0, 12.0] {
-                        let shape = |kind: usize| seen(&w, kind, 12.0, fast)[1] / seen(&w, kind, 12.0, fast)[0];
-                        assert!((shape(free) / shape(kind) - 1.0).abs() < 1.0e-2 || fast < 3.7 && shape(free) < shape(kind) * 1.7, "{kind} {free} {fast}: {} for {}", shape(free), shape(kind));
+                        let shape = |kind: usize, fast: f32| seen(&w, kind, 12.0, fast)[1] / seen(&w, kind, 12.0, fast)[0];
+                        let (is, own) = (shape(free, fast * w.faster(free, kind)), shape(kind, fast));
+                        assert!((is / own - 1.0).abs() < 1.0e-2 || fast < 3.7 && is < own * 1.7, "{kind} {free} {fast}: {is} for {own}");
                     }
                 }
             }
         }
+    }
+
+    /// With another speed in the menu all rain falls so many times as fast, goes as far with the wind and comes as often:
+    /// with farther rain or without, however often a frame has what was put in and not the game's own again. Nothing
+    /// else changes, and with 100% all is the game's at once.
+    #[test]
+    fn rain_can_fall_faster_and_slower() {
+        let menu = &CHOICES[RAIN_QUICK];
+        assert_eq!(menu.choices.to_vec(), QUICK.map(|q| format!("{:.0}%", q * 100.0)).iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!((QUICK[usize::from(menu.default)], QUICK.windows(2).all(|q| q[0] < q[1] && q[1] - q[0] < 0.16)), (0.6, true));
+        let falls = |w: &World, kind: usize| FALLS.step_by(4).map(|o| w.float(FRAME + kind * FRAME_LEN + o)).collect::<Vec<_>>();
+        for (choice, n) in (0..QUICK.len() as u8).flat_map(|choice| [0u8, 1, 3].map(|n| (choice, n))) {
+            let (w, plain, q) = (World::new(LONG), World::new(LONG), QUICK[usize::from(choice)]);
+            let (mut s, mut same) = (showers(&w), showers(&plain));
+            for (w, s) in [(&w, &mut s), (&plain, &mut same)] {
+                w.frame(100.0, RAIN, true);
+                assert_eq!(w.look(s, n), n > 0);
+            }
+            s.quick(choice);
+            for t in 0..3 {
+                let (is, was) = (w.frame(100.0, RAIN, true), plain.frame(100.0, RAIN, true));
+                assert_eq!(is.len(), was.len());
+                for (is, was) in is.iter().zip(&was) {
+                    // Its splashes about the camera are as many as ever.
+                    let by = if was.0 == 18 { 1.0 } else { q };
+                    assert!(is.0 == was.0 && (is.1 as f32 - was.1 as f32 * by).abs() <= 1.0 + by, "{choice} {n} {t}: {is:?} for {was:?}");
+                }
+                for kind in [STORM].into_iter().chain(FREE.iter().take(if n == 3 { 3 } else { n.into() }).map(|f| f.0)) {
+                    assert!(falls(&w, kind).iter().zip(falls(&plain, kind)).all(|(a, b)| (a - b * q).abs() <= b.abs() * 1.0e-5), "{choice} {n} {kind}");
+                }
+                // The same frame once more, with nothing of the game's new in it.
+                let own = falls(&w, STORM);
+                w.run(|m, _| put_in(AT, w.told, &|_| None, m));
+                assert_eq!(falls(&w, STORM), own, "{choice} {n}");
+            }
+            s.quick(QUICK.iter().position(|q| *q == 1.0).unwrap() as u8);
+            assert_eq!(w.frame(100.0, RAIN, true), plain.frame(100.0, RAIN, true));
+            assert_eq!(falls(&w, STORM), falls(&plain, STORM));
+        }
+    }
+
+    /// Where rain is to be seen better, the farther ones are so many times as wide and as long in the picture as
+    /// without, at every distance and for every rain, whatever was made of the drops near the camera. No drop is wider
+    /// than it is made: from where they would have to be they keep that size, and their shape. In a picture that stands
+    /// still they are no larger than without, and as large where they are wide enough.
+    #[test]
+    fn better_seen_they_are_as_much_wider_and_longer() {
+        // So fast a storm's drops are the longest.
+        const FAST: f32 = 9.3;
+        let mut reached = [[0; 2]; 8];
+        for (kind, n, choice) in RAINING.into_iter().flat_map(|kind| (1..=3).flat_map(move |n| (1..=3).map(move |choice| (kind, n, choice)))) {
+            let step = seen::step(choice).unwrap();
+            let [low, w] = [0, choice].map(|to| {
+                let (w, mut near) = (World::new(LONG), seen::Rain::default());
+                w.frame(16.0, Asks(kind as i32, 0.6, 0.5, 1.0, false), true);
+                w.near(&mut near, (false, to));
+                assert!(w.look_at(&mut showers(&w), [n as u8, to], &near));
+                w
+            });
+            for (free, _) in FREE.into_iter().take(n) {
+                let ([deep, _], [made, made_long]) = (w.deep(free), w.run(|m, _| size(TABLE + free * KIND_LEN, m)).unwrap());
+                assert_eq!([deep; 2], low.deep(free));
+                let fast = FAST * w.faster(free, kind);
+                for (i, off) in [1.0, 5.0, 10.0, 20.0, 30.0, 40.0, 60.0, 90.0].into_iter().enumerate().filter(|(_, off)| *off <= deep) {
+                    let ([was, was_long], [is, is_long]) = (seen(&low, free, off, fast), seen(&w, free, off, fast));
+                    // Those of thunder are not made wide enough even for what "low" is to be.
+                    let to = if was < made { step.wide * was } else { continue };
+                    let part = (made / to).min(1.0);
+                    reached[i][usize::from(part < 1.0)] += 1;
+                    assert!((is / (to * part) - 1.0).abs() < 1.0e-3, "{kind} {n} {choice} {free} {off}: {is} for {to}");
+                    // None that gets longer the faster it is is shorter than it is made.
+                    let least = if kind == STORM { is * made_long / made } else { 0.0 };
+                    let long = step.long * was_long * part;
+                    assert!((is_long / long.max(least) - 1.0).abs() < 1.0e-2, "{kind} {n} {choice} {free} {off}: {is_long} for {long}");
+                    // In slow rain, where most of the storm's are dots without it, they are some more times as long.
+                    let [slow, slow_was] = [&w, &low].map(|w| seen(w, free, off, 3.5 / FAST * fast)[1]);
+                    assert!(slow >= slow_was * step.long * part * 0.99 && (kind != STORM || slow > slow_was * step.long * part * 3.0), "{kind} {n} {choice} {free} {off}: {slow} for {slow_was}");
+                    let ([was, was_long], [is, is_long]) = (slowed(&low, free, off, fast, 0.0), slowed(&w, free, off, fast, 0.0));
+                    assert!((is / (was * part) - 1.0).abs() < 1.0e-3 && (is_long / was_long / part - 1.0).abs() < 1.0e-2 || long < least, "{kind} {n} {choice} {free} {off}: {is} x {is_long}, still");
+                }
+            }
+        }
+        assert!(reached[..6].iter().all(|r| r[0] > 20), "how many are wide enough, and how many not: {reached:?}");
+    }
+
+    /// Another choice of how well it is seen, or blood, while it rains: from the next look on the farther ones have
+    /// the light of those near the camera, and the size for it. And back at "low" the near ones are the game's own to
+    /// the word, and the farther ones what they were.
+    #[test]
+    fn how_well_it_is_seen_can_change_while_it_rains() {
+        let (w, plain) = (World::new(LONG), World::new(LONG));
+        let (mut s, mut near) = (showers(&w), seen::Rain::default());
+        let light = |kind: usize| -> Vec<u32> { [0x6C, 0xB8, 0xC0, 0xD0].into_iter().chain((0x78..0x84).chain(0x98..0xA4).step_by(4)).map(|o| w.copies.borrow()[kind][o / 4]).collect() };
+        let look = |s: &mut Showers, near: &mut seen::Rain, to: (bool, u8)| {
+            w.near(near, to);
+            assert!(w.look_at(s, [3, to.1], near), "{to:?}");
+            w.copies.borrow().clone()
+        };
+        w.frame(100.0, RAIN, true);
+        let first = look(&mut s, &mut near, (false, 0));
+        let made = w.frame(100.0, RAIN, true);
+        let mut before = Vec::new();
+        for to in [(false, 1), (false, 3), (true, 3), (true, 0), (true, 2), (false, 2), (false, 0), (false, 1), (false, 0)] {
+            let is = look(&mut s, &mut near, to);
+            assert!(FREE.iter().all(|(kind, _)| light(*kind) == light(STORM)) && is != before, "{to:?}");
+            assert_eq!(w.frame(100.0, RAIN, true), made, "{to:?}: as many as ever");
+            assert_eq!(is == first, to == (false, 0), "{to:?}");
+            // How large they are goes by the choice alone, blood or not.
+            let size = |of: &[Record]| FREE.map(|(kind, _)| [NEAR_COPY, RISE_COPY, LONGER[0], LONGER[1], LONGER[2], 0x108, 0x10C].map(|o| of[kind][o / 4]));
+            assert_eq!(size(&is) == size(&first), to.1 == 0, "{to:?}");
+            // Another look finds all as it is.
+            let puts = w.puts.get();
+            assert_eq!((look(&mut s, &mut near, to), w.puts.get()), (is.clone(), puts), "{to:?}");
+            before = is;
+        }
+        plain.frame(100.0, RAIN, false);
+        assert_eq!(w.own().1, plain.own().1);
     }
 
     /// Another rain, another distance or a table made anew: what falls is right from the next look on, and until
@@ -941,7 +1206,7 @@ mod tests {
         w.look(&mut s, 3);
         assert_eq!(far(&w, STORM).len(), 3);
         w.set(AT + RVA_KINDS_COUNT, 0);
-        assert!(w.run(|m, _| (rain(AT, STORM, m, &|_, _| None).is_none(), table(AT, m).is_none())) == (true, true));
+        assert!(w.run(|m, _| (rain(AT, STORM, &seen::Rain::default(), m, &|_, _| None).is_none(), table(AT, m).is_none())) == (true, true));
     }
 
     /// What is another in dry weather, its colour or how far it falls, is so with the first drop of the next rain.
@@ -959,9 +1224,10 @@ mod tests {
         let puts = w.puts.get();
         assert!(w.look(&mut s, 1) && w.puts.get() == puts);
         let falls = || w.frame(100.0, RAIN, true).into_iter().filter(|f| f.1 > 0).collect::<Vec<_>>();
-        let all = [(STORM as u32, 1400), (18, 217), (3, 490)];
+        let far = FREE[0].0;
+        let all = [(STORM as u32, 1400), (18, 217), (far as u32, 1960)];
         assert_eq!(falls(), all);
-        assert_eq!((w.deep(3), w.copies.borrow()[3][0x78 / 4]), ([40.0; 2], 77));
+        assert_eq!((w.deep(far), w.copies.borrow()[far][0x78 / 4]), ([40.0; 2], 77));
         // While the table is gone all is left, and with the next one it is made again.
         w.set(AT + RVA_KINDS_COUNT, 0);
         assert!(w.look(&mut s, 1) && w.puts.get() == puts);
@@ -974,14 +1240,13 @@ mod tests {
     #[test]
     fn blood_falls_farther_off_too() {
         let w = World::new(LONG);
-        let (mut s, mut blood) = (showers(&w), super::super::blood::Rain::default());
+        let (mut s, mut blood) = (showers(&w), seen::Rain::default());
         w.frame(16.0, RAIN, true);
         w.look(&mut s, 3);
         let colour = |kind: usize| -> Vec<u32> { (0x78..0x84).chain(0x98..0xA4).step_by(4).map(|o| w.copies.borrow()[kind][o / 4]).collect() };
         let water = colour(STORM);
         for on in [true, false, true] {
-            let read = |at: usize| w.word(at);
-            blood.look(AT, on, 1, &Mem { read: &read, write: &|_, _| false, byte: &|_, _| false }, |kind, put| w.words_of(kind, put));
+            w.near(&mut blood, (on, 0));
             assert_eq!(colour(STORM) == water, !on);
             w.look(&mut s, 3);
             assert!(FREE.iter().all(|(kind, _)| colour(*kind) == colour(STORM) && w.copies.borrow()[*kind][0xD0 / 4] == w.copies.borrow()[STORM][0xD0 / 4]), "{on}");
@@ -1006,14 +1271,14 @@ mod tests {
                 1 => assert!(!w.look(&mut s, 0)),
                 _ => s.none(),
             }
-            let falls = |kind: usize| FALLS.step_by(4).map(|o| w.word(FRAME + kind * FRAME_LEN + o)).collect::<Vec<_>>();
+            let falls = |kind: usize, fast: f32| FALLS.step_by(4).map(|o| fast * w.float(FRAME + kind * FRAME_LEN + o)).collect::<Vec<_>>();
             for t in 1..400 {
                 let made = w.frame(16.0, dry, true);
                 assert!(made.iter().all(|(kind, n)| *n == 0 || FREE.iter().all(|f| f.0 as u32 != *kind)), "{how} {t}: {made:?}");
                 let there = t as f32 * 0.016 <= 5.0;
                 assert!((0..3).all(|i| w.is_there(i) == there), "{how} {t}");
                 assert_eq!(w.ptr(AT + RVA_RAINS) != 0, there || how > 0, "{how} {t}");
-                assert!(!there || FREE.iter().all(|f| falls(f.0) == falls(STORM)), "{how} {t}");
+                assert!(!there || FREE.iter().all(|f| falls(f.0, 1.0) == falls(STORM, w.faster(f.0, STORM))), "{how} {t}");
             }
             // And it can begin again.
             assert!(w.look(&mut s, 2));
@@ -1067,9 +1332,9 @@ mod tests {
         for refuses in [true, false] {
             w.look(&mut s, 3);
             assert_eq!(falls(&w), [true; 3]);
-            w.copies.borrow_mut()[7][0x40] ^= 1;
+            w.copies.borrow_mut()[FREE[1].0][0x40] ^= 1;
             w.looks.set(true);
-            w.run(|m, words| s.look(AT, 3, true, m, &|kind, put| if kind == 7 && refuses { None } else if put.is_empty() { words(kind, put) } else { words(kind, &[]) }));
+            w.run(|m, words| s.look(AT, [3, 0], &seen::Rain::default(), true, m, &|kind, put| if kind == FREE[1].0 && refuses { None } else if put.is_empty() { words(kind, put) } else { words(kind, &[]) }));
             w.looks.set(false);
             assert_eq!(falls(&w), [true, false, true]);
         }
@@ -1078,7 +1343,7 @@ mod tests {
         assert!(!w.look(&mut s, 3) && falls(&w) == [false; 3]);
         s.known = true;
         assert!(w.look(&mut s, 3) && falls(&w) == [true; 3]);
-        assert!(!w.run(|m, words| s.look(AT, 3, false, m, words)) && falls(&w) == [false; 3]);
+        assert!(!w.run(|m, words| s.look(AT, [3, 0], &seen::Rain::default(), false, m, words)) && falls(&w) == [false; 3]);
         // Or once the game let go of all its records.
         w.look(&mut s, 3);
         assert_eq!(falls(&w), [true; 3]);
@@ -1099,29 +1364,29 @@ mod tests {
             w.look(&mut s, choice);
             let made = w.frame(100.0, Asks(STORM as i32, hard, 0.5, 1.0, true), true);
             let of = |kind: usize| made.iter().filter(|f| f.0 == kind as u32).map(|f| f.1 as f32).collect::<Vec<_>>();
-            // How much of the rain, of its splashes and of the gust, and of the farther ones for one of the rain.
+            // How much of the rain, of its splashes and of the gust, and of the farthest ones for one of the rain.
             let [rain, splash, gust] = [of(STORM)[0], of(18)[0], *of(STORM).get(1).unwrap_or(&0.0)];
             let come = |hard: f32| w.run(|m, _| come(TABLE + STORM * KIND_LEN, hard, m)).unwrap() * 100.0;
-            [rain / come(hard), splash / come(hard * 0.3), gust / come(1.0) * 2.0, of(3)[0] / rain]
+            [rain / come(hard), splash / come(hard * 0.3), gust / come(1.0) * 2.0, of(FREE[0].0)[0] / rain]
         };
         let near = |is: [f32; 4], to: [f32; 4]| assert!(is.iter().zip(to).all(|(a, b)| (a - b).abs() < 0.02), "{is:?} for {to:?}");
         // On the ground, beside houses: so long is a drop there until it is down.
-        near(much(0.4, 1), [1.0, 1.0, 1.0, 0.35]);
+        near(much(0.4, 1), [1.0, 1.0, 1.0, 1.4]);
         let [rain, splash, gust, far] = much(0.6, 1);
-        near([rain, splash, 0.0, far], [1.0, 1.0, 0.0, 0.35]);
+        near([rain, splash, 0.0, far], [1.0, 1.0, 0.0, 1.4]);
         assert!((0.5..0.8).contains(&gust), "{gust}");
         let [rain, splash, gust, far] = much(1.0, 3);
-        assert!((0.75..0.9).contains(&rain) && (splash, gust) == (0.0, 0.0) && (far - 0.25).abs() < 0.01, "{rain} {far}");
-        // High up it is there for all its time, 4.5 s.
+        assert!((0.75..0.9).contains(&rain) && (splash, gust) == (0.0, 0.0) && (far - 0.25 * 9.0).abs() < 0.01, "{rain} {far}");
+        // High up it is there for all its time, 4.5 s. So is a farther one, however fast it falls: no more of those come.
         w.eyes.set([0.0, 0.0, 90.0]);
-        near(much(0.6, 1), [16384.0 / 14000.0 / 4.5, 0.0, 0.0, 0.35]);
-        near(much(1.0, 1), [16384.0 / 30000.0 / 4.5, 0.0, 0.0, 0.35]);
-        near(much(0.2, 1), [1.0, 1.0, (16384.0 - 2310.0 * 4.5 - 1.3 * 175.0) / 15000.0 / 4.5, 0.35]);
+        near(much(0.6, 1), [16384.0 / 14000.0 / 4.5, 0.0, 0.0, 0.7]);
+        near(much(1.0, 1), [16384.0 / 30000.0 / 4.5, 0.0, 0.0, 0.7]);
+        near(much(0.2, 1), [1.0, 1.0, (16384.0 - 2310.0 * 4.5 - 1.3 * 175.0) / 15000.0 / 4.5, 0.7]);
         // Among higher houses, or where that cannot be told, he stands.
         for high in [Some(120.0), None] {
             w.highest.set(high);
             let is = much(0.6, 1);
-            near([is[0], is[1], 0.0, is[3]], [1.0, 1.0, 0.0, 0.35]);
+            near([is[0], is[1], 0.0, is[3]], [1.0, 1.0, 0.0, 1.4]);
         }
         // Over the sea, whatever is said to be below it.
         w.highest.set(Some(-60.0));
@@ -1130,10 +1395,10 @@ mod tests {
         // The game's own list holds them by itself. Those farther off get what is left there, so they come last.
         w.set(AT + RVA_ROOM, OWN_ROOM);
         w.eyes.set([0.0, 0.0, 90.0]);
-        near(much(1.0, 2), [1.0, 1.0, 1.0, 0.3]);
+        near(much(1.0, 2), [1.0, 1.0, 1.0, 0.9]);
         w.hail.set(Some(0.5));
         let made = w.frame(100.0, Asks(STORM as i32, 1.0, 0.5, 1.0, true), true);
-        assert_eq!(made.iter().map(|f| f.0).collect::<Vec<_>>(), [5, 18, 5, 18, 4, 3, 7, 0]);
+        assert_eq!(made.iter().map(|f| f.0).collect::<Vec<_>>(), [vec![5, 18, 5, 18, 4], FREE.map(|f| f.0 as u32).to_vec()].concat());
         w.set(AT + RVA_ROOM, LONG);
         let made = w.frame(100.0, Asks(STORM as i32, 0.2, 0.5, 1.0, false), true);
         let hail = made.iter().find(|f| f.0 == 4).unwrap().1 as f32 / 175.0;
@@ -1150,15 +1415,27 @@ mod tests {
             w.eyes.set([7.0, 9.0, 3.0 + high]);
             w.up.set(f32::to_radians(up));
             w.frame(16.0, RAIN, false);
-            let is = w.run(|m, _| lasts(AT, TABLE + STORM * KIND_LEN, FRAME + STORM * FRAME_LEN, &|_| w.highest.get(), m)).unwrap();
+            let [life, speed] = [TABLE + STORM * KIND_LEN + LIVES, FRAME + STORM * FRAME_LEN + FALLS.start].map(|at| between(w.float(at), w.float(at + 4)));
+            let place = w.run(|m, _| Place::of(AT, FRAME + STORM * FRAME_LEN, m)).unwrap();
+            let ground = place.ground(&|_| w.highest.get());
+            let is = place.lasts(ground, life, speed, SPLASH);
             assert!((is / time - 1.0).abs() < 0.12, "{high} {up}: {is} for {time}");
+            // Of faster ones so many more come that as many are in the air: twice as many at the most, and high up none.
+            for times in [0.8, 1.5, 2.0] {
+                let (more, air) = (place.more(ground, life, speed * times, times), |speed: f32| place.lasts(ground, life, speed, 0.0));
+                assert!((more * air(speed * times) / air(speed) - 1.0).abs() < 1.0e-4, "{high} {up} {times}");
+                assert!((times.min(1.0)..=times.max(1.0)).contains(&more) && (high < 50.0 || more == 1.0), "{high} {up} {times}: {more}");
+            }
         }
         // The area asked for is all that the box is over.
         w.eyes.set([1000.0, 2000.0, 50.0]);
         w.up.set(0.0);
         w.frame(16.0, RAIN, false);
         let area = Cell::new([0.0; 4]);
-        w.run(|m, _| lasts(AT, TABLE + STORM * KIND_LEN, FRAME + STORM * FRAME_LEN, &|of| { area.set(of); None }, m));
+        w.run(|m, _| Place::of(AT, FRAME + STORM * FRAME_LEN, m)).unwrap().ground(&|of| {
+            area.set(of);
+            None
+        });
         let wide = 20.0 * SEES[0] * SEES[1] * 0.5;
         assert!(area.get().iter().zip([1000.0 - wide, 2000.0, 1000.0 + wide, 2020.0]).all(|(a, b)| (a - b).abs() < 0.01), "{:?}", area.get());
     }

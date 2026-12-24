@@ -344,12 +344,12 @@ mod tests {
         was[168..].copy_from_slice(&[0xA2, 0xFF, 0x82, 0xBF]);
         assert_eq!((fnv1a(&old), fnv1a(&was)), (0x9C56_70D7_02DE_E118, 0xC271_4771_D40A_666E));
         assert_eq!((FLAKES.edits.len(), &FLAKES.tail[172..176]), (9, &[0x55, 0x4B, 0xAA, 0x0E][..]));
-        // There, and back behind the two: 0 for the hail and all kinds of snow (v_bfe_u32 v82, which,
+        // There, and back behind the two: 0 for the hail and the kinds of snow (v_bfe_u32 v82, which,
         // v12, 1; v_xor_b32 v82, 1, v82).
         let part = &FLAKES.tail[KINDS..BLOOD[0]];
         assert_eq!((&FLAKES.tail[8..16], part.len()), (&[43, 0, 0x82, 0xBF, 0, 0, 0x80, 0xBF][..], 20));
         assert_eq!((&part[..8], &part[12..]), (&[0x52, 0, 0x48, 0xD5, 0xFF, 0x18, 0x06, 0x02][..], &[0x81, 0xA4, 0xA4, 0x3A, 0xD1, 0xFF, 0x82, 0xBF][..]));
-        assert_eq!(part[8..12], [0, 1, 3, 4, 7, 9, 10].iter().map(|k| 1u32 << k).sum::<u32>().to_le_bytes());
+        assert_eq!(part[8..12], [1, 4, 9, 10].iter().map(|k| 1u32 << k).sum::<u32>().to_le_bytes());
         // How far the colour's second number is below 0, from 0 to 1 (v_max_f32 v84, -v38, -v38 clamp):
         // 0 by 0 or more. The red is taken times 1 less two fifths of it, the others 1 less it.
         let (much, left) = (&FLAKES.tail[BLOOD[0]..BLOOD[1]], &FLAKES.tail[BLOOD[1]..]);

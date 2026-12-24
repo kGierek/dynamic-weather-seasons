@@ -2,7 +2,7 @@
 //! weather code on the title's own threads, kept in `DynamicWeatherSeasons.ini`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use crate::names::Group;
@@ -125,8 +125,12 @@ pub(crate) const FLOW_OVERRIDE: usize = 55;
 pub(crate) const DRY_SEA: usize = 56;
 /// Tires take no snow, however often they roll there; only those that spin do.
 pub(crate) const NEVER_BARE: usize = 57;
+/// How well rain is seen, near and far.
+pub(crate) const RAIN_SEEN: usize = 58;
+/// How fast rain falls.
+pub(crate) const RAIN_QUICK: usize = 59;
 
-pub(crate) const CHOICES: [Choice; 58] = [
+pub(crate) const CHOICES: [Choice; 60] = [
     choice("season_mode", "Season mode", &["vanilla seasons", "florida overhaul", "random seasons"], 1,
         "Vanilla: as the game. Florida: one after another, any weather, rain rarer in winter. Random: any season."),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
@@ -186,7 +190,7 @@ pub(crate) const CHOICES: [Choice; 58] = [
     choice("your_tracks_snowing", "Your tracks, snowing",
         &["as others", "5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 0,
         "How long your own tracks stay while snow falls."),
-    choice("snowfall_distance", "Snowfall distance", &["27 m", "43 m", "54 m", "68 m", "86 m", "108 m"], 1,
+    choice("snowfall_distance", "Snowfall distance", &["27 m", "43 m", "54 m", "68 m", "86 m", "108 m"], 4,
         "How far around you flakes fall. Less is lighter for slower PCs. More than at the start may need a restart."),
     choice("snow_strength", "Snow strength", &["25%", "50%", "75%", "100%", "125%", "150%", "200%", "300%"], 3,
         "How much snow lies on trees, roofs and slopes, and how white the ground gets."),
@@ -207,14 +211,18 @@ pub(crate) const CHOICES: [Choice; 58] = [
     choice("bubble_stay", "Tracks stay", &["5 min", "10 min", "20 min", "30 min", "until you leave"], 4, "How long they stay in the bubble while no snow falls."),
     choice("bubble_radius_snowing", "Radius in snowfall", RADII, 1, "How far around you, while snow falls."),
     choice("bubble_stay_snowing", "Tracks stay in snowfall", &["1 min", "2 min", "5 min", "10 min", "until you leave"], 2, "How long they stay in the bubble while snow falls."),
-    choice("rain_distance", "Rain distance", &["20 m", "40 m", "60 m", "90 m"], 1,
-        "How far around you rain falls. Near you it is always as the game has it."),
+    choice("rain_distance", "Rain distance", &["20 m", "40 m", "60 m", "90 m"], 2,
+        "How far around you rain falls."),
     choice("weather_flow", "Weather flow", &["off", "natural", "eventful"], 2,
         "Season mode picks the season, this sets how its weather changes. Natural: builds up as in Florida. Eventful: something between any two clear skies."),
     choice("weather_flow_override", "Override Weather flow", SWITCH, 0,
         "On: the chances below change Weather flow too. Off: it goes by its own."),
     choice("no_snow_under_sea", "No snow under the sea", SWITCH, 0, "On: no snow on the bottom of the sea near you. Only with tire tracks on."),
     choice("tracks_never_bare", "Tracks stay snowy", SWITCH, 1, "On: tires only press the snow, however often they pass. Only burnouts clear it."),
+    choice("rain_visibility", "Rain visibility", &["low", "normal", "high", "ultra"], 1,
+        "How well you see the rain, near and far. Low: as the game has it."),
+    choice("rain_speed", "Rain speed", &["50%", "60%", "70%", "80%", "90%", "100%", "110%", "120%", "135%", "150%"], 1,
+        "How fast the rain falls, near and far. 100%: near you as the game has it."),
 ];
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
@@ -234,15 +242,13 @@ static VALUES: [AtomicU8; CHOICES.len()] = {
 pub(crate) enum Mark {
     New,
     /// Its default (or what its choices mean) changed: an older ini keeps the old value.
-    /// None yet in this mod.
-    #[cfg_attr(not(test), allow(dead_code))]
     Changed,
 }
 
 /// What each release added or changed against the one before (0.9.0 against
 /// 0.8.3), oldest first. An ini written by an older version than the release
 /// shows the mark; a first start shows none.
-const RELEASES: [(usize, Mark, &str); 28] = [
+const RELEASES: [(usize, Mark, &str); 32] = [
     (FLOW, Mark::New, "0.9.0"),
     (FLOW_OVERRIDE, Mark::New, "0.9.0"),
     (RAIN_FAR, Mark::New, "0.9.0"),
@@ -271,6 +277,10 @@ const RELEASES: [(usize, Mark, &str); 28] = [
     (SNOW_CARS, Mark::New, "0.9.0"),
     (POWDER, Mark::New, "0.9.0"),
     (CHECK_UPDATES, Mark::New, "0.9.0"),
+    (RAIN_SEEN, Mark::New, "0.9.1"),
+    (RAIN_QUICK, Mark::New, "0.9.1"),
+    (RAIN_FAR, Mark::Changed, "0.9.1"),
+    (SNOW_FAR, Mark::Changed, "0.9.1"),
 ];
 
 const SEEN: u8 = 0;
@@ -278,14 +288,16 @@ const UNSEEN: u8 = 1;
 /// Looked at, but still selected: the menu shows its mark, the ini has it as seen.
 const LOOKED: u8 = 2;
 static LEFT: [AtomicU8; CHOICES.len()] = [const { AtomicU8::new(SEEN) }; CHOICES.len()];
+/// Which of them are marked as changed. The others are new.
+static CHANGED: [AtomicBool; CHOICES.len()] = [const { AtomicBool::new(false) }; CHOICES.len()];
 
-/// What `i` is marked as by its latest release, seen or not.
+/// What `i` is marked as, seen or not.
 pub(crate) fn marked(i: usize) -> Option<Mark> {
     #[cfg(test)]
     if tests::ALL.get().is_some() {
         return tests::ALL.get();
     }
-    RELEASES.iter().rev().find(|m| m.0 == i).map(|m| m.1)
+    RELEASES.iter().any(|m| m.0 == i).then(|| if CHANGED[i].load(Relaxed) { Mark::Changed } else { Mark::New })
 }
 
 /// Its mark while it is not seen yet.
@@ -308,7 +320,7 @@ pub(crate) fn look(i: usize) -> bool {
 struct Wrote {
     /// None: before 0.9.0, which wrote none.
     version: Option<[u32; 3]>,
-    unseen: Vec<usize>,
+    unseen: Vec<(usize, Mark)>,
 }
 
 fn wrote(text: &str) -> Wrote {
@@ -316,7 +328,13 @@ fn wrote(text: &str) -> Wrote {
     for (key, val) in text.lines().filter_map(|l| l.split_once('=')) {
         match key.trim() {
             "version" => out.version = version(val.trim()),
-            "unseen" => out.unseen = val.split(',').filter_map(|k| CHOICES.iter().position(|c| c.key == k.trim())).collect(),
+            "unseen" => {
+                let one = |k: &str| {
+                    let (key, mark) = k.strip_suffix('*').map_or((k, Mark::New), |k| (k, Mark::Changed));
+                    Some((CHOICES.iter().position(|c| c.key == key)?, mark))
+                };
+                out.unseen = val.split(',').filter_map(|k| one(k.trim())).collect();
+            }
             _ => {}
         }
     }
@@ -340,13 +358,15 @@ pub(crate) fn version(tag: &str) -> Option<[u32; 3]> {
 
 /// Which marks are to be seen. No ini: none, it is a first start. An ini: those of
 /// releases newer than the version that wrote it, and those it keeps as unseen.
+/// What is new to it is not marked as changed, whatever it was in between.
 fn pending(wrote: Option<&Wrote>) {
-    for (i, left) in LEFT.iter().enumerate() {
-        let on = wrote.is_some_and(|w| {
-            let newer = RELEASES.iter().any(|&(m, _, since)| m == i && version(since) > Some(w.version.unwrap_or_default()));
-            marked(i).is_some() && (newer || w.unseen.contains(&i))
+    for (i, (left, changed)) in LEFT.iter().zip(&CHANGED).enumerate() {
+        let mark = wrote.filter(|_| RELEASES.iter().any(|m| m.0 == i)).and_then(|w| {
+            let newer = |is: &Mark| RELEASES.iter().any(|(m, mark, since)| *m == i && mark == is && version(since) > Some(w.version.unwrap_or_default()));
+            [Mark::New, Mark::Changed].into_iter().find(newer).or_else(|| w.unseen.iter().find(|u| u.0 == i).map(|u| u.1))
         });
-        left.store(if on { UNSEEN } else { SEEN }, Relaxed);
+        changed.store(mark == Some(Mark::Changed), Relaxed);
+        left.store(if mark.is_some() { UNSEEN } else { SEEN }, Relaxed);
     }
 }
 
@@ -760,7 +780,7 @@ const HEAD: &str = "\
 ; check_updates: on asks GitHub once at each start if a newer version is out (nothing is downloaded), off never asks.
 ; mission_weathers_off: the mission weathers switched off in the menu (Weather types), by their hash.
 ; snow_weathers_off, snow_mission_weathers_off: the weathers with no snow (Snow), by their hash.
-; version: the mod's version that wrote this file. unseen: options still marked NEW or CHANGED in the menu.
+; version: the mod's version that wrote this file. unseen: options still marked NEW or CHANGED (*) in the menu.
 ";
 
 /// The text of the file for what is chosen now.
@@ -779,7 +799,8 @@ fn text() -> String {
         out.push_str(&format!("{key} = {}\r\n", off.join(", ")));
     }
     out.push_str(concat!("version = ", env!("CARGO_PKG_VERSION"), "\r\n"));
-    let unseen: Vec<&str> = CHOICES.iter().zip(&LEFT).filter(|(_, left)| left.load(Relaxed) == UNSEEN).map(|(c, _)| c.key).collect();
+    let unseen: Vec<String> = (0..CHOICES.len()).filter(|&i| LEFT[i].load(Relaxed) == UNSEEN)
+        .map(|i| format!("{}{}", CHOICES[i].key, if CHANGED[i].load(Relaxed) { "*" } else { "" })).collect();
     if !unseen.is_empty() {
         out.push_str(&format!("unseen = {}\r\n", unseen.join(", ")));
     }
@@ -951,7 +972,9 @@ pub(crate) mod tests {
         start_with(Some("; Dynamic Weather & Seasons\r\nfalling_snow = winter only\r\n"));
         let mut all: Vec<_> = RELEASES.iter().map(|m| m.0).collect();
         all.sort();
-        assert_eq!((shown(), all.len()), (all.clone(), 28));
+        all.dedup();
+        assert_eq!((shown(), all.len()), (all.clone(), 30));
+        assert!(all.iter().all(|&i| mark(i) == Some(Mark::New)), "all is new to it, what changed since too");
         // Seen ones do not come back, the others stay. One looked at but still
         // selected is marked in the menu, but not after the next start.
         assert!(see(TRACKS) && !see(TRACKS) && !see(FOG) && look(POWDER) && !look(POWDER) && !look(TRACKS));
@@ -966,8 +989,19 @@ pub(crate) mod tests {
         start_with(Some(&text()));
         assert!(shown().is_empty());
         // Only what is known, and marked, counts.
-        assert_eq!(wrote("version = soon\r\nunseen = fog, nonsense,, tire_tracks\r\n"), Wrote { version: None, unseen: vec![FOG, TRACKS] });
-        start_with(Some("version = 0.9.0\r\nunseen = fog, tire_tracks\r\n"));
+        assert_eq!(wrote("version = soon\r\nunseen = fog, nonsense,, tire_tracks, *, rain_distance*\r\n"),
+            Wrote { version: None, unseen: vec![(FOG, Mark::New), (TRACKS, Mark::New), (RAIN_FAR, Mark::Changed)] });
+        // And what is newer. That it changed is said also of one that was new there and not seen yet.
+        start_with(Some("version = 0.9.0\r\nunseen = fog, tire_tracks, rain_distance\r\n"));
+        assert_eq!(shown(), [TRACKS, SNOW_FAR, RAIN_FAR, RAIN_SEEN, RAIN_QUICK]);
+        let as_changed = || shown().into_iter().filter(|&i| mark(i) == Some(Mark::Changed)).collect::<Vec<_>>();
+        assert_eq!(as_changed(), [SNOW_FAR, RAIN_FAR]);
+        // It is still known after the next start, and once it is seen.
+        assert!(text().contains("\r\nunseen = tire_tracks, snowfall_distance*, rain_distance*, rain_visibility, rain_speed\r\n"), "{}", text());
+        start_with(Some(&text()));
+        assert_eq!((shown().len(), as_changed()), (5, vec![SNOW_FAR, RAIN_FAR]));
+        assert!(see(RAIN_FAR) && mark(RAIN_FAR).is_none() && marked(RAIN_FAR) == Some(Mark::Changed) && marked(FOG).is_none());
+        start_with(Some("version = 0.9.1\r\nunseen = fog, tire_tracks\r\n"));
         assert_eq!(shown(), [TRACKS]);
         start_with(Some("version = 1.0\r\n"));
         assert!(shown().is_empty());

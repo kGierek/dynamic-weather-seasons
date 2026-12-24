@@ -261,6 +261,9 @@ mod showers;
 mod drops;
 #[path = "kinds.rs"]
 pub(crate) mod kinds;
+/// How well rain is seen.
+#[path = "seen.rs"]
+mod seen;
 /// All of it red, for whoever wants that.
 #[path = "blood.rs"]
 mod blood;
@@ -808,7 +811,7 @@ struct Worker {
     on_cars_at: u64,
     /// The game's own two numbers of [`RVA_FAR_BLADES`], while ours are in.
     blades: Option<[f32; 2]>,
-    rain: blood::Rain,
+    rain: seen::Rain,
     puddles: blood::Puddles,
     rotor: rotor::Rotor,
 }
@@ -848,19 +851,20 @@ impl Worker {
         }
         let [snow_red, rain_red] = red();
         let copy = rd::<usize>(base + RVA_DROPS).unwrap_or(0);
-        self.rain.look(base, rain_red, copy, &flakes::GAME, |kind, put| kind_words(base, kind, put));
+        let [far, seen, quick] = [crate::settings::RAIN_FAR, crate::settings::RAIN_SEEN, crate::settings::RAIN_QUICK].map(crate::settings::value);
+        self.showers.quick(quick);
+        self.rain.look(base, (rain_red, seen), copy, &flakes::GAME, |kind, put| kind_words(base, kind, put));
         self.puddles.look(base, rain_red, rd::<[f32; 3]>, wr::<[f32; 3]>);
         let falling = flags.max(0) & FALLING != 0;
         // No rain and no hail of the game's while flakes are still made larger: it would be, too.
         if !falling && !self.far.lets_go(base, now) {
             return;
         }
-        // After the rain has its colour: what falls farther off is made into the same.
+        // After the rain has its light: what falls farther off is made into the same.
         if falling {
             self.showers.none();
         } else {
-            let far = crate::settings::value(crate::settings::RAIN_FAR);
-            let on = self.showers.look(base, far, self.far.more(), &flakes::GAME, &|kind, put| kind_words(base, kind, put));
+            let on = self.showers.look(base, [far, seen], &self.rain, self.far.more(), &flakes::GAME, &|kind, put| kind_words(base, kind, put));
             self.far.rains(on);
         }
         let passed = time().saturating_sub(self.on_cars_at).min(1000) as f32 / 1000.0;
@@ -1219,7 +1223,7 @@ impl Clock {
 
 fn worker() {
     let base = BASE.load(Ordering::Acquire);
-    let mut w = Worker { saved: None, ground_was: None, built_was: None, rechecks: 0, next_recheck: 0, said: -1, far: flakes::Far::default(), showers: showers::Showers::default(), drops: drops::Drops::default(), tracks: tracks::Tracks::new(), on_cars: 0.0, parked: 0.0, on_cars_at: 0, rain: blood::Rain::default(), puddles: blood::Puddles::default(), blades: None, rotor: rotor::Rotor::default() };
+    let mut w = Worker { saved: None, ground_was: None, built_was: None, rechecks: 0, next_recheck: 0, said: -1, far: flakes::Far::default(), showers: showers::Showers::default(), drops: drops::Drops::default(), tracks: tracks::Tracks::new(), on_cars: 0.0, parked: 0.0, on_cars_at: 0, rain: seen::Rain::default(), puddles: blood::Puddles::default(), blades: None, rotor: rotor::Rotor::default() };
     TIME.store(ticks(), Ordering::Release);
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut w, base))).is_err() {
         tracing::error!("snow: ended by an error of its own");

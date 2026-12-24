@@ -216,6 +216,8 @@ const SNOW_PAGES: [(Page, &[Row], &str, &str); 5] = [
         Row::Choice(s::BUBBLE_RADIUS_SNOWING),
         Row::Choice(s::BUBBLE_STAY_SNOWING),
         Row::Choice(s::RAIN_FAR),
+        Row::Choice(s::RAIN_SEEN),
+        Row::Choice(s::RAIN_QUICK),
         Row::Choice(s::SNOW_FAR),
     ], "Bubble around you", "Tracks near you stay longer, and how far around you rain and snow fall."),
 ];
@@ -1374,7 +1376,7 @@ mod tests {
         m.act(Do::Toggle);
         m.sel = at(Page::Main, Row::Open(Page::Bubble));
         m.act(Do::Ok);
-        assert_eq!((m.page, on(&m, Page::Bubble).len()), (Page::Bubble, 7));
+        assert_eq!((m.page, on(&m, Page::Bubble).len()), (Page::Bubble, 9));
         m.act(Do::Back);
         assert_eq!((m.page, marks(&m)), (Page::Main, vec![flow, chances, types, snow, menu]));
         m.sel = at(Page::Main, snow);
@@ -1539,6 +1541,7 @@ mod tests {
         for page in pages(Page::Snow).into_iter().chain([Page::Bubble]) {
             assert!((2..=VISIBLE).contains(&Menu::rows_of(page).len()), "{page:?}");
         }
+        assert_eq!([s::RAIN_SEEN, s::RAIN_QUICK, s::SNOW_FAR].map(|i| at(Page::Bubble, Row::Choice(i)) - at(Page::Bubble, Row::Choice(s::RAIN_FAR))), [1, 2, 3], "how well and how fast after how far");
         // Without native snow what is only for it is nowhere, the rest as ever.
         let snow: Vec<Row> = pages(Page::Snow).into_iter().chain([Page::Bubble]).flat_map(Menu::rows_of).chain([Row::Choice(s::BLOOD)]).collect();
         crate::snow::native::PRETEND.set(false);

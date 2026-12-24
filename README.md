@@ -30,6 +30,8 @@ A ViceHook plugin (`.asi`).
 - **Newer Dynamic Weather Fix built in:** the weather changes by itself again in free roam. This is a newer version of the fix than the one in the launchers and replaces it, so turn your launcher's **Dynamic Weather Fix OFF**
 - **Improved Rain Fix built in:** your launcher's own Rain Fix can stay on or off, this one is improved: rain gets stronger and weaker in waves, and each weather keeps its own light. Based on the Rain Fix by KetcappDev and Enlil
 - **Rain distance:** rain falls up to 90 m around you instead of 20 m
+- **Rain visibility:** choose how well you see the rain, near and far, from as the game has it to a downpour
+- **Rain speed:** choose how fast the rain falls, from 50% to 150%
 - **Blood (off by default):** falling snow, rain or both turn red
 - **Menu for keyboard and controller:** 5 colour themes, adjustable size, position and background, and a clock (in game, real time, or both)
 - **16 languages:** English, French, German, Spanish, Portuguese (Brazil), Italian, Polish, Czech, Hungarian, Ukrainian, Russian, Turkish, Arabic, Chinese, Japanese and Korean
@@ -90,6 +92,6 @@ a built-in Rain Fix and an in-game menu in 16 languages.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.
 
-Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `0.9.0`) holds the exact code that release was built from.
+Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `0.9.1`) holds the exact code that release was built from.
 
 LibertyCity: https://libertycity.net/user/lagman-kgierek/
