@@ -57,6 +57,9 @@ pub(crate) unsafe fn enable(targets: &[usize]) -> Result<(), String> {
     if let Err(e) = unsafe { MinHook::apply_queued() } {
         for &t in targets {
             let _ = unsafe { MinHook::disable_hook(t as *mut c_void) };
+            // One that did not come on would with the next that are switched on. It stays made: a thread that was
+            // stopped at its start has been moved into its way back.
+            let _ = unsafe { MinHook::queue_disable_hook(t as *mut c_void) };
         }
         return Err(format!("{e:?}"));
     }
@@ -101,5 +104,18 @@ pub(crate) unsafe fn patch(at: usize, old: &[u8], new: &[u8]) -> Result<(), Stri
         VirtualProtect(word as *const c_void, 8, was, &mut now);
         FlushInstructionCache(GetCurrentProcess(), word as *const c_void, 8);
         if same { Ok(()) } else { Err("other code there".to_owned()) }
+    }
+}
+
+/// Nobody finds the exports of the image at `base` by their names any more.
+///
+/// # Safety
+/// `base` is a loaded library that has some.
+pub(crate) unsafe fn hide_exports(base: usize) {
+    // SAFETY: the headers of a library are as Windows wants them; the count lies in them.
+    unsafe {
+        let nt = base + *((base + 0x3C) as *const u32) as usize;
+        let names = base + *((nt + 0x88) as *const u32) as usize + 0x18;
+        let _ = patch(names, &(*(names as *const u32)).to_le_bytes(), &[0; 4]);
     }
 }

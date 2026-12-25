@@ -61,7 +61,7 @@ pub(crate) fn frame(api: &Api) {
     if TOLD.load(Relaxed) {
         return;
     }
-    if PLAYS.get().is_none() && (!api.has_native(PLAYER) || api.finds(PLAYER)) {
+    if PLAYS.get().is_none() && (!api.has_native(PLAYER) || api.find(PLAYER).is_some()) {
         let _ = PLAYS.set(Instant::now());
     }
     let Some(to) = NEWER.get() else { return };

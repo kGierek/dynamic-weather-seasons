@@ -88,6 +88,8 @@ const ASKS: u8 = 6;
 /// Its last places are kept for this long (s): the line through them says where it is, as
 /// each look finds it up to a frame old.
 const TRAIL: f32 = 0.15;
+/// Farther off than this from one look to the next (m) it was put there, by a mission or with him over the map.
+const ELSEWHERE: f32 = 15.0;
 /// A picture is seen about so long after its looks (s), in the middle of its time.
 const SEEN: f32 = 0.018;
 /// A picture may come so much later than thought (s).
@@ -953,6 +955,10 @@ impl Drive {
 
     /// Seen somewhere; `keeps`: it keeps the pattern it has.
     fn seen(&mut self, when: Instant, pose: Pose, keeps: bool) {
+        // The way there says nothing of how fast it goes.
+        if self.trail.back().is_some_and(|(_, p)| (p[0] - pose[0]).hypot(p[1] - pose[1]) > ELSEWHERE) {
+            self.trail.clear();
+        }
         self.trail.push_back((when, pose));
         while self.trail.len() > 2 && when.duration_since(self.trail[0].0).as_secs_f32() > TRAIL {
             self.trail.pop_front();
@@ -1428,6 +1434,23 @@ pub(super) mod tests {
             }
         }
         assert!(worst < 0.13, "{worst} m");
+    }
+
+    /// One put elsewhere did not drive there: as fast as that it would be all over both pictures, for the time it is
+    /// said to be seen in.
+    #[test]
+    fn one_put_elsewhere_is_not_fast() {
+        for (far, looks) in [(16.0, 1), (500.0, 3), (4000.0, 12)] {
+            let (mut c, t0) = (stands(1, [2.3, 0.9], [0.0; 6]), Instant::now());
+            c.drive.gone = 0.5;
+            for i in 0..20 + looks {
+                let x = if i < 20 { 0.0 } else { far };
+                let (m, at) = stood(&[x, x * 0.5, 0.3, 0.0, 0.0, 1.0]);
+                let (b, mut n) = (c.shown(&m, at, t0 + Duration::from_millis(10 * (i + 1))), 0);
+                b.over(-0.1, 0.5).blocks([-360.0; 2], 1536, |_| n += 1);
+                assert!(b.speed == [0.0; 2] && n < 100, "{far} m, look {i}: {:?}, {n} blocks", b.speed);
+            }
+        }
     }
 
     #[test]

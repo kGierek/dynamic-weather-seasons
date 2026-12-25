@@ -95,7 +95,7 @@ impl Course {
     /// # Safety
     /// As [`lead`].
     unsafe fn go_along(mut self: Box<Self>, t: &At, flow: &Flow) -> Option<Box<Self>> {
-        let by = |f: &Flow| (f.style, f.rank, f.menu, f.rain_length);
+        let by = |f: &Flow| (f.style, f.rank, f.menu, f.rain_length, f.from, f.pace);
         // The flow does not go through all of a jump of the clock that is too long.
         if by(&self.along) != by(flow) || !(0..DAY).contains(&(flow.last - self.along.last)) {
             return None;
@@ -154,9 +154,9 @@ impl Flow {
     /// As [`lead`].
     unsafe fn turn_to(&mut self, t: &At, rank: i32) {
         self.rank = rank;
-        let (season, tropical) = unsafe { season_types(t, rank, self.menu) };
+        let (season, tropical) = unsafe { season_types(t, rank, self.menu, self.from.every) };
         if season.has().contains(&true) {
-            self.odds = Odds::new(self.style, rank as usize, self.menu, self.rain_length, season.has());
+            self.odds = Odds::new(self.style, rank as usize, self.menu, self.rain_length, season.has(), self.from.every);
             (self.season, self.tropical) = (season, tropical);
             let own = unsafe { self.is_own(t, self.types[1]) };
             self.chain.set_foreign(!own);
@@ -187,9 +187,9 @@ struct Plan {
     minutes: Vec<([i32; 2], f32)>,
 }
 
-/// The menu's choices of weather, hurricanes, the weathers of every season and the missions', how
+/// The menu's choices of weather, hurricanes, which weathers each season has, the missions', how
 /// long rain lasts, the title's own offset in time and days, a shuffle's days and the season.
-type GoesBy = (Types, Hurricanes, bool, bool, f32, f32, i32, i32, i32);
+type GoesBy = (Types, Hurricanes, crate::settings::WeathersFrom, bool, f32, f32, i32, i32, i32);
 
 impl Plan {
     /// The one there is, if it still holds, or a new one, and what time it is. `None`: all is as the
@@ -201,8 +201,8 @@ impl Plan {
         use crate::settings as s;
         let (clk, own) = (c.last_clock?, c.own_offset.filter(|o| o.is_finite())?);
         let day_offset = unsafe { get::<i32>(t.g(t.w.globals.day_offset)) };
-        let goes_by = (s::weather_types(), s::hurricanes(), s::every_season(), s::mission_weathers(), s::rain_length(), own, day_offset, c.shuffle_days, unsafe { rank_now(t) });
-        if goes_by.0 == Types::default() && goes_by.1 == Hurricanes::Off && !goes_by.2 && !goes_by.3 && goes_by.4 <= 1.0 {
+        let goes_by = (s::weather_types(), s::hurricanes(), s::weathers_from(), s::mission_weathers(), s::rain_length(), own, day_offset, c.shuffle_days, unsafe { rank_now(t) });
+        if goes_by.0 == Types::default() && goes_by.1 == Hurricanes::Off && !goes_by.2.every && goes_by.2.lists == 0 && !goes_by.3 && goes_by.4 <= 1.0 {
             return None;
         }
         let now = unsafe { game_sec(t, &clk) };

@@ -25,6 +25,8 @@ const PRESET_RAIN: usize = 0x18;
 const PRESET_WIND: usize = 0x0C;
 /// The cycle's types start here; below are the base types (by their own name).
 const FIRST_CYCLE_TYPE: usize = 17;
+/// The base type for drizzle rains from a blue sky with some clouds. The rain fix leaves the base types as they are.
+const BLUE_DRIZZLE: usize = 7;
 const MAX_TYPES: u32 = 512;
 
 struct Site {
@@ -214,6 +216,15 @@ unsafe fn preset_rain(preset: usize) -> f32 {
 /// # Safety
 /// On the title's thread; `base` is the mapped title (1.0.2.1).
 pub(crate) unsafe fn wet_level(base: usize) -> Option<f32> {
+    let on = unsafe { [PREV_TYPE_IDX, NEXT_TYPE_IDX].map(|at| get::<i32>(base + at)) };
+    unsafe { wet_of(base, (on[0], on[1], get::<f32>(base + INTERP))) }
+}
+
+/// The same of any two of them, and how far it is from the one to the other.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn wet_of(base: usize, (prev, next, interp): (i32, i32, f32)) -> Option<f32> {
     let types = unsafe { Types::now(base) }?;
     let wet = |idx: i32| {
         usize::try_from(idx).ok().filter(|&i| i < types.count).map_or(0.0, |i| {
@@ -221,11 +232,29 @@ pub(crate) unsafe fn wet_level(base: usize) -> Option<f32> {
             if by_kind || unsafe { types.rain(i) } > 0.0 { 1.0 } else { 0.0 }
         })
     };
-    let interp = sanitize_interp(unsafe { get::<f32>(base + INTERP) });
-    let next_idx = unsafe { get::<i32>(base + NEXT_TYPE_IDX) };
-    let prev = wet(unsafe { get::<i32>(base + PREV_TYPE_IDX) });
-    let next = wet(next_idx);
-    Some(blend_rain(prev, next_idx, next, interp))
+    Some(blend_rain(wet(prev), next, wet(next), sanitize_interp(interp)))
+}
+
+/// How hard an ordinary rain is, as the base types have it.
+const ORDINARY: f32 = 0.6;
+
+/// How hard it rains in the wet of two weathers and how far it is from the one to the other, against an ordinary rain (1:
+/// as hard, or none of them is wet). It is what the rain fix lets fall, whether that is on or not.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn how_hard(base: usize, (prev, next, interp): (i32, i32, f32)) -> f32 {
+    let Some(types) = (unsafe { Types::now(base) }) else { return 1.0 };
+    let hard = |idx: i32| {
+        let i = usize::try_from(idx).ok().filter(|&i| i < types.count)?;
+        let rain = unsafe { types.rain(rainy_base(types.kind(i)).unwrap_or(i)) };
+        (rain > 0.0 && rain.is_finite()).then(|| rain.clamp(0.1, 1.0) / ORDINARY)
+    };
+    let p = sanitize_interp(interp);
+    match (hard(prev), if next < 0 { None } else { hard(next) }) {
+        (Some(a), Some(b)) => a + (b - a) * p,
+        (a, b) => a.or(b).unwrap_or(1.0),
+    }
 }
 
 /// What a weather type looks like, for the F10 weather type choices.
@@ -438,7 +467,7 @@ pub(crate) unsafe fn mission_types(base: usize) -> Vec<(usize, u32, String)> {
 /// base types and every season's), for the weathers from every season. A
 /// tropical storm stands in only for another, so none comes to a season that
 /// has none, unless `tropical_anywhere` (hurricanes on in every season). Never
-/// a hurricane: none is of the same look.
+/// a hurricane: none is of the same look. Nor the base type for drizzle ([`BLUE_DRIZZLE`]).
 ///
 /// # Safety
 /// As [`wet_level`].
@@ -450,7 +479,7 @@ pub(crate) unsafe fn types_like(base: usize, like: i32, tropical_anywhere: bool)
     let look = look_of_kind(kind);
     let missions: Vec<usize> = unsafe { mission_types(base) }.into_iter().map(|m| m.0).collect();
     (0..types.count)
-        .filter(|i| !missions.contains(i))
+        .filter(|i| !missions.contains(i) && *i != BLUE_DRIZZLE)
         .filter(|&i| {
             let k = unsafe { types.kind(i) };
             look_of_kind(k) == look && (tropical_anywhere || tropical(k) == tropical(kind))
@@ -709,10 +738,16 @@ unsafe fn status_line(site: &Site) -> String {
     let next = unsafe { get::<i32>(site.base + NEXT_TYPE_IDX) };
     let interp = sanitize_interp(unsafe { get::<f32>(site.base + INTERP) });
     let forced = unsafe { get::<i32>(site.base + site.force_type_idx) };
+    // Snow by its own name, with the weather's behind it, unless that stands there as the one held.
+    let shown = |idx: i32| match unsafe { crate::weather::snow_name(idx) } {
+        Some(snow) if forced < 0 => format!("{snow} ({})", name(idx)),
+        Some(snow) => snow.to_owned(),
+        None => name(idx),
+    };
     let mut line = if prev == next || next < 0 || interp >= 0.995 {
-        format!("Weather: {}", name(if interp >= 0.995 && next >= 0 { next } else { prev }))
+        format!("Weather: {}", shown(if interp >= 0.995 && next >= 0 { next } else { prev }))
     } else {
-        format!("Weather: {} -> {} {:.0}%", name(prev), name(next), interp * 100.0)
+        format!("Weather: {} -> {} {:.0}%", shown(prev), shown(next), interp * 100.0)
     };
     if forced >= 0 {
         line.push_str(&format!(" (held: {})", name(forced)));

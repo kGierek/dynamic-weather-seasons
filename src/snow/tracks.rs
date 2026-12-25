@@ -42,6 +42,7 @@ mod soles;
 use coats::Bared;
 use soles::{Print, Said, Sole};
 pub(super) use wet::Ground;
+pub(crate) use wet::{Passed, frame as dry_him};
 use wind::Swept;
 
 /// The place a vector of the game's says, for [`super::shed`].
@@ -1128,6 +1129,8 @@ impl Sheet {
                 return;
             }
         }
+        // Not two of them at once, even for a moment: the largest is 146 MB.
+        *sheet = None;
         let mut s = Sheet::new(mid, side, fade, stays(), now);
         told(&mut s);
         (s.looks.fill(u64::MAX), s.drawn.fill(now)).0; // all of it is drawn now
@@ -3142,6 +3145,12 @@ impl Tracks {
         if !self.on && self.now != 0 && now.saturating_sub(self.was_at) > 1500 {
             held(&TILE).tex = 0;
             self.old.add(std::mem::take(&mut self.now));
+        }
+        // What was left in the snow goes with its time here too: nothing else looks for that while none lies, and it
+        // would be kept (tens of MB) till the next snow.
+        if !self.on && now >= self.next_prune && let Some(s) = &self.shared {
+            self.next_prune = now + 60_000;
+            held(&s.lines).prune(now, stays());
         }
         self.old.done().into_iter().for_each(|tex| free(base, tex));
     }

@@ -491,6 +491,8 @@ struct SeasonPlan {
     rng: u64,
     seen_day: i32,
     seen_since: Option<Instant>,
+    /// A save was just loaded: its day counts as soon as the first of a session does.
+    loading: bool,
 }
 
 impl SeasonPlan {
@@ -506,6 +508,7 @@ impl SeasonPlan {
             rng: seed | 1,
             seen_day: i32::MIN,
             seen_since: None,
+            loading: false,
         }
     }
 
@@ -660,7 +663,7 @@ impl SeasonPlan {
         // this tick, behind the black screen.
         let settled = (slept && self.current >= 0)
             || self.seen_since.is_some_and(|t0| {
-                let wait = if self.current < 0 { FIRST_SEASON_SETTLE } else { SEASON_DAY_SETTLE };
+                let wait = if self.current < 0 || self.loading { FIRST_SEASON_SETTLE } else { SEASON_DAY_SETTLE };
                 now.saturating_duration_since(t0) >= wait
             });
         if !settled {
@@ -851,6 +854,12 @@ impl SeasonGate {
 
 /// A save was loaded: a new season, if so chosen.
 static DRAW_BY_LOAD: AtomicBool = AtomicBool::new(false);
+
+/// A save was loaded: its clock is on at the next update.
+static CLOCK_BY_LOAD: AtomicBool = AtomicBool::new(false);
+/// So long after that update the clock's jumps are the load's, no sleep: another save's day, and two seconds later the hour
+/// he gets up at in it. The game does not show the world before four or five seconds.
+const LOAD_TAKES: Duration = Duration::from_secs(10);
 
 /// [`SeasonGate::step`]'s reason for a choice made in F10.
 const GATE_CHOSEN: &str = "chosen in the menu";
@@ -1841,6 +1850,8 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     climate::on_load();
     STORY_RECHECK.store(true, Ordering::Release);
     DRAW_BY_LOAD.store(true, Ordering::Release);
+    CLOCK_BY_LOAD.store(true, Ordering::Release);
+    GROUND_BY_LOAD.store(true, Ordering::Release);
     crate::sky::on_load();
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
@@ -1950,7 +1961,8 @@ fn is_jump(a: (i32, i32, f32), b: (i32, i32, f32)) -> bool {
 /// On the title's thread, right after its dynamic weather update, with the tables loaded.
 unsafe fn log_weather_jumps(t: &At, stage: usize) {
     static LAST: Mutex<[Option<(i32, i32, f32)>; 2]> = Mutex::new([None, None]);
-    let Some(now) = (unsafe { crate::sky::blend_now(t.base) }) else { return };
+    let now = unsafe { if stage == 0 { crate::sky::blend_now(t.base) } else { on_screen(t) } };
+    let Some(now) = now else { return };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let was = last[stage].replace(now);
     let Some(was) = was else { return };
@@ -1981,11 +1993,139 @@ unsafe fn log_weather_jumps(t: &At, stage: usize) {
     }
 }
 
-/// The weather shown on the last tick, and on the one before it.
+/// The weather shown on the last tick, and on the one before it: what goes on from it is not seen to begin.
 static SHOWN: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
 static SHOWN_BEFORE: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+
+/// What is on screen, as two weathers and how far it is from the one to the other. The title's overtime weather comes in
+/// over its two current ones: after a sleep with a weather held, after a mission, or where a script wants it. It is from
+/// the nearer of the two to that one then.
+///
+/// # Safety
+/// On the title's thread, after its weather update.
+unsafe fn on_screen(t: &At) -> Option<(i32, i32, f32)> {
+    unsafe {
+        let now = crate::sky::blend_now(t.base)?;
+        let g = &t.w.globals;
+        let (over, lasts, left) = (get::<i32>(t.g(g.over_type_idx)), get::<f32>(t.g(g.over_dur_ms)), get::<f32>(t.g(g.over_rem_ms)));
+        let laid = if lasts > 0.0 && left.is_finite() { 1.0 - (left / lasts).clamp(0.0, 1.0) } else { 1.0 };
+        Some(if over < 0 { now } else { (climate::nearer(now), over, laid) })
+    }
+}
+
+/// Keeps [`SHOWN`].
+///
+/// # Safety
+/// As [`on_screen`].
+unsafe fn note_shown(t: &At) {
+    if let Some(now) = unsafe { on_screen(t) } {
+        let mut last = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        *SHOWN_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = last.replace(now);
+    }
+}
 /// Held on screen from a sleep's clock jump until he wakes (the sleep delay).
 static SLEEP_HOLD: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+
+/// A save was loaded, or another season or day was chosen in the menu, whose weather comes at once: the ground in the
+/// picture is looked at anew. (At the start one has been loaded.)
+static GROUND_BY_LOAD: AtomicBool = AtomicBool::new(true);
+static GROUND_BY_CHOICE: AtomicBool = AtomicBool::new(false);
+/// So long after its first update: the season and the weather on are the save's by then.
+const GROUND_LOAD: Duration = Duration::from_secs(2);
+
+/// What goes by on the game's clock, for the ground in the picture.
+#[derive(Default)]
+struct GroundClock {
+    /// At the last update: what it was, and how much rain was on.
+    at: Option<i64>,
+    rain: Option<f32>,
+    /// For how long it has stood (the frames' seconds).
+    stood: f32,
+    /// What it left out while he slept, and for how long it had not rained when he woke: that counts at the next update, when
+    /// the new day's weather and season are on.
+    slept: f32,
+    woke: Option<i64>,
+}
+
+impl GroundClock {
+    const NEW: Self = Self { at: None, rain: None, stood: 0.0, slept: 0.0, woke: None };
+    /// The clock's seconds that go by in one of the frames' by day, about, and after how many of those it stands.
+    const USUAL: f32 = 12.0;
+    const STANDS: f32 = 5.0;
+    /// More of its seconds than that at once were left out: he slept, or somebody set it. No more than two days count.
+    const LEFT_OUT: i64 = 300;
+    const MOST: i64 = 48 * 3600;
+
+    /// It is `now`, `sec` of the frames' seconds later. How many of its own that is, and whether it left them out.
+    fn goes_on(&mut self, now: i64, sec: f32, mission: bool) -> (f32, bool) {
+        let on = self.at.replace(now).map_or(0, |was| now - was);
+        self.stood = if on == 0 { self.stood + sec } else { 0.0 };
+        match on {
+            // As if it went on: it would rain on a dry road for good, where a mission or somebody stops it.
+            0 if self.stood > Self::STANDS => (sec * Self::USUAL, false),
+            _ if on.abs() <= Self::LEFT_OUT => (on.max(0) as f32, false),
+            // A mission sets it as it likes, and the ground could be seen to change.
+            _ if mission => (0.0, false),
+            // Set back, it is that time of the next day.
+            ..0 => (on.rem_euclid(24 * 3600) as f32, true),
+            _ => (on.min(Self::MOST) as f32, true),
+        }
+    }
+
+    /// The weather came at once in a mission: a new scene. Else it always goes over.
+    fn new_scene(&mut self, rain: f32, mission: bool) -> bool {
+        self.rain.replace(rain).is_some_and(|was| mission && (was - rain).abs() > 0.5)
+    }
+}
+
+/// Tells who has the ground in the picture ([`crate::snow::native::ground`]) of the time that went by and of the rain.
+/// `sleeps`: the clock has jumped over the night, but the evening's weather is still on. `woke`: that ends on this update.
+///
+/// # Safety
+/// On the title's thread, after its weather update, with the tables loaded and `clk` valid.
+unsafe fn ground_goes_on(t: &At, clk: &DateTime, sleeps: bool, woke: bool, mission: bool) {
+    /// When it is looked at anew.
+    static LOOK: Mutex<Option<Instant>> = Mutex::new(None);
+    static CLOCK: Mutex<GroundClock> = Mutex::new(GroundClock::NEW);
+    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let due = look.take_if(|at| Instant::now() >= *at).is_some() && !mission;
+    if GROUND_BY_LOAD.swap(false, Ordering::AcqRel) {
+        *look = Some(Instant::now() + GROUND_LOAD);
+        *clock = GroundClock::NEW;
+    } else if GROUND_BY_CHOICE.swap(false, Ordering::AcqRel) {
+        // Its weather is on now.
+        *look = Some(Instant::now());
+    }
+    unsafe {
+        let now = climate::game_sec(t, clk);
+        let on_screen = on_screen(t).unwrap_or((-1, -1, 0.0));
+        let rain = crate::sky::wet_of(t.base, on_screen).unwrap_or(0.0);
+        // The game's own time, which stands in its menu as the ground does.
+        let sec = Some(get::<f32>(t.g(t.w.globals.frame_dt))).filter(|s| s.is_finite()).unwrap_or(0.0).clamp(0.0, 0.25);
+        let (on, left_out) = clock.goes_on(now, sec, mission);
+        let mut passed = crate::snow::native::Passed { sec, rain, anew: due || clock.new_scene(rain, mission), mission, ..Default::default() };
+        let [wet_by, dry_by] = crate::settings::roads_by_weather();
+        if wet_by {
+            passed.hard = crate::sky::how_hard(t.base, on_screen);
+        }
+        if dry_by {
+            passed.dries = climate::how_dry(t, clk, on_screen);
+        }
+        let dry_for = climate::dry_for(now);
+        if sleeps || woke {
+            clock.slept += on;
+            // Of the night only the season knows that goes now.
+            clock.woke = dry_for.filter(|_| woke);
+        } else {
+            let slept = std::mem::take(&mut clock.slept);
+            passed.clock = on + slept;
+            passed.left_out = left_out || slept > 0.0;
+            passed.dry_for = dry_for.into_iter().chain(clock.woke.take()).min().map(|s| s as f32);
+        }
+        crate::snow::native::ground(passed);
+    }
+}
 
 extern "system" fn hook_update_dynamic() {
     let t = at();
@@ -2024,29 +2164,27 @@ extern "system" fn hook_update_dynamic() {
     if ready {
         unsafe { climate::remap_types(t) };
         // What was on screen the tick before: held over a sleep until he wakes.
-        if let Some(now) = unsafe { crate::sky::blend_now(t.base) } {
-            let mut last = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-            *SHOWN_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = last.replace(now);
-        }
+        unsafe { note_shown(t) };
         // And in what is shown, with them.
         unsafe { log_weather_jumps(t, 1) };
     }
+    // The rain fix goes by what is on screen: once a sleep's hold is on it, too.
     // SAFETY: on the title's thread, right after its dynamic weather update.
-    unsafe {
+    let rain = || unsafe {
         let clk = get::<DateTime>(t.g(t.w.globals.clock));
-        crate::rain::tick(clock_is_valid(&clk).then(|| climate::game_sec(t, &clk)));
-    }
+        crate::rain::tick(clock_is_valid(&clk).then(|| climate::game_sec(t, &clk)), climate::falls_as_snow(t, &clk));
+    };
     // The status line is
     // refreshed after `climate::tick` so preview/hurricane changes show immediately.
 
     unsafe {
         if !weather_tables_ready(t) {
-            return;
+            return rain();
         }
         let g = &t.w.globals;
         let clk = get::<DateTime>(t.g(g.clock));
         if !clock_is_valid(&clk) {
-            return;
+            return rain();
         }
 
         // Prime the runtime `DayPattern` map once tables are populated.
@@ -2080,13 +2218,19 @@ extern "system" fn hook_update_dynamic() {
         // In-game day counted from 06:00 without ever passing a 1969 date to `days_since_year`.
         // A sleep through the night: the clock jumped on this tick. The season then
         // changes the sleep delay later, behind the sleep screen.
-        let (slept, sleep_due, waking) = {
+        let (slept, sleep_due, waking, loading) = {
             static LAST: Mutex<Option<i64>> = Mutex::new(None);
             static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+            static LOADED: Mutex<Option<Instant>> = Mutex::new(None);
             let now_sec = i64::from(t.days_since_year(&clk, 1970)) * 86_400
                 + i64::from(clk.hour * 3600 + clk.minute * 60 + clk.second);
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            let slept = last.is_some_and(|l| slept_through_night(l, now_sec));
+            let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+            if CLOCK_BY_LOAD.swap(false, Ordering::AcqRel) {
+                *loaded = Some(now);
+            }
+            let loading = loaded.is_some_and(|at| now.saturating_duration_since(at) < LOAD_TAKES);
+            let slept = !loading && last.is_some_and(|l| slept_through_night(l, now_sec));
             if slept {
                 tracing::info!(
                     "weather: slept through the night: the clock jumped {:+} min to {:02}:{:02}",
@@ -2098,6 +2242,9 @@ extern "system" fn hook_update_dynamic() {
             *last = Some(now_sec);
             let mut due = DUE.lock().unwrap_or_else(|e| e.into_inner());
             let mut hold = SLEEP_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+            if loading {
+                (*due, *hold) = (None, None);
+            }
             if slept {
                 let ms = crate::settings::sleep_delay_ms();
                 *due = Some(Instant::now() + Duration::from_millis(u64::from(ms)));
@@ -2115,10 +2262,11 @@ extern "system" fn hook_update_dynamic() {
             if let Some((p, n, i)) = *hold
                 && p >= 0
             {
-                crate::sky::set_blend(t.base, p as usize, n.max(p) as usize, i);
+                crate::sky::set_blend(t.base, p as usize, if n < 0 { p } else { n } as usize, i);
             }
-            (slept, sleep_due, due.is_some())
+            (slept, sleep_due, due.is_some(), loading)
         };
+        rain();
         let weather_day = if matches!(mode, SeasonMode::Random { .. } | SeasonMode::Year { .. }) {
             let base_day = t.days_since_year(&clk, 1970);
             if clk.hour < SEASON_CHANGE_HOUR { base_day - 1 } else { base_day }
@@ -2162,6 +2310,7 @@ extern "system" fn hook_update_dynamic() {
                 if DRAW_BY_LOAD.swap(false, Ordering::AcqRel) && crate::settings::season_by_load() {
                     plan.forget();
                 }
+                plan.loading = loading;
                 let chooser = match bag {
                     SeasonBag::Florida => Chooser::Florida(rain_chance()),
                     // With an F10 rain chance, random follows it too; without, the bag.
@@ -2208,7 +2357,7 @@ extern "system" fn hook_update_dynamic() {
             SeasonMode::Year { year_days } => {
                 let start_doy = if starts[0] >= 0 { starts[0] } else { FALLBACK_YEAR_START_DOY };
                 florida_settle().lock().ok().map(|mut fs| {
-                    match fs.settled(weather_day, Instant::now(), slept) {
+                    match fs.settled(weather_day, Instant::now(), slept || loading) {
                         Some(day) => {
                             let doy = florida_doy(day, year_days, start_doy);
                             let r = rank_for_doy(&starts, doy);
@@ -2348,8 +2497,8 @@ extern "system" fn hook_update_dynamic() {
             }
 
             // Fix 7: Free-roam orphaned-lock / freeze watchdog.
-            // The preview (F10 option) is held on purpose; it lets itself go.
-            let has_lock = (force_type >= 0 && !climate::holds(force_type)) || frozen != 0;
+            // The preview (F10 option) is held on purpose; it lets itself go. What a trainer froze under it waits till then.
+            let has_lock = (force_type >= 0 || frozen != 0) && !climate::holds(force_type);
             let in_freeroam =
                 on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
             if has_lock && in_freeroam {
@@ -2436,13 +2585,15 @@ extern "system" fn hook_update_dynamic() {
             }
         }
 
+        // An atmosphere preset does not count: the title keeps one on all
+        // night, which kept the longer rain and the F10 weather off then.
+        let quiet = on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active;
+        ground_goes_on(t, &clk, waking, sleep_due, on_mission != 0);
         climate::tick(
             t,
             &climate::Now {
                 clk,
-                // An atmosphere preset does not count: the title keeps one on all
-                // night, which kept the longer rain and the F10 weather off then.
-                quiet: on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active,
+                quiet,
                 mission: on_mission != 0,
                 mission_weather: climate::mission_weather(t),
             },
@@ -2457,6 +2608,7 @@ extern "system" fn hook_update_dynamic() {
                     .map_or(0, |d| d.as_nanos() as u64);
                 let days = climate::shift_day(seed);
                 tracing::info!("weather: shuffle: the weather schedule moves {days} day(s) on");
+                GROUND_BY_CHOICE.store(true, Ordering::Release);
             }
             sync_season_on_game_thread(t, target_rank, why);
             climate::season_switched(why);
@@ -2472,11 +2624,18 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
+/// What falls in weather type `ty` where that is snow now ("heavy snow").
+///
+/// # Safety
+/// On the title's thread, after its weather update.
+pub(crate) unsafe fn snow_name(ty: i32) -> Option<&'static str> {
+    let t = AT.get()?;
+    unsafe { climate::snow_name(t, &get::<DateTime>(t.g(t.w.globals.clock)), ty) }
+}
+
 /// Why the mod is not running, for the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Problem {
-    /// VODKA's own weather fix is on.
-    Vodka,
     /// Another mod has changed these functions already.
     Taken,
     /// Not the build the table is for.
@@ -2484,44 +2643,95 @@ pub(crate) enum Problem {
     Failed,
 }
 
-/// `jmp [rip+0]`, followed by the address: how VODKA's own detours leave.
+/// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
+const JUMP_LEN: usize = JUMP.len() + 8;
+/// The weather update's place among the ten functions of [`install`].
+const UPDATE: usize = 6;
 
-/// Where to hook a function VODKA itself may have detoured: its own start, or,
-/// past VODKA's relay, the copy of its first instructions that VODKA's hook
-/// calls as the original. Ours then runs inside VODKA's: its rain fix reads the
-/// weather after us, as it does when the weather fix is built in.
+/// A function that the launchers' own loader has hooked. It begins with a jump to a relay nearby, which jumps on
+/// to the hook. Right behind the relay lie the function's first instructions and a jump back to the rest of it:
+/// what the hook calls as the original. They stay there for good.
+struct Hooked {
+    hook: usize,
+    first: usize,
+}
+
+impl Hooked {
+    /// None: `at` is not hooked, or not in just that way.
+    ///
+    /// # Safety
+    /// `at` is the function `f` in the mapped title.
+    unsafe fn find(at: usize, f: &Function) -> Option<Self> {
+        let bytes = |a: usize, n: usize| unsafe { core::slice::from_raw_parts(a as *const u8, n) };
+        if bytes(at, 1) != [0xE9] {
+            return None;
+        }
+        let relay = (at + 5).wrapping_add_signed(unsafe { get::<i32>(at + 1) } as isize);
+        let first = relay.wrapping_add(JUMP_LEN);
+        let back = first.wrapping_add(f.entry.len());
+        if !crate::loader::readable(relay, 2 * JUMP_LEN + f.entry.len()) {
+            return None;
+        }
+        // The same instructions, but a displacement reaches from there what it reached from here.
+        let mut entry = f.entry.to_vec();
+        for field in f.rip_relative.iter().map(|&d| d..d + 4) {
+            let here = i32::from_le_bytes(entry[field.clone()].try_into().ok()?);
+            entry[field].copy_from_slice(&here.wrapping_add(at.wrapping_sub(first) as i32).to_le_bytes());
+        }
+        let same = bytes(relay, JUMP.len()) == JUMP && bytes(first, entry.len()) == entry && bytes(back, JUMP.len()) == JUMP;
+        // SAFETY: read above.
+        unsafe { (same && get::<usize>(back + JUMP.len()) == at + entry.len()).then(|| Self { hook: get(relay + JUMP.len()), first }) }
+    }
+}
+
+/// Whose hook a function is, by where the jumps lead that it begins with.
 ///
 /// # Safety
-/// `at` is the function `f` in the mapped title.
-unsafe fn innermost(at: usize, f: &Function) -> Option<usize> {
-    let bytes = |a: usize, n: usize| unsafe { core::slice::from_raw_parts(a as *const u8, n) };
-    if bytes(at, f.entry.len()) == f.entry {
-        return Some(at);
+/// `at` can be read.
+unsafe fn leads_to(mut at: usize) -> usize {
+    // Into a relay, out of it, and past a jump that the hook itself may begin with.
+    for _ in 0..4 {
+        if !crate::loader::readable(at, JUMP.len()) {
+            break;
+        }
+        match unsafe { get::<[u8; 2]>(at) } {
+            [0xE9, _] => at = (at + 5).wrapping_add_signed(unsafe { get::<i32>(at + 1) } as isize),
+            [0xFF, 0x25] => {
+                let holds = (at + 6).wrapping_add_signed(unsafe { get::<i32>(at + 2) } as isize);
+                if !crate::loader::readable(holds, 8) {
+                    break;
+                }
+                at = unsafe { get(holds) };
+            }
+            _ => break,
+        }
     }
-    // Only for functions with nothing RIP-relative at the start: the copy is then
-    // the same bytes.
-    if !f.rip_relative.is_empty() || bytes(at, 1) != [0xE9] {
-        return None;
-    }
-    let rel = i32::from_le_bytes(bytes(at + 1, 4).try_into().ok()?);
-    let relay = (at + 5).wrapping_add_signed(rel as isize);
-    if !crate::loader::readable(relay, JUMP.len() + 8 + f.entry.len() + JUMP.len() + 8) || bytes(relay, 6) != JUMP {
-        return None;
-    }
-    let copy = relay + JUMP.len() + 8;
-    let back = copy + f.entry.len();
-    let to = usize::from_le_bytes(bytes(back + 6, 8).try_into().ok()?);
-    (bytes(copy, f.entry.len()) == f.entry && bytes(back, 6) == JUMP && to == at + f.entry.len()).then_some(copy)
+    at
 }
 
 /// Installs the weather and season code in the running title at `base`: every
 /// site is checked first, then all are switched on at once with the title's
 /// other threads stopped, so it is never half in.
 ///
+/// A launcher may have an older version of this fix in it, and have it on: then
+/// this one takes its place. MinHook's jumps go over the launcher's, whose hooks
+/// are never called again, and what ours call as the original are the first
+/// instructions as the launcher keeps them. Nothing of the title is without a
+/// hook in between, and when a step fails MinHook puts back what it found: the
+/// launcher's jumps.
+///
+/// The launcher's rain fix alone has a hook in the weather update, and stays:
+/// ours goes on those first instructions, so inside of it. It reads the weather
+/// after us, as it does when the weather fix is built in.
+///
+/// `file_of` gives the file name of the module that the code at an address is
+/// in; `launcher` is that of the program itself, where a launcher has its hooks.
+/// Any other hook is another mod's, but for that of a rain fix alone.
+///
 /// # Safety
 /// `base` is the mapped title; call once, on one of its threads.
-pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
+pub(crate) unsafe fn install(w: &Weather, base: usize, launcher: Option<&str>, file_of: &dyn Fn(usize) -> Option<String>) -> Result<(), Problem> {
     let patch = w.overtime_persist_patch;
     let detours: [(&str, Function, usize, &AtomicUsize); 10] = [
         ("clear_weather_persist", w.clear_weather_persist, hook_clear_weather_persist as *const () as usize, &ORIG_CLEAR_WEATHER_PERSIST),
@@ -2535,49 +2745,57 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
         ("weather_clock_save", w.weather_clock_save, hook_weather_clock_save as *const () as usize, &ORIG_WEATHER_CLOCK_SAVE),
         ("weather_clock_load", w.weather_clock_load, hook_weather_clock_load as *const () as usize, &ORIG_WEATHER_CLOCK_LOAD),
     ];
-    let mut places = [0usize; 10];
-    let (mut taken, mut other) = (0, 0);
-    for ((name, f, ..), place) in detours.iter().zip(&mut places) {
-        if !crate::loader::readable(base + f.rva, f.entry.len()) {
+    let places = detours.map(|(_, f, ..)| base + f.rva);
+    // The first instructions of those that the launcher has hooked.
+    let mut firsts = [None; 10];
+    let (mut taken, mut other, mut elsewhere) = (0, 0, false);
+    for (i, (((name, f, ..), &at), first)) in detours.iter().zip(&places).zip(&mut firsts).enumerate() {
+        if !crate::loader::readable(at, f.entry.len()) {
             return Err(Problem::OtherBuild);
         }
-        // Only the rain fix's hook is one to work beside.
-        let found = unsafe { innermost(base + f.rva, f) }.filter(|&at| at == base + f.rva || *name == "update_dynamic");
-        match found {
-            Some(at) => *place = at,
-            None => {
-                let jumps = unsafe { *((base + f.rva) as *const u8) } == 0xE9;
-                if jumps { taken += 1 } else { other += 1 }
-                tracing::warn!("install: {name} at title+{:#x} is {}", f.rva, if jumps { "hooked already" } else { "other code" });
-            }
+        let now = unsafe { core::slice::from_raw_parts(at as *const u8, f.entry.len()) };
+        if now == f.entry {
+            continue;
+        }
+        // A rain fix alone is one to work beside, wherever its hook is.
+        let (found, launchers) = (unsafe { Hooked::find(at, f) }, |h: &Hooked| file_of(h.hook).is_some_and(|file| launcher == Some(&file)));
+        elsewhere |= i == UPDATE && found.as_ref().is_some_and(|h| !launchers(h));
+        *first = found.filter(|h| i == UPDATE || launchers(h)).map(|h| h.first);
+        if first.is_none() {
+            let by = (now[0] == 0xE9).then(|| file_of(unsafe { leads_to(at) }));
+            if by.is_some() { taken += 1 } else { other += 1 }
+            let is = by.map_or("other code".to_owned(), |file| format!("hooked already, by {}", file.as_deref().unwrap_or("code of no file")));
+            tracing::warn!("install: {name} at title+{:#x} is {is}", f.rva);
         }
     }
     let site = base + patch.rva;
     let now = crate::loader::readable(site, patch.old.len())
         .then(|| unsafe { core::slice::from_raw_parts(site as *const u8, patch.old.len()) });
-    if now == Some(patch.new) {
-        taken += 1;
-    } else if now != Some(patch.old) {
+    // The launcher's is the same as ours.
+    let patched = now == Some(patch.new);
+    if !patched && now != Some(patch.old) {
         other += 1;
     }
     if other > 0 {
         return Err(Problem::OtherBuild);
     }
-    if taken > 0 {
-        // VODKA's launcher tells the game so when its switch is on.
-        let vodka = std::env::var("LARP_WEATHER_FIX").is_ok_and(|v| v.trim() == "1");
-        return Err(if vodka { Problem::Vodka } else { Problem::Taken });
+    let beside = !patched && firsts.iter().enumerate().all(|(i, first)| first.is_some() == (i == UPDATE));
+    if taken > 0 || elsewhere && !beside {
+        return Err(Problem::Taken);
     }
+    let over = !beside && firsts.iter().any(Option::is_some);
     // The hooks may run the moment they are on: what they use goes first.
     let _ = AT.set(At { w: *w, base, is_1021: true });
     crate::sky::install(w, base);
-    let beside = places[6] != base + w.update_dynamic.rva;
     crate::rain::install(w, base, crate::loader::image_size(base));
+    crate::rain::FOLLOWS.store(over, Ordering::Release);
     let mut made: Vec<usize> = Vec::new();
-    for ((name, _, hook, original), &place) in detours.iter().zip(&places) {
+    for (((name, _, hook, original), &at), first) in detours.iter().zip(&places).zip(firsts) {
+        let place = first.filter(|_| beside).unwrap_or(at);
         match unsafe { crate::loader::create(place, *hook) } {
             Ok(tramp) => {
-                original.store(tramp, Ordering::Release);
+                // Over the launcher's jump, MinHook's own way back leads into the launcher's hook.
+                original.store(first.filter(|_| over).unwrap_or(tramp), Ordering::Release);
                 made.push(place);
             }
             Err(e) => {
@@ -2587,7 +2805,7 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
             }
         }
     }
-    if let Err(e) = unsafe { crate::loader::patch(site, patch.old, patch.new) } {
+    if !patched && let Err(e) = unsafe { crate::loader::patch(site, patch.old, patch.new) } {
         tracing::error!("install: overtime patch: {e}; nothing was changed");
         unsafe { crate::loader::remove(&made) };
         return Err(Problem::Failed);
@@ -2595,16 +2813,70 @@ pub(crate) unsafe fn install(w: &Weather, base: usize) -> Result<(), Problem> {
     if let Err(e) = unsafe { crate::loader::enable(&made) } {
         tracing::error!("install: switching on: {e}; undone");
         // The hooks stay made (a thread may be in one) but off.
-        let _ = unsafe { crate::loader::patch(site, patch.new, patch.old) };
+        if !patched {
+            let _ = unsafe { crate::loader::patch(site, patch.new, patch.old) };
+        }
         return Err(Problem::Failed);
     }
-    tracing::info!("install: weather and seasons running{}", if beside { " behind the launcher's own hook" } else { "" });
+    let how = if over {
+        " in place of the launcher's own weather fix, which was on"
+    } else if beside {
+        " behind the launcher's own hook"
+    } else {
+        ""
+    };
+    tracing::info!("install: weather and seasons running{how}");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AtomicUsize, Chooser, Function, Ordering, SEASON_BAG, SeasonPlan, is_jump, parse_season_mode};
+
+    /// The clock as the ground in the picture has it: as it goes, with what it left out, and also where it stands.
+    #[test]
+    fn the_grounds_clock() {
+        use super::GroundClock;
+        const SEC: f32 = 1.0 / 60.0;
+        const DAY: i64 = 24 * 3600;
+        let mut c = GroundClock::NEW;
+        let mut at = 20_000 * DAY + 22 * 3600;
+        assert_eq!(c.goes_on(at, SEC, false), (0.0, false), "nobody knows what was before");
+        // At any pace every second of it counts, once: a day of 50%, 100% and 400%, and somebody who lets it run.
+        for pace in [60.0, 30.0, 7.5, 7200.0] {
+            let (from, mut own, mut sum) = (at, 0.0, 0.0);
+            for _ in 0..1200 {
+                own += pace * f64::from(SEC);
+                at = from + own as i64;
+                let (on, left_out) = c.goes_on(at, SEC, false);
+                assert!(!left_out);
+                sum += on;
+            }
+            assert_eq!(sum, (at - from) as f32, "{pace}");
+        }
+        // It leaves out some: on by hours, back to the morning, and years. Not for a mission.
+        for (jump, on) in [(301, 301), (8 * 3600, 8 * 3600), (-14 * 3600, 10 * 3600), (400 * DAY, 2 * DAY)] {
+            at += jump;
+            assert_eq!(c.goes_on(at, SEC, false), (on as f32, true), "{jump}");
+            at += jump;
+            assert_eq!(c.goes_on(at, SEC, true), (0.0, false), "{jump}");
+        }
+        // It is put right by a little.
+        for (off, on) in [(-300, 0.0), (300, 300.0), (-1, 0.0), (1, 1.0)] {
+            at += off;
+            assert_eq!(c.goes_on(at, SEC, false), (on, false), "{off}");
+        }
+        // It stands: after five seconds it counts as if it went, and as soon as it goes, as it does.
+        let sum: f32 = (0..60 * 15).map(|_| c.goes_on(at, SEC, true).0).sum();
+        assert!((sum - 10.0 * GroundClock::USUAL).abs() < 1.0, "{sum}");
+        assert_eq!((c.goes_on(at + 1, SEC, true), c.goes_on(at + 1, SEC, true)), ((1.0, false), (0.0, false)));
+        // In the game's menu no time goes by at all.
+        assert_eq!((0..9999).map(|_| c.goes_on(at + 1, 0.0, false).0).sum::<f32>(), 0.0);
+        // A mission's new scene; what fades is none, nor is what comes at once without one.
+        for (rain, mission, new) in [(0.0, true, false), (1.0, true, true), (1.0, true, false), (0.6, true, false), (0.2, true, false), (0.9, false, false), (0.0, true, true)] {
+            assert_eq!(c.new_scene(rain, mission), new, "{rain}");
+        }
+    }
 
     #[test]
     fn fades_are_not_jumps() {
@@ -2860,9 +3132,14 @@ mod tests {
         }
         plan.wanted(103, 3, c2, ms(50_000), Chooser::Bag(&SEASON_BAG), false);
         assert!(plan.wanted(103, 3, c2, ms(56_000), Chooser::Bag(&SEASON_BAG), false).1);
-        // An older save (well back in time) draws again.
-        plan.wanted(40, 3, 0, ms(60_000), Chooser::Bag(&SEASON_BAG), false);
-        assert!(plan.wanted(40, 3, 0, ms(66_000), Chooser::Bag(&SEASON_BAG), false).1);
+        // An older save (well back in time) draws again: while it loads, before the game shows the world.
+        for (day, loading, after) in [(40, false, 5000), (10, true, 1000)] {
+            plan.loading = loading;
+            let t = 60_000 + 20_000 * u64::from(loading);
+            plan.wanted(day, 3, 0, ms(t), Chooser::Bag(&SEASON_BAG), false);
+            assert!(!plan.wanted(day, 3, 0, ms(t + after - 10), Chooser::Bag(&SEASON_BAG), false).1);
+            assert!(plan.wanted(day, 3, 0, ms(t + after), Chooser::Bag(&SEASON_BAG), false).1);
+        }
     }
 
     /// The Florida seasons: more rain chance, more wet seasons; no season twice in a
@@ -3020,6 +3297,13 @@ mod tests {
         assert!(counts[5] > counts[1] && counts[0] > counts[2]);
     }
 
+    /// The ten functions, in the order of [`super::install`].
+    fn ten() -> [Function; 10] {
+        let w = &crate::hooks::WEATHER;
+        [w.clear_weather_persist, w.reset_weather_overrides, w.find_weather_in_season, w.handoff_to_dynamic, w.eval_offset_hours,
+            w.get_prev_day_pattern, w.update_dynamic, w.update_overtime, w.weather_clock_save, w.weather_clock_load]
+    }
+
     /// A stand-in for the mapped title: the sites' real first bytes, each
     /// followed by what undoes them and a return.
     struct Title(usize);
@@ -3064,6 +3348,55 @@ mod tests {
             let f: extern "system" fn() = unsafe { std::mem::transmute(self.0 + crate::hooks::WEATHER.update_dynamic.rva) };
             f();
         }
+        /// Calls them as the title does, all but the one that reads from where it is told to.
+        fn call(&self) {
+            for (i, f) in ten().iter().enumerate().filter(|(i, _)| *i != 5) {
+                let at = self.0 + f.rva;
+                unsafe {
+                    if i == 4 {
+                        std::mem::transmute::<usize, extern "win64" fn(f32, usize)>(at)(0.0, 0);
+                    } else {
+                        std::mem::transmute::<usize, extern "system" fn(usize, usize, usize)>(at)(0, 0, 0);
+                    }
+                }
+            }
+        }
+        /// What is at the places that are changed, the patch's last.
+        fn sites(&self) -> Vec<Vec<u8>> {
+            let patch = crate::hooks::WEATHER.overtime_persist_patch;
+            ten().iter().map(|f| self.bytes(f.rva, 16)).chain([self.bytes(patch.rva, patch.old.len())]).collect()
+        }
+        /// The originals do what they did, the moved RIP-relative loads included.
+        fn originals_work(&self) {
+            let g = &crate::hooks::WEATHER.globals;
+            self.put(g.weather_sets_ptr, &0x1234_5678_9ABCusize.to_le_bytes());
+            let arg = 7u32;
+            let prev: extern "win64" fn(*const u32) -> usize =
+                unsafe { std::mem::transmute(super::ORIG_GET_PREV_DAY_PATTERN.load(Ordering::Acquire)) };
+            assert_eq!(prev(&arg), 0x1234_5678_9ABC);
+            self.put(g.force_type_idx, &41u32.to_le_bytes());
+            let clear: extern "win64" fn() -> u32 =
+                unsafe { std::mem::transmute(super::ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire)) };
+            assert_eq!(clear(), 41);
+        }
+        /// Runs `what` while other threads keep calling the functions.
+        fn while_it_runs<T>(&self, what: impl FnOnce() -> T) -> T {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        while !stop.load(Ordering::Acquire) {
+                            self.call();
+                        }
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let done = what();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stop.store(true, Ordering::Release);
+                done
+            })
+        }
         /// Hooks the weather update as VODKA's loader does, with a page nearby.
         fn vodka_rain_fix(&self) {
             let f = crate::hooks::WEATHER.update_dynamic;
@@ -3095,7 +3428,63 @@ mod tests {
         }
     }
 
-    /// Installs while other threads keep running the weather update, then
+    const LAUNCHER: Option<&str> = Some("launcher.exe");
+
+    fn launchers(_: usize) -> Option<String> {
+        LAUNCHER.map(str::to_owned)
+    }
+
+    /// The launcher's weather fix, as its loader puts it in: for each of its hooks a jump to a page nearby, which holds
+    /// the relay, the first instructions and the jump back. The hooks are in that page here as well: each counts its
+    /// calls and goes on to the original.
+    struct Launcher(usize);
+
+    impl Launcher {
+        const SLOT: usize = 48;
+        const HOOKS: usize = 0x800;
+        /// Where in the title the calls are counted.
+        const CALLS: usize = 0x0A10_0000;
+
+        fn new(title: &Title, of: &[usize]) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            let page = (1..0x1000)
+                .map(|k| unsafe { VirtualAlloc((title.0 - k * 0x1_0000) as *const _, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize)
+                .find(|&at| at != 0)
+                .unwrap();
+            // From the end of an instruction or a field to where it aims.
+            let far = |to: usize, from: usize| i32::try_from(to as i64 - from as i64).unwrap().to_le_bytes();
+            let put = |at: usize, code: &[u8]| unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+            for &i in of {
+                let f = ten()[i];
+                let (at, relay, hook) = (title.0 + f.rva, page + i * Self::SLOT, page + Self::HOOKS + i * 32);
+                let first = relay + 14;
+                // lock inc qword [its count]; jmp [the first instructions]
+                let count = far(title.0 + Self::CALLS + i * 8, hook + 8);
+                put(hook, &[&[0xF0, 0x48, 0xFF, 0x05], &count[..], &super::JUMP, &first.to_le_bytes()].concat());
+                let mut entry = f.entry.to_vec();
+                for &d in f.rip_relative {
+                    let aimed = (at + d + 4).wrapping_add_signed(i32::from_le_bytes(entry[d..d + 4].try_into().unwrap()) as isize);
+                    entry[d..d + 4].copy_from_slice(&far(aimed, first + d + 4));
+                }
+                put(relay, &[&super::JUMP[..], &hook.to_le_bytes(), &entry, &super::JUMP, &(at + entry.len()).to_le_bytes()].concat());
+                put(at, &[&[0xE9], &far(relay, at + 5)[..], &[0xCC; 4][..entry.len() - 5]].concat());
+            }
+            let patch = crate::hooks::WEATHER.overtime_persist_patch;
+            title.put(patch.rva, patch.new);
+            Self(page)
+        }
+        fn bytes(&self) -> Vec<u8> {
+            unsafe { std::slice::from_raw_parts(self.0 as *const u8, 0x1000) }.to_vec()
+        }
+        fn file_of(&self, at: usize) -> Option<String> {
+            (self.0..self.0 + 0x1000).contains(&at).then(|| launchers(at)).flatten()
+        }
+        fn calls(&self, title: &Title) -> Vec<usize> {
+            title.bytes(Self::CALLS, 80).chunks(8).map(|n| usize::from_le_bytes(n.try_into().unwrap())).collect()
+        }
+    }
+
+    /// Installs while other threads keep running the functions, then
     /// calls everything through the hooks.
     fn goes_in(beside: bool) {
         let w = &crate::hooks::WEATHER;
@@ -3103,49 +3492,60 @@ mod tests {
         if beside {
             title.vodka_rain_fix();
         }
-        // What get_prev_day_pattern's moved load must still read.
-        let aimed = w.globals.weather_sets_ptr;
-        title.put(aimed, &0x1234_5678_9ABCusize.to_le_bytes());
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    while !stop.load(Ordering::Acquire) {
-                        title.update();
-                    }
-                });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let done = unsafe { super::install(w, title.0) };
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            stop.store(true, Ordering::Release);
-            assert_eq!(done, Ok(()));
-        });
+        // Its rain fix alone can be in any file.
+        let of = |at: usize| if beside { None } else { launchers(at) };
+        assert_eq!(title.while_it_runs(|| unsafe { super::install(w, title.0, LAUNCHER, &of) }), Ok(()));
         assert_eq!(title.bytes(w.overtime_persist_patch.rva, 3), w.overtime_persist_patch.new);
-        for f in [w.clear_weather_persist, w.reset_weather_overrides, w.find_weather_in_season, w.handoff_to_dynamic,
-            w.eval_offset_hours, w.get_prev_day_pattern, w.update_dynamic, w.update_overtime, w.weather_clock_save, w.weather_clock_load]
-        {
+        for f in ten() {
             assert_eq!(title.bytes(f.rva, 1), [0xE9], "{:#x}", f.rva);
         }
-        // The originals still do what they did, the moved RIP-relative loads included.
-        let arg = 7u32;
-        let prev: extern "system" fn(*const u32) -> usize =
-            unsafe { std::mem::transmute(super::ORIG_GET_PREV_DAY_PATTERN.load(Ordering::Acquire)) };
-        assert_eq!(prev(&arg), 0x1234_5678_9ABC);
-        title.put(w.globals.force_type_idx, &41u32.to_le_bytes());
-        let clear: extern "system" fn() -> u32 =
-            unsafe { std::mem::transmute(super::ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire)) };
-        assert_eq!(clear(), 41);
+        title.originals_work();
         let (calls, saw) = (VODKA_CALLS.load(Ordering::Acquire), VODKA_SAW.load(Ordering::Acquire));
         for _ in 0..10 {
             title.update();
         }
         assert_eq!(VODKA_CALLS.load(Ordering::Acquire) - calls, if beside { 10 } else { 0 }, "VODKA's rain fix keeps running");
         assert_eq!(VODKA_SAW.load(Ordering::Acquire) - saw, if beside { 10 } else { 0 });
-        // A second fix finds them taken and changes nothing.
-        let before = title.bytes(w.update_overtime.rva, 16);
-        assert_eq!(unsafe { super::install(w, title.0) }, Err(super::Problem::Taken));
-        assert_eq!(title.bytes(w.update_overtime.rva, 16), before);
+        is_not_taken_for_the_launchers(&title);
+    }
+
+    /// A second one of this mod finds them taken and changes nothing: by how they are hooked, wherever the hooks are.
+    fn is_not_taken_for_the_launchers(title: &Title) {
+        let before = title.sites();
+        assert_eq!(unsafe { super::install(&crate::hooks::WEATHER, title.0, LAUNCHER, &launchers) }, Err(super::Problem::Taken));
+        assert_eq!(title.sites(), before);
+    }
+
+    /// With the launcher's fix on, or one that has only some of its hooks.
+    fn takes_over(of: &[usize]) {
+        let title = Title::new();
+        let launcher = Launcher::new(&title, of);
+        let page = launcher.bytes();
+        let done = title.while_it_runs(|| unsafe { super::install(&crate::hooks::WEATHER, title.0, LAUNCHER, &|at| launcher.file_of(at)) });
+        assert_eq!(done, Ok(()));
+        // Its hooks were called, and none is any more: each function leads to ours.
+        let calls = launcher.calls(&title);
+        assert!(of.iter().all(|&i| i == 5 || calls[i] > 0), "{calls:?}");
+        title.call();
+        assert_eq!(launcher.calls(&title), calls);
+        let ours = [
+            super::hook_clear_weather_persist as *const () as usize,
+            super::hook_reset_weather_overrides as *const () as usize,
+            super::hook_find_weather_in_season as *const () as usize,
+            super::hook_handoff_to_dynamic as *const () as usize,
+            super::hook_eval_offset_hours as *const () as usize,
+            super::hook_get_prev_day_pattern as *const () as usize,
+            super::hook_update_dynamic as *const () as usize,
+            super::hook_update_overtime as *const () as usize,
+            super::hook_weather_clock_save as *const () as usize,
+            super::hook_weather_clock_load as *const () as usize,
+        ];
+        assert_eq!(ten().map(|f| unsafe { super::leads_to(title.0 + f.rva) }), ours);
+        // What the launcher keeps is as it was: ours goes through it.
+        assert!(launcher.bytes() == page);
+        title.originals_work();
+        assert_eq!(launcher.calls(&title), calls);
+        is_not_taken_for_the_launchers(&title);
     }
 
     // Each needs a process of its own (one title per process): run by name.
@@ -3162,20 +3562,78 @@ mod tests {
     }
 
     #[test]
-    fn another_build_or_fix_is_left_alone() {
+    #[ignore]
+    fn takes_the_place_of_the_launchers_fix() {
+        takes_over(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    #[ignore]
+    fn takes_the_place_of_a_smaller_one() {
+        takes_over(&[0, 5, 6]);
+    }
+
+    /// The launcher's fix is on as before, whole, when ours cannot go in.
+    #[test]
+    #[ignore]
+    fn a_failure_in_the_middle_leaves_the_launchers_fix_on() {
         let w = &crate::hooks::WEATHER;
         let title = Title::new();
+        let launcher = Launcher::new(&title, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        // MinHook makes no second hook in one place, and this one is among the last.
+        unsafe { crate::loader::create(title.0 + w.weather_clock_save.rva, vodka_hook as *const () as usize) }.unwrap();
+        let (before, page) = (title.sites(), launcher.bytes());
+        let done = title.while_it_runs(|| unsafe { super::install(w, title.0, LAUNCHER, &|at| launcher.file_of(at)) });
+        assert_eq!(done, Err(super::Problem::Failed));
+        assert!(title.sites() == before && launcher.bytes() == page);
+        let calls = launcher.calls(&title);
+        title.call();
+        assert_eq!(launcher.calls(&title), calls.iter().enumerate().map(|(i, n)| n + usize::from(i != 5)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn another_build_or_fix_is_left_alone() {
+        let w = &crate::hooks::WEATHER;
+        let refused = |title: &Title, launcher: Option<&str>, file_of: &dyn Fn(usize) -> Option<String>, why: super::Problem| {
+            let before = title.sites();
+            assert_eq!(unsafe { super::install(w, title.0, launcher, file_of) }, Err(why));
+            assert_eq!(title.sites(), before);
+        };
+        let title = Title::new();
         title.put(w.handoff_to_dynamic.rva, &[0x90; 7]);
-        assert_eq!(unsafe { super::install(w, title.0) }, Err(super::Problem::OtherBuild));
+        refused(&title, LAUNCHER, &launchers, super::Problem::OtherBuild);
         let title = Title::new();
         title.vodka_rain_fix();
         title.put(w.update_overtime.rva, &[0xE9, 0, 0, 0, 0]);
-        assert_eq!(unsafe { super::install(w, title.0) }, Err(super::Problem::Taken));
+        refused(&title, LAUNCHER, &launchers, super::Problem::Taken);
         // An update hook of another shape than VODKA's: not guessed at.
         let title = Title::new();
         title.put(w.update_dynamic.rva, &[0xE9, 0, 1, 0, 0]);
-        assert_eq!(unsafe { super::install(w, title.0) }, Err(super::Problem::Taken));
-        assert_eq!(title.bytes(w.overtime_persist_patch.rva, 3), w.overtime_persist_patch.old);
+        refused(&title, LAUNCHER, &launchers, super::Problem::Taken);
+
+        // The launcher's own, but one of its hooks is in another file or in none, or nobody knows which is the launcher's.
+        let title = Title::new();
+        let launcher = Launcher::new(&title, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        for one in [super::UPDATE, 9].map(|i| launcher.0 + Launcher::HOOKS + i * 32) {
+            refused(&title, LAUNCHER, &|at| if at == one { Some("other.asi".to_owned()) } else { launcher.file_of(at) }, super::Problem::Taken);
+            refused(&title, LAUNCHER, &|at| launcher.file_of(at).filter(|_| at != one), super::Problem::Taken);
+        }
+        refused(&title, None, &|at| launcher.file_of(at), super::Problem::Taken);
+        // One byte of one of them is not as the loader has it: the way to the relay, the relay, an instruction, how far a
+        // load reaches, the way back.
+        let relay = launcher.0 + 5 * Launcher::SLOT;
+        for other in [title.0 + w.get_prev_day_pattern.rva + 1, relay, relay + 14, relay + 14 + 5, relay + 14 + 9, relay + 14 + 9 + 6] {
+            let flip = || unsafe { *(other as *mut u8) ^= 1 };
+            flip();
+            refused(&title, LAUNCHER, &|at| launcher.file_of(at), super::Problem::Taken);
+            flip();
+        }
+        // Another mod has one of them, through MinHook as well.
+        let at = title.0 + w.update_overtime.rva;
+        title.put(w.update_overtime.rva, w.update_overtime.entry);
+        unsafe { crate::loader::create(at, vodka_hook as *const () as usize).and_then(|_| crate::loader::enable(&[at])) }.unwrap();
+        assert_eq!(unsafe { super::leads_to(at) }, vodka_hook as *const () as usize);
+        refused(&title, LAUNCHER, &launchers, super::Problem::Taken);
         assert!(super::AT.get().is_none());
     }
 }

@@ -22,7 +22,8 @@
 //! sooner, more of them come: so as many are in the air as before ([`Place::more`]).
 //!
 //! The menu can have all rain fall a little faster or slower than the game has it ([`QUICK`]). For the drops near the
-//! camera, too, more or fewer come then, and as many are in the air as ever.
+//! camera, too, more or fewer come then, and as many are in the air as ever. The same goes for our snow, which has a
+//! choice of its own ([`SNOW_QUICK`]).
 //!
 //! They need more room than the game's list of particles has, which the hardest rain fills by itself. So
 //! that is longer while no snow falls ([`super::flakes`] sees to it). But in a longer one there is room for
@@ -35,8 +36,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use super::super::builder::fnv1a;
 use super::blood::RAINS;
 use super::drops::{RECORD, Record};
-use super::flakes::{DEPTH, DEPTH_COPY, HERE, KIND_LEN, KINDS, LIKE_OURS, LONGEST, MOST_ALL, Mem, NEAR_COPY, OWN_ROOM, RISE_COPY, RVA_KINDS, RVA_KINDS_COUNT, RVA_RAINS, RVA_ROOM, Words, come, keep_ours, listed_for};
-use super::{rd_all, seen};
+use super::flakes::{BEYOND, DEPTH, DEPTH_COPY, HERE, KIND_LEN, KINDS, LIKE_OURS, LONGEST, MOST_ALL, Mem, NEAR_COPY, OWN_ROOM, RISE_COPY, RVA_KINDS, RVA_KINDS_COUNT, RVA_RAINS, RVA_ROOM, Words, come, keep_ours, listed_for};
+use super::{SNOW_RECORD, rd_all, seen};
 
 /// How far off it rains with each choice in the menu after the game's own (m), and what part of the rain
 /// comes in each box then: there are as many of them as the place of the choice.
@@ -48,6 +49,11 @@ const PARTS: [f32; 3] = [0.35, 0.3, 0.25];
 const NEARER: f32 = 2.0;
 /// How fast rain falls with each choice in the menu, against the game.
 const QUICK: [f32; 10] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
+/// How fast our snow falls with each choice in the menu, against what its kind has ([`super::kinds`]). That is near the
+/// game's own numbers, but much for flakes: 4.5 to 10 m/s, where real ones have 1 to 2.
+const SNOW_QUICK: [f32; 12] = [0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+/// The kinds that fall as our snow: near the camera, and in the boxes beyond.
+const SNOWS: [usize; 1 + BEYOND.len()] = [SNOW_RECORD, BEYOND[0].0, BEYOND[1].0, BEYOND[2].0];
 /// The kinds that fall there, by their place in the table and their name, the first in the deepest box:
 /// "blizzard2_ground", "blizzard_ground" and "ground_blizzard_drop". Those are made the largest of all that
 /// nothing asks for (6.5, 5.5 and 3.8 cm wide), and the larger they are, the farther off they can still be drawn
@@ -124,11 +130,14 @@ struct Told {
     part: AtomicU32,
     /// How many times as fast as the game's own those of each fall (the bits).
     fast: [AtomicU32; FREE.len()],
-    /// How fast all rain is to fall against the game (the bits), and which kind of it fell last near the camera. Its
-    /// numbers for that in the frame: what the game had there, and what was put in.
+    /// How fast all rain is to fall against the game (the bits), and which kind of it fell last near the camera.
     quick: AtomicU32,
     near: AtomicU32,
-    falls: [[AtomicU32; 2]; 3],
+    /// How fast our snow is to fall (the bits); 1 while there is none.
+    snow: AtomicU32,
+    /// The numbers for that in the frame, of the rain near the camera and of [`SNOWS`]: what the game had there, and
+    /// what was put in.
+    falls: [[[AtomicU32; 2]; 3]; 1 + SNOWS.len()],
     /// How much of the game's own rain has room, for the log (the bits).
     held: AtomicU32,
     /// Where the function for the highest thing is. 0: it is not known.
@@ -148,7 +157,8 @@ impl Told {
             fast: [const { AtomicU32::new(1.0f32.to_bits()) }; FREE.len()],
             quick: AtomicU32::new(1.0f32.to_bits()),
             near: AtomicU32::new(KINDS),
-            falls: [const { [const { AtomicU32::new(0) }; 2] }; 3],
+            snow: AtomicU32::new(1.0f32.to_bits()),
+            falls: [const { [const { [const { AtomicU32::new(0) }; 2] }; 3] }; 1 + SNOWS.len()],
             held: AtomicU32::new(1.0f32.to_bits()),
             highest: AtomicUsize::new(0),
             records: [const { AtomicUsize::new(0) }; FREE.len()],
@@ -242,8 +252,10 @@ fn highest(base: usize, [x, y, x_to, y_to]: [f32; 4]) -> Option<f32> {
 
 fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     let ours = told.records.each_ref().map(|r| r.load(Ordering::Acquire));
-    let (on, quick) = (told.on.load(Ordering::Acquire), f32::from_bits(told.quick.load(Ordering::Acquire)));
-    if !on && quick == 1.0 && ours == [0; FREE.len()] {
+    let on = told.on.load(Ordering::Acquire);
+    let [quick, snow] = [&told.quick, &told.snow].map(|v| f32::from_bits(v.load(Ordering::Acquire)));
+    let all_own = !on && quick == 1.0 && snow == 1.0;
+    if all_own && ours == [0; FREE.len()] {
         return None;
     }
     let (table, frame) = (table(base, m)?, m.ptr(base + RVA_FRAME)?);
@@ -251,16 +263,24 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     if let Some(kind) = rains.and_then(|at| m.word(at)).filter(|kind| *kind < KINDS) {
         told.near.store(kind, Ordering::Release);
     }
-    let near = told.near.load(Ordering::Acquire);
-    if quick != 1.0 && near < KINDS {
-        for (o, [own, put]) in FALLS.step_by(4).zip(&told.falls) {
-            let at = frame + near as usize * FRAME_LEN + o;
-            // The game puts its own there in each frame. Should it not, that is not taken as many times again.
-            let is = m.word(at).map(|is| if is == put.load(Ordering::Acquire) { own.load(Ordering::Acquire) } else { is })?;
-            let to = (f32::from_bits(is) * quick).to_bits();
+    let near = told.near.load(Ordering::Acquire) as usize;
+    // How many times as fast as the game has it a kind falls.
+    let times = |kind: usize| if kind == near { quick } else if SNOWS.contains(&kind) { snow } else { 1.0 };
+    for (kind, falls) in [near].into_iter().chain(SNOWS).zip(&told.falls) {
+        if times(kind) == 1.0 || kind >= KINDS as usize {
+            continue;
+        }
+        let at = |i: usize| frame + kind * FRAME_LEN + FALLS.start + i * 4;
+        let is = [m.word(at(0))?, m.word(at(1))?, m.word(at(2))?];
+        // The game puts its own there in each frame, all three. Should it not, they are not taken as many times again. One
+        // alone can be by chance what was put in for another before: a light snow's 6 m/s are a blizzard's at 60%.
+        let still = is.iter().zip(falls).all(|(is, [_, put])| *is == put.load(Ordering::Acquire));
+        for (i, [own, put]) in falls.iter().enumerate() {
+            let is = if still { own.load(Ordering::Acquire) } else { is[i] };
+            let to = (f32::from_bits(is) * times(kind)).to_bits();
             own.store(is, Ordering::Release);
             put.store(to, Ordering::Release);
-            (m.write)(at, to);
+            (m.write)(at(i), to);
         }
     }
     // They fall as the rain does, only faster, to the last one: a drop lies along its way.
@@ -272,7 +292,7 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
             FREE.iter().zip(fast).for_each(|((kind, _), fast)| _ = (m.write)(frame + kind * FRAME_LEN + o, (is * fast).to_bits()));
         }
     }
-    if !on && quick == 1.0 {
+    if all_own {
         return None;
     }
     let mut list = [0; MOST_ALL as usize];
@@ -282,13 +302,14 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     }
     // In this order they get their places: the game's own first.
     list.sort_by_key(|at| ours.contains(at));
-    let longer = m.word(base + RVA_ROOM)? > OWN_ROOM;
+    // Longer for the rain farther off. With snow it is as long as that needs, and nothing is held.
+    let longer = on && m.word(base + RVA_ROOM)? > OWN_ROOM;
     let place = |kind: usize| Place::of(base, frame + kind * FRAME_LEN, m);
     let two = |at: usize| Some(between(m.float(at)?, m.float(at + 4)?));
     let speed = |kind: usize| two(frame + kind * FRAME_LEN + FALLS.start);
     // What there is of the rain, for the farther ones: how much comes, how long a drop is there at the most, and how
-    // high what it lands on is.
-    let (mut room, mut rain, mut life, mut ground) = (OWN_ROOM as f32, 0.0, 0.0, None);
+    // high what it lands on is. And that for all of our snow.
+    let (mut room, mut rain, mut life, mut ground, mut below) = (OWN_ROOM as f32, 0.0, 0.0, None, None);
     for (at, instead) in list.iter_mut().zip(&told.instead) {
         let record = *at;
         let (part, hard) = (m.float(record + PART)?, m.float(record + HARD)?);
@@ -301,7 +322,7 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
             let to = if on && rain > 0.0 && comes > 0.0 {
                 let ground = match ground {
                     Some(ground) => ground,
-                    None => *ground.insert(place(near as usize)?.ground(highest)),
+                    None => *ground.insert(place(near)?.ground(highest)),
                 };
                 rain * f32::from_bits(told.part.load(Ordering::Acquire)) * fast[i] / NEARER * place(kind)?.more(ground, life, speed(kind)?, NEARER) / comes
             } else {
@@ -309,17 +330,28 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
             };
             if to.is_finite() { to } else { 0.0 }
         } else {
-            let quicker = quick != 1.0 && kind == near as usize && !about;
+            let times = if about { 1.0 } else { times(kind) };
+            let quicker = times != 1.0;
             let (mut has, mut more) = (1.0, 1.0);
             if comes > 0.0 && (longer || quicker) {
                 let fills = if about {
                     SPLASH
                 } else {
                     let (is, life) = (place(kind)?, two(entry + LIVES)?);
-                    let on = is.ground(highest);
-                    if kind == near as usize {
+                    let on = if SNOWS.contains(&kind) {
+                        // Asked for once, about the camera: beyond it would be a large area.
+                        if below.is_none() {
+                            below = Some(place(SNOWS[0])?.ground(highest));
+                        }
+                        below?
+                    } else {
+                        is.ground(highest)
+                    };
+                    if kind == near {
                         ground = Some(on);
-                        more = if quicker { is.more(on, life, speed(kind)?, quick) } else { 1.0 };
+                    }
+                    if quicker {
+                        more = is.more(on, life, speed(kind)?, times);
                     }
                     more * is.lasts(on, life, speed(kind)?, SPLASH)
                 };
@@ -450,6 +482,12 @@ impl Showers {
     /// How fast all rain is to fall, by the choice in the menu; at each look.
     pub(super) fn quick(&self, choice: u8) {
         self.told.quick.store(QUICK[usize::from(choice).min(QUICK.len() - 1)].to_bits(), Ordering::Release);
+    }
+
+    /// How fast our snow is to fall, by the choice in the menu; None: none of it falls any more.
+    pub(super) fn snow(&self, choice: Option<u8>) {
+        let to = choice.map_or(1.0, |choice| SNOW_QUICK[usize::from(choice).min(SNOW_QUICK.len() - 1)]);
+        self.told.snow.store(to.to_bits(), Ordering::Release);
     }
 
     /// At each look while no snow of ours falls, after that of the rain near the camera (`near`); `choice` and how well
@@ -1105,6 +1143,103 @@ mod tests {
             s.quick(QUICK.iter().position(|q| *q == 1.0).unwrap() as u8);
             assert_eq!(w.frame(100.0, RAIN, true), plain.frame(100.0, RAIN, true));
             assert_eq!(falls(&w, STORM), falls(&plain, STORM));
+        }
+    }
+
+    /// With another speed in the menu our snow falls so many times as fast and goes as far with the wind, however often a
+    /// frame has what was put in. Fewer flakes come then, so that as many are in the air. The rain's speed is not for it,
+    /// and hail of the game's own falls as ever.
+    #[test]
+    fn snow_can_fall_slower() {
+        let menu = &CHOICES[crate::settings::SNOW_QUICK];
+        assert_eq!(menu.choices.to_vec(), SNOW_QUICK.map(|q| format!("{:.0}%", q * 100.0)).iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!((SNOW_QUICK[usize::from(menu.default)], SNOWS[0], SNOW_QUICK.last()), (0.5, HAIL, Some(&1.0)));
+        let falls = |w: &World| FALLS.step_by(4).map(|o| w.float(FRAME + HAIL * FRAME_LEN + o)).collect::<Vec<_>>();
+        for (choice, eyes) in (0..SNOW_QUICK.len() as u8).flat_map(|choice| [4.7f32, 60.0, 400.0].map(|z| (choice, z))) {
+            let (w, plain, q) = (World::new(LONG), World::new(LONG), SNOW_QUICK[usize::from(choice)]);
+            for w in [&w, &plain] {
+                w.hail.set(Some(1.0));
+                w.eyes.set([100.0, -50.0, eyes]);
+                w.highest.set(Some(3.0));
+            }
+            let s = showers(&w);
+            s.quick(0);
+            s.snow(Some(choice));
+            for t in 0..3 {
+                let snows = |w: &World| w.frame(100.0, Asks(STORM as i32, 0.0, 0.5, 0.0, false), true).into_iter().find(|r| r.0 == HAIL as u32).unwrap().1 as f32;
+                let (is, was) = (snows(&w), snows(&plain));
+                assert!(falls(&w).iter().zip(falls(&plain)).all(|(a, b)| (a - b * q).abs() <= b.abs() * 1.0e-5), "{choice} {eyes} {t}");
+                let there = |w: &World| {
+                    let speed = falls(w);
+                    w.run(|m, _| Place::of(AT, FRAME + HAIL * FRAME_LEN, m)).unwrap().lasts(3.0f32.min(eyes - STANDS), 4.5, between(speed[0], speed[1]), 0.0)
+                };
+                assert!((is * there(&w) / (was * there(&plain)) - 1.0).abs() < 0.03 && is <= was && is >= was * q - 1.0, "{choice} {eyes} {t}: {is} for {was}");
+                // High up none of them lands in its time: as many come as ever.
+                assert!(eyes < 300.0 || is == was, "{choice} {t}");
+                let own = falls(&w);
+                w.run(|m, _| put_in(AT, w.told, &|_| None, m));
+                assert_eq!(falls(&w), own, "{choice} {eyes}");
+            }
+            s.snow(None);
+            assert_eq!(w.frame(100.0, Asks(STORM as i32, 0.0, 0.5, 0.0, false), true), plain.frame(100.0, Asks(STORM as i32, 0.0, 0.5, 0.0, false), true));
+            assert_eq!(falls(&w), falls(&plain));
+        }
+    }
+
+    /// After another kind of snow, or of the rain, each falls as fast as it should: also where one of its numbers is by
+    /// chance what was put in for the one before it.
+    #[test]
+    fn what_falls_after_another_is_as_fast_as_ever() {
+        let falls = |w: &World, kind: usize| FALLS.step_by(4).map(|o| w.float(FRAME + kind * FRAME_LEN + o)).collect::<Vec<_>>();
+        let right = |w: &World, kind: usize, own: &[f32], q: f32| falls(w, kind).iter().zip(own).all(|(is, own)| (is - own * q).abs() < 0.01);
+        let kinds: Vec<_> = (1..=6).filter_map(|kind| super::super::kinds::of(kind, 0).fall).collect();
+        assert!(kinds.len() == 6 && kinds.contains(&[4.5, 6.0]));
+        for (choice, q) in SNOW_QUICK.into_iter().enumerate() {
+            for (from, to) in kinds.iter().flat_map(|from| kinds.iter().map(move |to| (from, to))) {
+                let (w, plain) = (World::new(LONG), World::new(LONG));
+                let s = showers(&w);
+                s.quick(5);
+                s.snow(Some(choice as u8));
+                for (kind, w) in [(from, &w), (to, &w), (to, &plain)] {
+                    w.hail.set(Some(1.0));
+                    (0..2).for_each(|i| w.put(KEYS + (HAIL * KIND_LEN + SPEED) * 0x10 + 0x10 + i * 4, kind[i]));
+                    (0..3).for_each(|_| _ = w.frame(16.0, Asks(STORM as i32, 0.0, 0.5, 0.0, false), true));
+                }
+                assert!(right(&w, HAIL, &falls(&plain, HAIL), q), "{q}: {from:?} {to:?}: {:?}", falls(&w, HAIL));
+            }
+        }
+        for (choice, q) in QUICK.into_iter().enumerate() {
+            for (from, to) in RAINING.into_iter().flat_map(|from| RAINING.map(|to| (from, to))) {
+                for third in [0.0, 0.5, 1.0] {
+                    let (w, plain) = (World::new(LONG), World::new(LONG));
+                    showers(&w).quick(choice as u8);
+                    for (kind, w) in [(from, &w), (to, &w), (to, &plain)] {
+                        (0..3).for_each(|_| _ = w.frame(16.0, Asks(kind as i32, 0.5, third, 1.0, false), true));
+                    }
+                    assert!(right(&w, to, &falls(&plain, to), q), "{q} {third}: {from} {to}: {:?}", falls(&w, to));
+                }
+            }
+        }
+    }
+
+    /// The list is as long as the snow needs, and none of it is held to what the game's own has room for: not with the
+    /// rain's speed either, that all have who left it as it is (0.9.1 took most of a blizzard away).
+    #[test]
+    fn snow_is_never_held() {
+        for (rain, snow) in [(1u8, None), (1, Some(0u8)), (1, Some(4)), (5, Some(4)), (5, Some(11))] {
+            let (w, plain) = (World::new(0x4_0000), World::new(0x4_0000));
+            for w in [&w, &plain] {
+                w.hail.set(Some(1.0));
+                w.put(KEYS + (HAIL * KIND_LEN + RATE) * 0x10 + 0x10, 1.75 * 30.0);
+            }
+            let s = showers(&w);
+            s.quick(rain);
+            s.snow(snow);
+            for t in 0..3 {
+                let [is, was] = [&w, &plain].map(|w| w.frame(100.0, Asks(STORM as i32, 0.0, 0.5, 0.0, false), true).into_iter().find(|r| r.0 == HAIL as u32).unwrap().1);
+                let q = snow.map_or(1.0, |s| SNOW_QUICK[usize::from(s)]);
+                assert!(is <= was && is as f32 >= was as f32 * q && (q < 1.0 || is == was), "{rain} {snow:?} {t}: {is} for {was}");
+            }
         }
     }
 

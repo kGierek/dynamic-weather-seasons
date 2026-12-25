@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{BASE, OURS, rd, ticks, wr};
+use super::{BASE, OURS, rd, rd_all, ticks, wr};
 use crate::vh::Api;
 
 /// How thick it is by the menu (%; the first is off).
@@ -208,9 +208,13 @@ pub(super) fn effect_by(base: usize, id: u32) -> Option<usize> {
 /// The effect a handle stands for, if it is ours.
 fn effect_of(base: usize, handle: i32) -> Option<usize> {
     let many = rd::<u32>(base + RVA_STARTED[0]).filter(|&n| n <= 4096)? as usize;
-    let list = ptr(base + RVA_STARTED[1])?;
-    let id = (0..many).find_map(|i| {
-        let [_, by, is, id] = rd::<[u64; 4]>(ptr(list + i * 0x20 + 0x18)?)?;
+    // All places in one read: the game waits for the script meanwhile.
+    let mut list = vec![[0u64; 4]; many];
+    if !rd_all(ptr(base + RVA_STARTED[1])?, &mut list) {
+        return None;
+    }
+    let id = list.iter().map(|place| place[3] as usize).filter(|&there| there > 0x10000).find_map(|there| {
+        let [_, by, is, id] = rd::<[u64; 4]>(there)?;
         (by == BY_SCRIPT && is == i64::from(handle) as u64).then_some(id as u32)
     })?;
     let effect = effect_by(base, id)?;
@@ -219,16 +223,16 @@ fn effect_of(base: usize, handle: i32) -> Option<usize> {
 
 /// The spray is the game's for the water of a water cannon. Ours is to leave no wet marks.
 /// From the script, right after the start and each time it is looked whether it is still there.
-fn no_marks(base: usize, handle: i32) -> bool {
-    let Some(at) = effect_of(base, handle).map(|e| e + NO_MARKS.0) else { return false };
+fn no_marks(effect: usize) -> bool {
+    let at = effect + NO_MARKS.0;
     let Some(was) = rd::<u8>(at) else { return false };
     was & NO_MARKS.1 != 0 || wr::<u8>(at, was | NO_MARKS.1)
 }
 
 /// Nor is anything wet from it, as long as ours run: the rule is that of all of them. Which it is,
 /// if it was told so now.
-fn no_water(base: usize, handle: i32) -> Option<usize> {
-    let rule = rd::<usize>(effect_of(base, handle)?)?;
+fn no_water(effect: usize) -> Option<usize> {
+    let rule = rd::<usize>(effect)?;
     let [soaks, how] = rd::<[u8; 2]>(rule + SOAKS)?;
     (soaks == 1 && how <= 12 && wr::<u8>(rule + SOAKS, 0)).then_some(rule)
 }
@@ -393,9 +397,9 @@ impl Shed {
             n.ask(SET_PLACE, &[r.handle, at[0], at[1], turn[0], turn[1]]);
             r.at = c.at;
             if look {
-                let base = BASE.load(Ordering::Acquire);
-                no_marks(base, r.handle as i32);
-                self.dry = no_water(base, r.handle as i32).or(self.dry);
+                let effect = effect_of(BASE.load(Ordering::Acquire), r.handle as i32);
+                effect.map(no_marks);
+                self.dry = effect.and_then(no_water).or(self.dry);
             }
             r.strong += (c.strong - r.strong).clamp(-EASES * passed, EASES * passed);
             r.tell(n, thick, c.scale);
@@ -420,9 +424,9 @@ impl Shed {
         // It comes little by little, too.
         let mut r = Runs { entity: c.entity, id: c.id, spot: c.spot, handle: handle as u64, strong: 0.0, told: [f32::NAN; 3], owner: here, at: c.at };
         r.tell(n, thick, scale);
-        let base = BASE.load(Ordering::Acquire);
-        let clean = no_marks(base, handle);
-        self.dry = no_water(base, handle).or(self.dry);
+        let effect = effect_of(BASE.load(Ordering::Acquire), handle);
+        let clean = effect.is_some_and(no_marks);
+        self.dry = effect.and_then(no_water).or(self.dry);
         self.failed = 0;
         self.runs.push(r);
         if !std::mem::replace(&mut self.said, true) {
@@ -546,6 +550,34 @@ mod tests {
 
     fn cloud(id: u32, strong: f32) -> Cloud {
         Cloud { entity: 5, id, spot: 0, at: [1.5, -2.0, 3.0], turn: 0.5, scale: 0.5, strong }
+    }
+
+    /// Ours is found by its handle among all that the game's scripts have started, and nobody else's is taken for it.
+    #[test]
+    fn a_handle_leads_to_its_effect() {
+        use super::super::there;
+        let (base, list, things, numbers, pool, rules) = (0x1_4000_0000usize, 0x2000_0000usize, 0x2010_0000usize, 0x2020_0000usize, 0x2030_0000usize, 0x2040_0000usize);
+        there(base + RVA_STARTED[0], 8u32);
+        there(base + RVA_STARTED[1], list);
+        there(base + RVA_NUMBERS, numbers);
+        there(base + RVA_POOL, pool);
+        there(rules + RULE_NAME, SPRAY as u32);
+        there(rules + 0x1000 + RULE_NAME, 0xE785_1995u32);
+        (0..8).for_each(|i| there(list + i * 0x20, [0x1_FFFFu64, 0, 0, 0]));
+        // Where, who started it, its handle, its place in the pool, the number there now and the one it had, its rule.
+        let all = [(1, 0xC7, 101, 3, 7u16, 7u64, 0), (2, BY_SCRIPT, 102, 4, 7, 7, 0x1000), (5, BY_SCRIPT, 103, 5, 9, 9, 0), (6, BY_SCRIPT, 104, 6, 9, 8, 0)];
+        for (i, by, handle, place, now, had, rule) in all {
+            let of = [0x1_FFFFu64, by, handle];
+            there(list + i * 0x20, [of[0], of[1], of[2], (things + i * 0x40) as u64]);
+            there(things + i * 0x40, [of[0], of[1], of[2], 1 << 32 | had << 16 | place as u64]);
+            there(numbers + place * 2, now);
+            there(pool + place * EFFECT_SIZE, rules + rule);
+        }
+        // Not a script's, another effect, ours, and one whose place has another by now.
+        assert_eq!([101, 102, 103, 104, 105].map(|handle| effect_of(base, handle)), [None, None, Some(pool + 5 * EFFECT_SIZE), None, None]);
+        // The list goes on where the game has let go of it.
+        there(list + 5 * 0x20 + 0x18, 0u64);
+        assert_eq!(effect_of(base, 103), None);
     }
 
     #[test]

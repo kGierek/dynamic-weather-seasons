@@ -4,8 +4,9 @@
 //! What it should be like is in two tables, [`NATURAL`] and [`EVENTFUL`]: how much of the time
 //! each family of weathers has, by the time of year and the hour. The menu's choices change
 //! these shares ([`Odds::new`]); when the weather goes on, and where to, follows from them
-//! ([`Odds::leave`], [`Chain::next`]). Nothing here knows the title: reading a season's types
-//! and putting the weather on screen is `climate`'s part.
+//! ([`Odds::leave`], [`Chain::next`]). The eventful weather goes in rounds instead, from a clear
+//! sky to one thing and back ([`Chain::goes_round`]): its table says what that is. Nothing here
+//! knows the title: reading a season's types and putting the weather on screen is `climate`'s part.
 
 use std::ops::Range;
 
@@ -108,59 +109,132 @@ const NATURAL: [Table; 4] = [
         [8, 7, 8, 8, 12, 14, 14, 10],
         [6, 5, 5, 5, 10, 17, 15, 9],
         [5, 4, 3, 3, 6, 15, 13, 7],
-        [4, 2, 1, 1, 5, 26, 21, 9],
+        [2, 1, 1, 1, 3, 16, 13, 5],
         [2, 6, 12, 4, 0, 0, 0, 1],
         [2, 2, 2, 2, 3, 3, 2, 2],
     ],
 ];
 
-/// A clear sky is rare and short, and there is more of all the rest at every hour.
+/// A clear sky is rare and short, and there is more of all the rest at every hour. But it is no wetter than the
+/// other: a rain comes about once a day, or it would seem to rain all the time.
 const EVENTFUL: [Table; 4] = [
     [
         [12, 9, 7, 11, 13, 13, 12, 12],
         [14, 11, 9, 14, 17, 17, 15, 14],
-        [17, 15, 14, 21, 25, 24, 21, 18],
-        [16, 15, 14, 14, 14, 15, 16, 16],
-        [10, 10, 10, 9, 9, 9, 10, 10],
-        [8, 8, 8, 7, 7, 7, 7, 8],
-        [3, 3, 2, 2, 3, 4, 4, 3],
+        [20, 18, 17, 24, 28, 27, 24, 21],
+        [19, 18, 17, 17, 17, 18, 19, 19],
+        [8, 8, 8, 7, 7, 7, 8, 8],
+        [5, 5, 5, 4, 4, 4, 4, 5],
+        [1, 1, 1, 1, 1, 2, 2, 1],
         [11, 22, 32, 10, 3, 3, 6, 8],
         [8, 7, 6, 12, 12, 11, 9, 8],
     ],
     [
         [11, 9, 8, 11, 10, 9, 10, 11],
         [14, 12, 10, 16, 16, 14, 14, 14],
-        [18, 17, 16, 23, 26, 21, 19, 18],
-        [16, 15, 13, 13, 14, 15, 15, 16],
-        [12, 10, 9, 8, 9, 13, 13, 12],
-        [8, 7, 7, 7, 8, 10, 11, 9],
-        [4, 3, 3, 3, 5, 9, 8, 6],
+        [21, 20, 19, 26, 29, 24, 22, 21],
+        [19, 18, 16, 16, 17, 18, 18, 19],
+        [9, 8, 7, 6, 7, 10, 10, 9],
+        [5, 4, 4, 4, 5, 6, 7, 5],
+        [2, 1, 1, 1, 2, 4, 3, 2],
         [8, 17, 26, 8, 2, 2, 2, 5],
         [8, 7, 7, 12, 13, 12, 9, 8],
     ],
     [
         [12, 11, 10, 11, 8, 6, 8, 12],
         [15, 14, 14, 18, 16, 12, 13, 14],
-        [20, 20, 18, 26, 29, 21, 18, 18],
-        [15, 13, 12, 12, 14, 15, 14, 14],
-        [11, 10, 9, 9, 10, 16, 15, 13],
-        [8, 7, 6, 6, 7, 11, 13, 10],
-        [5, 4, 3, 4, 7, 15, 15, 9],
+        [23, 23, 21, 29, 32, 24, 21, 21],
+        [18, 16, 15, 15, 17, 18, 17, 17],
+        [8, 8, 7, 7, 8, 12, 11, 10],
+        [5, 4, 4, 4, 4, 7, 8, 6],
+        [2, 2, 1, 2, 3, 6, 6, 4],
         [7, 14, 21, 7, 1, 1, 1, 4],
         [7, 6, 6, 9, 9, 7, 6, 6],
     ],
     [
         [11, 11, 9, 10, 6, 4, 6, 11],
         [15, 15, 14, 18, 14, 9, 11, 14],
-        [21, 21, 18, 28, 29, 18, 17, 18],
-        [14, 12, 12, 12, 15, 14, 13, 14],
-        [11, 10, 9, 8, 11, 17, 15, 13],
-        [9, 8, 6, 6, 8, 14, 15, 11],
-        [7, 5, 3, 4, 9, 23, 21, 11],
+        [24, 24, 21, 31, 32, 21, 20, 21],
+        [17, 15, 15, 15, 18, 17, 16, 17],
+        [8, 8, 7, 6, 8, 13, 11, 10],
+        [5, 5, 4, 4, 5, 8, 9, 7],
+        [3, 2, 1, 2, 4, 9, 8, 4],
         [5, 12, 20, 6, 1, 1, 1, 4],
         [5, 5, 5, 8, 7, 5, 4, 5],
     ],
 ];
+
+/// For a shower, a rain and a storm: how often a rain gets that bad and no worse, against the share of each, and how
+/// long it stays so then (hours, more or less). And each step up to that and back down.
+const WORST: [f32; 3] = [1.0, 1.3, 1.8];
+const AT_WORST: [f32; 3] = [1.0, 1.2, 1.0];
+const ON_THE_WAY: f32 = 0.3;
+
+/// How long what a clear sky goes to is on in a round, in minutes of play: from, to and how often. That is from when it is
+/// half there until it is half gone. So one rain is over soon and another one lasts for half an hour.
+type Lasts = [(f32, f32, f32)];
+/// Drizzle and rain; showers and heavy rain, which are brief; a storm; fog and wind.
+const STEADY: &Lasts = &[(4.0, 7.0, 0.25), (8.0, 15.0, 0.45), (16.0, 30.0, 0.25), (30.0, 40.0, 0.05)];
+const SHOWERS: &Lasts = &[(3.0, 8.0, 0.8), (8.0, 15.0, 0.2)];
+const DOWNPOURS: &Lasts = &[(4.0, 12.0, 0.8), (12.0, 20.0, 0.2)];
+const STORMS: &Lasts = &[(5.0, 15.0, 0.8), (15.0, 25.0, 0.2)];
+const DRY_ONES: &Lasts = &[(5.0, 15.0, 0.8), (15.0, 30.0, 0.2)];
+/// So many of these an hour on the title's clock takes, about, with the day as long as it has it.
+const HOUR_TAKES: f32 = 5.7;
+/// How often a rain goes over into another one, and how often at the most, one after the other; how long each of these is,
+/// against one by itself; and how long it rains at the most in all (minutes).
+const RAINS_ON: f32 = 1.0 / 3.0;
+const RAINS_ON_MOST: u8 = 2;
+const RAINS_ON_FOR: f32 = 0.6;
+const RAINS_AT_MOST: f32 = 40.0;
+/// Which one a shower, a rain and a storm go over into then. (Of its own kind another weather, where there is one.)
+const RAINS_ON_AS: [[f32; 3]; 3] = [[0.15, 0.6, 0.25], [0.35, 0.4, 0.25], [0.35, 0.55, 0.1]];
+
+/// The length that `roll` (0.0 to 1.0) draws (minutes).
+fn drawn(lasts: &Lasts, roll: f32) -> f32 {
+    let mut left = roll;
+    for &(from, to, often) in lasts {
+        if left < often {
+            return from + (to - from) * left / often;
+        }
+        left -= often;
+    }
+    lasts.last().map_or(0.0, |l| l.1)
+}
+
+/// How much the sun helps to dry the ground by day in the weather type of that name, from 0.0 to 1.0. What the menu calls Sunny
+/// has the most, then Clear and High pressure, then Scattered clouds and Clouds; any other weather has none of it. (Storm
+/// clouds that build up are scattered ones in the menu.)
+pub(super) fn sun_dries(name: &str) -> f32 {
+    let name = name.strip_prefix("am_").unwrap_or(name);
+    const BY_NAME: [(f32, &[&str]); 3] = [(1.0, &["sunny", "extrasunny"]), (0.75, &["clear", "highpressure"]), (0.5, &["scattered", "convection", "cloud"])];
+    BY_NAME.iter().find(|by| by.1.iter().any(|n| name.starts_with(n))).map_or(0.0, |by| by.0)
+}
+
+/// Whether the weather type of that name is a brief rain.
+pub(super) fn is_brief(name: &str) -> bool {
+    let name = name.strip_prefix("am_").unwrap_or(name);
+    ["shower", "heavy"].iter().any(|n| name.starts_with(n))
+}
+
+/// How long each of [`ALL`] is on in a round, once it is fully there: the least and the most (hours). What a clear sky goes
+/// to lasts as [`Lasts`] has it: this says how often each comes ([`Odds::event`]).
+const STAYS: [[f32; 2]; N] = [
+    [1.0, 2.5], // clear
+    [1.0, 2.0],
+    [1.0, 2.0],
+    [1.0, 2.0],  // overcast
+    [0.75, 1.5], // showers
+    [1.0, 2.5],
+    [0.75, 1.75], // storm
+    [1.0, 2.0],
+    [1.0, 2.0],
+];
+/// In a round: how often it gets overcast before the rain that comes out of many clouds, how much less a rain or a
+/// storm is what it goes to than the table has it, and how soon each comes after the clear sky (hours).
+const OVERCAST_FIRST: f32 = 0.7;
+const WET_LESS: f32 = 0.6;
+const COMES_AFTER: [f32; 2] = [1.0, 3.5];
 
 /// Which of a style's tables season `rank` goes by.
 const TIME_OF_YEAR: [usize; 8] = [0, 0, 1, 1, 2, 3, 3, 1];
@@ -219,15 +293,15 @@ const WINDY: f32 = 8.0;
 const WINDIER: f32 = 1.25;
 
 impl Season {
-    /// The title has `ty` on from `from` to `to` (0 to 1) on one of the days.
-    pub(super) fn add(&mut self, family: Family, ty: i32, from: f32, to: f32) {
+    /// The title has `ty` on from `from` to `to` (0 to 1) on one of the days, which counts for `weight`.
+    pub(super) fn add(&mut self, family: Family, ty: i32, from: f32, to: f32, weight: f32) {
         let at = self.0.iter().position(|t| t.1 == ty).unwrap_or_else(|| {
             self.0.push((family, ty, [0.0; 8]));
             self.0.len() - 1
         });
         for (k, part) in self.0[at].2.iter_mut().enumerate() {
             let (a, b) = (k as f32 / 8.0, (k + 1) as f32 / 8.0);
-            *part += (to.min(b) - from.max(a)).max(0.0);
+            *part += (to.min(b) - from.max(a)).max(0.0) * weight;
         }
     }
 
@@ -303,17 +377,31 @@ pub(super) struct Odds {
     set: [bool; N],
     /// How many times longer each wet weather lasts.
     wet_length: f32,
+    /// The menu has a share for rain or storms: then these last as long as that takes ([`Chain::rain_goes_on`]).
+    wet_set: bool,
     /// After rain mostly no new one for so many hours (winter in the Florida overhaul).
     pause: Option<i64>,
+    /// It goes in rounds ([`Chain::goes_round`]). Not with shares that the menu wants: these take what they take.
+    rounds: bool,
+    /// How often it gets overcast there on the way.
+    overcast_first: f32,
 }
 
 impl Odds {
-    /// For season `rank`, which `has` weather for these families.
-    pub(super) fn new(style: FlowStyle, rank: usize, menu: Types, wet_length: f32, has: [bool; N]) -> Self {
-        let table = match style {
+    /// For season `rank`, which `has` weather for these families. With those of `every` season it rains as much as ever
+    /// in this one, but as badly as where it rains most.
+    pub(super) fn new(style: FlowStyle, rank: usize, menu: Types, wet_length: f32, has: [bool; N], every: bool) -> Self {
+        let tables = match style {
             FlowStyle::Natural => &NATURAL,
             FlowStyle::Eventful => &EVENTFUL,
-        }[TIME_OF_YEAR[rank & 7]];
+        };
+        let table = tables[TIME_OF_YEAR[rank & 7]];
+        let sum = |of: &[u8]| of.iter().map(|&v| f32::from(v)).sum::<f32>();
+        let bad: [f32; N] = std::array::from_fn(|f| if wet(f) { sum(&tables[3][f]) } else { 0.0 });
+        let part = |f: usize, k: usize| match (every && wet(f)).then(|| bad[f] / bad.iter().sum::<f32>()) {
+            Some(of) => (Shower as usize..=Storm as usize).map(|w| f32::from(table[w][k])).sum::<f32>() * of,
+            None => f32::from(table[f][k]),
+        };
         // The menu's share of rain where it applies; else the dry seasons' rain is scaled.
         let rain = menu.rain.filter(|_| !menu.rain_wet_season || wet_season(rank));
         let dry_rain = menu.dry_rain.filter(|_| rain.is_none() && menu.florida && !wet_season(rank)).unwrap_or(100);
@@ -325,8 +413,8 @@ impl Odds {
         };
         let mut shares = [[0.0; N]; 24];
         for (hour, row) in shares.iter_mut().enumerate() {
-            for (f, of) in table.iter().enumerate() {
-                let [a, b] = [of[hour / 3], of[(hour / 3 + 1) % 8]].map(f32::from);
+            for f in 0..N {
+                let [a, b] = [part(f, hour / 3), part(f, (hour / 3 + 1) % 8)];
                 let part = (a + (b - a) * (hour % 3) as f32 / 3.0) * scale(f);
                 let to = if has[f] { Some(f) } else { NEAREST[f].iter().map(|&n| n as usize).find(|&n| has[n]) };
                 if let Some(to) = to {
@@ -348,9 +436,14 @@ impl Odds {
         }
         if style == FlowStyle::Eventful {
             links.iter_mut().filter(|l| l.0 == Clear as usize).for_each(|l| l.2 *= 3.0);
+            links.iter_mut().filter(|l| wet(l.1)).for_each(|l| l.2 *= 1.25);
         }
         let florida_winter = style == FlowStyle::Natural && menu.florida && rank < 2 && rain.is_none() && dry_rain > 0;
-        Self { style, shares, there, links, set, wet_length, pause: florida_winter.then(|| 48 * 100 / i64::from(dry_rain)) }
+        let wet_set = menu.storms.is_some() || rain.is_some();
+        let rounds = style == FlowStyle::Eventful && wanted.iter().all(|w| w.1.is_none());
+        let overcast_first = OVERCAST_FIRST * if menu.less_clouds { 0.5 } else { 1.0 };
+        let pause = florida_winter.then(|| 48 * 100 / i64::from(dry_rain));
+        Self { style, shares, there, links, set, wet_length, wet_set, pause, rounds, overcast_first }
     }
 
     /// The shares at `hour`, none quite 0.
@@ -418,6 +511,31 @@ impl Odds {
         }
     }
 
+    /// Whether it goes in rounds.
+    pub(super) fn rounds(&self) -> bool {
+        self.rounds
+    }
+
+    /// What a round goes to from a clear sky: a rain, a storm, fog or wind, each as often as its time takes. Where it
+    /// never rains, the greyest sky there is, too. `hours`: when fog or wind would be there, and when a rain. Not `but`,
+    /// if there is another. `roll`: 0.0 to 1.0.
+    fn event(&self, hours: [f32; 2], but: Option<usize>, roll: f32) -> usize {
+        let there = |&f: &usize| self.there[f];
+        let mut some: Vec<usize> = (Shower as usize..N).filter(there).collect();
+        if !some.iter().any(|&f| wet(f)) {
+            some.extend((0..=Overcast as usize).rev().find(there));
+        }
+        if some.len() > 1 {
+            some.retain(|&f| Some(f) != but);
+        }
+        let of = |f: usize| {
+            let takes = (STAYS[f][0] + STAYS[f][1]) / 2.0 + (CHANGE[0] + CHANGE[1]) as f32 / 2.0 / HOUR as f32;
+            self.at(hours[usize::from(wet(f))])[f] / takes * if wet(f) { WET_LESS } else { 1.0 }
+        };
+        let mut x = roll * some.iter().map(|&f| of(f)).sum::<f32>();
+        some.iter().copied().find(|&f| { x -= of(f); x <= 0.0 }).or(some.last().copied()).unwrap_or(0)
+    }
+
     /// A family for second `at` by chance alone. `roll`: 0.0 to 1.0.
     pub(super) fn draw(&self, at: i64, roll: f32) -> Family {
         let shares = self.at(hour_of(at));
@@ -473,8 +591,10 @@ const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 /// How often it is seen whether the weather goes on (in-game seconds, as all here).
 const LOOK: i64 = 10 * MINUTE;
-/// How long a change takes: the least where the weather is on its way to something, and the most.
+/// How long a change takes: the least where the weather is on its way to something, and the most. To a rain and away from
+/// it in a round, the most.
 const CHANGE: [i64; 2] = [30 * MINUTE, 60 * MINUTE];
+const RAIN_CHANGES: i64 = 40 * MINUTE;
 /// Before that nothing new begins.
 const SETTLE: i64 = 20 * MINUTE;
 /// A change and settling, in hours: what a weather lasts at the least.
@@ -484,6 +604,53 @@ const CATCH_UP: i64 = 48 * HOUR;
 
 fn hour_of(at: i64) -> f32 {
     at.rem_euclid(24 * HOUR) as f32 / HOUR as f32
+}
+
+/// How long the day and the night last in the menu, against the usual. The rounds go by the minutes somebody plays: a
+/// [`Chain`] has its own hours, which are the clock's at the usual pace. By the clock a rain would last half an hour with
+/// a day of 400%, and with one of 50% two minutes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Pace {
+    day: f64,
+    night: f64,
+}
+
+impl Pace {
+    /// The clock's own.
+    pub(super) const CLOCK: Self = Self { day: 1.0, night: 1.0 };
+    /// From when to when it is day (seconds).
+    const LIGHT: [f64; 2] = [6.0 * HOUR as f64, 20.0 * HOUR as f64];
+    const WHOLE: f64 = 24.0 * HOUR as f64;
+
+    pub(super) fn new((day, night): (f32, f32)) -> Self {
+        Self { day: f64::from(day.clamp(0.1, 100.0)), night: f64::from(night.clamp(0.1, 100.0)) }
+    }
+
+    /// A whole day.
+    fn whole(self) -> f64 {
+        let light = Self::LIGHT[1] - Self::LIGHT[0];
+        light * self.day + (Self::WHOLE - light) * self.night
+    }
+
+    /// The chain's second at the clock's.
+    fn of(self, clock: i64) -> i64 {
+        let (days, s) = (clock.div_euclid(24 * HOUR), clock.rem_euclid(24 * HOUR) as f64);
+        let light = (s.min(Self::LIGHT[1]) - Self::LIGHT[0]).max(0.0);
+        (days as f64 * self.whole() + light * self.day + (s - light) * self.night).round() as i64
+    }
+
+    /// The clock's second at the chain's.
+    fn clock(self, own: i64) -> i64 {
+        let days = (own as f64 / self.whole()).floor();
+        let s = own as f64 - days * self.whole();
+        let [dawn, dusk] = [Self::LIGHT[0] * self.night, Self::LIGHT[0] * self.night + (Self::LIGHT[1] - Self::LIGHT[0]) * self.day];
+        let s = match s {
+            _ if s < dawn => s / self.night,
+            _ if s < dusk => Self::LIGHT[0] + (s - dawn) / self.day,
+            _ => Self::LIGHT[1] + (s - dusk) / self.night,
+        };
+        days as i64 * 24 * HOUR + s.round() as i64
+    }
 }
 
 /// A change that begins.
@@ -500,6 +667,8 @@ pub(super) struct Change {
 /// Where the weather is on the map.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Chain {
+    /// All its times are its own, which go by this. It is told the clock's, and tells the clock's.
+    pace: Pace,
     /// The last change, over after `start + len`.
     from: Family,
     to: Family,
@@ -512,6 +681,17 @@ pub(super) struct Chain {
     event: bool,
     /// When it was wet last.
     wet: Option<i64>,
+    /// How bad the rain gets that is on (one of [`ALL`]), and whether it has been that bad and lets up now.
+    worst: usize,
+    lets_up: bool,
+    /// What this round goes to (one of [`ALL`]), once that is known.
+    toward: Option<usize>,
+    /// What is on is a brief rain ([`is_brief`]).
+    brief: bool,
+    /// How many rains came before the one that is on without a dry weather between them, and for how long it rained
+    /// then (minutes).
+    rains: u8,
+    rained: f32,
     /// Grows from 0 as [`Odds::leave`] says; at `bar` the weather goes on.
     ripe: f32,
     bar: f32,
@@ -525,7 +705,7 @@ impl Chain {
         // How far in time that is ([`Self::done`] the other way round).
         let gone = 0.5 - ((1.0 - 2.0 * done.clamp(0.0, 1.0)).asin() / 3.0).sin();
         let start = now - (gone * len as f32).ceil() as i64;
-        let mut new = Self { from, to, start, len, foreign: false, look: now, event: to != Clear, wet: None, ripe: 0.0, bar: 1.0, dice: seed | 1 };
+        let mut new = Self { pace: Pace::CLOCK, from, to, start, len, foreign: false, look: now, event: to != Clear, wet: None, worst: to as usize, lets_up: wet(from as usize) && from as usize > to as usize, toward: None, brief: false, rains: 0, rained: 0.0, ripe: 0.0, bar: 1.0, dice: seed | 1 };
         // Not quite random at first.
         (0..8).for_each(|_| _ = new.roll());
         new.bar = new.how_long();
@@ -536,26 +716,53 @@ impl Chain {
         self.to
     }
 
+    /// It goes at that pace from `now` on, from where it is.
+    pub(super) fn set_pace(&mut self, pace: Pace, now: i64) {
+        let by = pace.of(now) - self.pace.of(now);
+        self.start += by;
+        self.look += by;
+        self.wet = self.wet.map(|at| at + by);
+        self.pace = pace;
+    }
+
     /// When the last change began.
     pub(super) fn began(&self) -> i64 {
-        self.start
+        self.pace.clock(self.start)
     }
 
     /// How far the last change is, slowly at both ends.
     pub(super) fn done(&self, now: i64) -> f32 {
-        let p = ((now - self.start) as f32 / self.len as f32).clamp(0.0, 1.0);
+        let p = ((self.pace.of(now) - self.start) as f32 / self.len as f32).clamp(0.0, 1.0);
         p * p * (3.0 - 2.0 * p)
     }
 
     /// The last change is over now, if it was not.
     pub(super) fn arrive(&mut self, now: i64) {
-        self.start = self.start.min(now - self.len);
+        self.start = self.start.min(self.pace.of(now) - self.len);
         self.from = self.to;
+    }
+
+    /// For how long nothing wet has been on at `now`, by the clock (0: it is).
+    pub(super) fn dry_for(&self, now: i64) -> i64 {
+        let wets = |f: Family| wet(f as usize) || f == Hurricane;
+        let since = match self.wet {
+            _ if wets(self.to) => return 0,
+            _ if wets(self.from) => self.start + self.len,
+            // The change away from it began then: about when that was over.
+            Some(at) => at + (CHANGE[0] + CHANGE[1]) / 2,
+            None => return i64::MAX,
+        };
+        (now - self.pace.clock(since)).max(0)
     }
 
     /// Whether the type on now is none of the season's: then one of its own follows soon.
     pub(super) fn set_foreign(&mut self, foreign: bool) {
         self.foreign = foreign;
+    }
+
+    /// Whether the type on now is a brief rain ([`is_brief`]).
+    pub(super) fn set_brief(&mut self, brief: bool) {
+        self.brief = brief;
     }
 
     /// 0.0 to 1.0.
@@ -574,23 +781,132 @@ impl Chain {
     /// The next change that has begun by `now`: to be called until there is none. `hurricane`: from
     /// when to when the day of a moment has one, if it has.
     pub(super) fn next(&mut self, now: i64, odds: &Odds, hurricane: impl Fn(i64) -> Option<Range<i64>>) -> Option<Change> {
+        let (pace, now) = (self.pace, self.pace.of(now));
         self.look = self.look.max(now - CATCH_UP);
         while self.look <= now {
             let at = self.look;
             self.look += LOOK;
-            let Some((to, len)) = self.goes_on(at, odds, hurricane(at)) else { continue };
-            let change = Change { from: self.to, to, at, len, held: at - self.start - self.len };
+            let clock = pace.clock(at);
+            // It begins by the clock, and lasts as long as at the usual pace.
+            let window = hurricane(clock).map(|w| { let from = pace.of(w.start); from..from + (w.end - w.start) });
+            let Some((to, len)) = self.goes_on(at, odds, window) else { continue };
+            let there = pace.clock(self.start + self.len);
+            let change = Change { from: self.to, to, at: clock, len: pace.clock(at + len) - clock, held: clock - there };
             if wet(self.to as usize) || self.to == Hurricane {
                 self.wet = Some(at);
             }
             self.event = to != Clear && (self.event || odds.is_event(to));
-            if to != self.to {
+            if wet(to as usize) && !wet(self.to as usize) && !odds.wet_set {
+                self.worst = if self.to == Hurricane { to as usize } else { self.how_bad(at, to as usize, odds) };
+            }
+            self.lets_up = wet(to as usize) && wet(self.to as usize) && (self.lets_up || (to as usize) < self.to as usize);
+            if to != self.to || odds.rounds {
                 (self.ripe, self.bar) = (0.0, self.how_long());
             }
+            if !wet(to as usize) {
+                (self.rains, self.rained) = (0, 0.0);
+            }
+            self.brief = false;
             (self.from, self.to, self.start, self.len, self.foreign) = (self.to, to, at, len, false);
             return Some(change);
         }
         None
+    }
+
+    /// How bad a rain gets that begins at second `at` as `least`: drawn by what there is of each at that time of the day.
+    fn how_bad(&mut self, at: i64, least: usize, odds: &Odds) -> usize {
+        let shares = odds.at(hour_of(self.pace.clock(at)) + 1.5);
+        let there = |&f: &usize| odds.there[f];
+        let of = |f: usize| shares[f] * WORST[f - Shower as usize];
+        let mut x = self.roll() * (least..=Storm as usize).filter(there).map(of).sum::<f32>();
+        (least..=Storm as usize).filter(there).find(|&f| { x -= of(f); x <= 0.0 }).unwrap_or(least)
+    }
+
+    /// How a rain goes on that has been `on` for `there` seconds: up step by step to its worst, for a while so, and back
+    /// down. It does not get worse again before it was dry: by the shares alone it went up and down for half a day at a
+    /// time. `fog`: how much of what comes after it is fog. `None`: there is nothing to go to.
+    fn rain_goes_on(&mut self, on: usize, there: i64, fog: f32, odds: &Odds) -> Option<Option<(Family, i64)>> {
+        let is_there = |&f: &usize| odds.there[f];
+        let up = (on + 1..STEPS).find(is_there).filter(|&up| !self.lets_up && up <= self.worst);
+        let next = up.or_else(|| (0..on).rev().find(is_there))?;
+        let stays = if self.lets_up || up.is_some() { ON_THE_WAY } else { AT_WORST[on - Shower as usize] };
+        if there < (stays * self.bar * odds.wet_length * HOUR as f32) as i64 {
+            return Some(None);
+        }
+        let next = if !wet(next) && self.roll() < fog { Fog as usize } else { next };
+        let [quick, slow] = CHANGE;
+        Some(Some((ALL[next], quick + ((slow - quick) as f32 * 0.35 * self.roll()) as i64)))
+    }
+
+    /// The eventful weather, one thing at a time: from a clear sky over a few or many clouds, mostly overcast then, to a
+    /// shower, a rain or a storm; or at once to fog or wind. Then it is clear again, after a rain sometimes foggy first. Some
+    /// rains go over into another, but not again and again: it seemed to rain all day.
+    fn goes_round(&mut self, at: i64, there: i64, odds: &Odds) -> Option<(Family, i64)> {
+        const LAST_CLOUD: usize = Overcast as usize;
+        let on = self.to as usize;
+        // What [`Self::how_long`] gives, as a number from 0 to 1.
+        let roll = (self.bar - 0.4) / 1.2;
+        let rains = match self.to {
+            Shower => Some(if self.brief { SHOWERS } else { STEADY }),
+            Rain => Some(if self.brief { DOWNPOURS } else { STEADY }),
+            Storm => Some(STORMS),
+            _ => None,
+        };
+        let minutes = match (rains, self.to) {
+            (Some(lasts), _) => (drawn(lasts, roll) * if self.rains > 0 { RAINS_ON_FOR } else { 1.0 }).min(RAINS_AT_MOST - self.rained),
+            (None, Fog | Wind) => drawn(DRY_ONES, roll),
+            _ => 0.0,
+        };
+        let stays = if minutes > 0.0 {
+            // Half of the change to it, and half of the one after it, are in that.
+            let changes = (CHANGE[0] + if rains.is_some() { RAIN_CHANGES } else { CHANGE[1] }) as f32 / 2.0;
+            minutes / HOUR_TAKES * if rains.is_some() { odds.wet_length } else { 1.0 } * HOUR as f32 - changes
+        } else {
+            (STAYS[on][0] + (STAYS[on][1] - STAYS[on][0]) * roll) * HOUR as f32
+        };
+        if there < stays as i64 {
+            return None;
+        }
+        let is_there = |&f: &usize| odds.there[f];
+        let hours = COMES_AFTER.map(|h| hour_of(self.pace.clock(at + (h * HOUR as f32) as i64)));
+        let rolls = [self.roll(), self.roll(), self.roll()];
+        let quick = CHANGE[0];
+        if wet(on) && self.rains < RAINS_ON_MOST && self.rained + minutes < RAINS_AT_MOST - 3.0 && rolls[2] < RAINS_ON {
+            let of = |f: usize| RAINS_ON_AS[on - Shower as usize][f - Shower as usize];
+            let rains = || (Shower as usize..=Storm as usize).filter(is_there);
+            let mut x = rolls[1] * rains().map(of).sum::<f32>();
+            let next = rains().find(|&f| { x -= of(f); x <= 0.0 }).unwrap_or(on);
+            (self.rains, self.rained) = (self.rains + 1, self.rained + minutes);
+            return Some((ALL[next], quick + ((RAIN_CHANGES - quick) as f32 * self.roll()) as i64));
+        }
+        let fair = (0..=LAST_CLOUD).find(is_there);
+        let foulest = (0..STEPS).rev().find(is_there);
+        let is_event = on > LAST_CLOUD || Some(on) != fair && Some(on) == foulest;
+        let next = if is_event {
+            self.toward = None;
+            // Fog in the hours that have it.
+            let foggy = odds.at(hours[0])[Fog as usize];
+            match fair {
+                _ if wet(on) && odds.there[Fog as usize] && rolls[0] < foggy / (foggy + 0.15) => Fog as usize,
+                Some(fair) => fair,
+                None => odds.event(hours, Some(on), rolls[1]),
+            }
+        } else {
+            // (One that it was on the way to where it never rains can be there already, where it does.)
+            let to = self.toward.filter(|to| is_there(to) && *to > on).unwrap_or_else(|| odds.event(hours, None, rolls[1]));
+            self.toward = Some(to);
+            let clouds: Vec<usize> = (on + 1..=LAST_CLOUD).filter(|f| is_there(f) && *f < to).collect();
+            match clouds[..] {
+                _ if !wet(to) && to > LAST_CLOUD => to,
+                [] => to,
+                [one] => if on < Many as usize || rolls[2] < odds.overcast_first { one } else { to },
+                // Not overcast at once from a clear sky.
+                [a, b] if on < Few as usize && b == LAST_CLOUD => a,
+                [a, b, ..] => if rolls[2] < 0.5 { a } else { b },
+            }
+        };
+        let slow = if wet(on) || wet(next) { RAIN_CHANGES } else { CHANGE[1] };
+        Some((ALL[next], quick + ((slow - quick) as f32 * self.roll()) as i64))
     }
 
     /// Whether the weather goes on at second `at`: to what, and how long that takes.
@@ -601,7 +917,8 @@ impl Chain {
             return None;
         }
         if self.to == Hurricane {
-            let over = hurricane.is_none_or(|w| at >= w.end);
+            // (Past midnight it may be the next day's, which is still to come.)
+            let over = hurricane.is_none_or(|w| at >= w.end || at + slow < w.start);
             let foulest = (0..STEPS).rev().find(|&f| odds.there[f]).unwrap_or(0);
             return over.then_some((ALL[foulest], slow));
         }
@@ -623,9 +940,18 @@ impl Chain {
         if there < SETTLE {
             return None;
         }
+        if odds.rounds {
+            return self.goes_round(at, there, odds);
+        }
         // The hour in the middle of the change.
         let came = if self.from == Hurricane { on } else { self.from as usize };
-        let mut to = odds.leave(on, came, hour_of(at) + 0.4);
+        let mut to = odds.leave(on, came, hour_of(self.pace.clock(at)) + 0.4);
+        if wet(on) && !odds.wet_set {
+            let beside = to[Fog as usize] / (to[Fog as usize] + to[Overcast as usize].max(0.05));
+            if let Some(goes) = self.rain_goes_on(on, there, beside, odds) {
+                return goes;
+            }
+        }
         if odds.style == FlowStyle::Eventful && to[Clear as usize] > 0.0 {
             // As much in all: what may not go to the clear sky goes elsewhere, and later more to it.
             let all: f32 = to.iter().sum();
@@ -697,6 +1023,22 @@ mod tests {
         }
     }
 
+    /// Whether the weather may go from the one to the other.
+    fn may_go(odds: &Odds, a: usize, b: usize) -> bool {
+        if !odds.rounds {
+            return a == b || odds.links.iter().any(|l| (l.0.min(l.1), l.0.max(l.1)) == (a.min(b), a.max(b)));
+        }
+        let fair = (0..N).find(|&f| odds.there[f]).unwrap();
+        match (ALL[a], ALL[b]) {
+            // Up: clouds, then one rain. Or at once to fog or wind.
+            (Clear, Few | Many | Fog | Wind) | (Few, Many | Overcast) | (Many, Overcast) | (Many | Overcast, Shower | Rain | Storm) => true,
+            // Back, or first to another rain.
+            (Shower | Rain | Storm, Fog | Shower | Rain | Storm) => true,
+            (Shower | Rain | Storm | Fog | Wind | Overcast, _) => b == fair,
+            _ => false,
+        }
+    }
+
     fn see(odds: &Odds, days: i64) -> Seen {
         let mut seen = Seen::default();
         let first = odds.draw(0, 0.4);
@@ -707,8 +1049,9 @@ mod tests {
             let now = look * LOOK;
             while let Some(c) = chain.next(now, odds, |_| None) {
                 let (a, b) = (c.from as usize, c.to as usize);
-                let next = a == b || odds.links.iter().any(|l| (l.0.min(l.1), l.0.max(l.1)) == (a.min(b), a.max(b)));
-                seen.wrong += usize::from(!next || !odds.there[b] || c.held < SETTLE || !(CHANGE[0]..=CHANGE[1]).contains(&c.len));
+                // A round may begin in the middle.
+                let first = odds.rounds && seen.changes == 0;
+                seen.wrong += usize::from(!(first || may_go(odds, a, b)) || !odds.there[b] || c.held < SETTLE || !(CHANGE[0]..=CHANGE[1]).contains(&c.len));
                 stay += (c.held + c.len) as f32 / HOUR as f32;
                 if a != b {
                     seen.longest[a] = seen.longest[a].max(stay);
@@ -741,13 +1084,219 @@ mod tests {
     const FLORIDA: Types = Types { storms: None, rain: None, fog: None, clouds: None, less_fog: false, less_clouds: false, rain_wet_season: false, florida: true, dry_rain: None };
 
     fn odds(style: FlowStyle, rank: usize, menu: Types) -> Odds {
-        Odds::new(style, rank, menu, 1.0, [true; N])
+        Odds::new(style, rank, menu, 1.0, [true; N], false)
+    }
+
+    /// The eventful weather, one thing at a time: a clear sky, clouds, a rain or storm or a few of them, and clear again, or
+    /// fog or wind between two clear skies.
+    #[test]
+    fn the_eventful_weather_goes_in_rounds() {
+        for rank in 0..8 {
+            let odds = odds(FlowStyle::Eventful, rank, FLORIDA);
+            let seen = see(&odds, 700);
+            let says = format!("{rank}: {:?}, usual {:?}, longest {:?}", ALL.map(|f| seen.all(f)), seen.usual, seen.longest);
+            assert_eq!((seen.wrong, seen.dull), (0, 0), "{says}");
+            // It rains a seventh to a quarter of the time, some of them for hours on the clock, but never all day.
+            let usual = if matches!(rank, 4..=6) { 16.0..25.0 } else { 12.0..20.0 };
+            assert!(usual.contains(&seen.wet()) && (1..=3).all(|f| seen.all(ALL[f]) > 3.0), "{says}");
+            assert!((4..=6).all(|f| (1.3..3.2).contains(&seen.usual[f]) && seen.longest[f] < 8.0), "{says}");
+            assert!((25.0..45.0).contains(&seen.all(Clear)) && seen.longest[0] < 4.5, "{says}");
+            // At its hours.
+            assert!(seen.at(4..8, Fog) > 2.0 * seen.at(11..20, Fog), "{says}");
+            if matches!(rank, 4..=6) {
+                assert!(seen.at(14..19, Storm) > 2.0 * seen.at(3..10, Storm), "{says}");
+            }
+            // Three times as long, if the menu wants that; and as much less of the rest.
+            let long = see(&Odds::new(FlowStyle::Eventful, rank, FLORIDA, 3.0, [true; N], false), 300);
+            assert!(long.wrong == 0 && long.usual[Rain as usize] > 1.8 * seen.usual[Rain as usize] && long.wet() > 1.5 * seen.wet(), "{says}");
+        }
+        // What there is none of: the round goes past it. Where it never rains, a grey sky is what it goes to.
+        let with = |there: &[Family]| see(&Odds::new(FlowStyle::Eventful, 5, FLORIDA, 1.0, std::array::from_fn(|f| there.contains(&ALL[f])), false), 200);
+        for there in [&[Clear, Many, Storm][..], &[Clear, Rain], &[Few, Overcast, Shower, Fog], &[Clear, Few, Many, Overcast, Fog, Wind], &[Clear, Overcast], &[Rain, Fog], &[Storm]] {
+            let seen = with(there);
+            let got: Vec<Family> = ALL.into_iter().filter(|&f| seen.all(f) > 0.0).collect();
+            assert!(got == there && seen.changes > 200, "{there:?}: {got:?}, {}", seen.changes);
+        }
+    }
+
+    /// No sky is there for good: not where a season has only one and fog or wind, nor after some days that had no rain
+    /// at all, by the menu or the season, once there is some again.
+    #[test]
+    fn no_sky_stays_for_good() {
+        let of = |there: &dyn Fn(Family) -> bool| Odds::new(FlowStyle::Eventful, 0, FLORIDA, 1.0, std::array::from_fn(|f| there(ALL[f])), false);
+        let (all, dry) = (of(&|_| true), of(&|f| !wet(f as usize)));
+        let few: Vec<Odds> = [&[Clear, Fog][..], &[Few, Wind], &[Clear, Few], &[Overcast, Fog], &[Clear, Rain]].map(|there| of(&|f| there.contains(&f))).into();
+        let turns = [(&dry, &all), (&all, &dry)].into_iter().chain(few.iter().map(|f| (f, f)));
+        for (n, (before, after)) in turns.enumerate() {
+            // With two weathers only, the rarer one has its share as well, but some days it does not come.
+            let days = if n < 2 { 4 } else { 15 };
+            for seed in 1..=60 {
+                let mut chain = Chain::begin(Clear, Clear, 1.0, 0, seed * 7919);
+                let turn = 2 * DAY + seed as i64 * HOUR;
+                let (mut on, mut since) = (chain.to(), 0);
+                for now in (0..turn + 25 * DAY).step_by(LOOK as usize) {
+                    while let Some(c) = chain.next(now, if now < turn { before } else { after }, |_| None) {
+                        if c.to != on {
+                            (on, since) = (c.to, c.at);
+                        }
+                    }
+                    assert!(now - since < days * DAY, "{n}, {seed}: {on:?} for {days} days");
+                }
+            }
+        }
+    }
+
+    /// However long the menu makes the day and the night, a round takes as many minutes of somebody's time. Some rains are
+    /// short and some last for half an hour, and one in three goes over into another one, but it always gets dry again.
+    #[test]
+    fn rounds_go_by_the_minutes_played() {
+        let odds = odds(FlowStyle::Eventful, 5, FLORIDA);
+        /// Of the time in 100 it rains, how long usually and at the most, and what is between two rains usually (minutes). Then
+        /// how many rains in 100 last for less than 8 of them and for more than 20, and how many go over into another.
+        fn play(odds: &Odds, pace: Pace) -> [f32; 7] {
+            let mut chain = Chain::begin(Clear, Clear, 1.0, 0, 5);
+            chain.set_pace(pace, 0);
+            let (mut on, mut was, mut since, mut spells, mut gaps) = ([Clear; 2], false, 0.0, Vec::new(), Vec::new());
+            // 1000 hours of play, looked at every other second.
+            let (mut clock, mut wets, mut more) = (0.0f64, 0, 0);
+            const LOOKS: usize = 1000 * 1800;
+            for look in 0..LOOKS {
+                let now = clock as i64;
+                while let Some(c) = chain.next(now, odds, |_| None) {
+                    assert!(may_go(odds, c.from as usize, c.to as usize) && c.at <= now && (now - c.at) < 3 * HOUR);
+                    on = [c.from, c.to];
+                    more += usize::from(wet(c.from as usize) && wet(c.to as usize) && chain.rains == 1);
+                }
+                let is = wet(on[usize::from(chain.done(now) > 0.5)] as usize);
+                wets += usize::from(is);
+                let minute = look as f32 / 30.0;
+                if is != was {
+                    if was { spells.push(minute - since) } else { gaps.push(minute - since) }
+                    (was, since) = (is, minute);
+                }
+                let day = (6.0..20.0).contains(&hour_of(now));
+                clock += 120.0 / f64::from(HOUR_TAKES) / if day { pace.day } else { pace.night };
+            }
+            spells.sort_by(f32::total_cmp);
+            gaps.sort_by(f32::total_cmp);
+            let of = |n: usize| n as f32 / spells.len() as f32 * 100.0;
+            [wets as f32 / LOOKS as f32 * 100.0, spells[spells.len() / 2], spells[spells.len() - 1], gaps[gaps.len() / 2],
+                of(spells.iter().filter(|s| **s < 8.0).count()), of(spells.iter().filter(|s| **s > 20.0).count()), of(more)]
+        }
+        for pace in [(1.0, 1.0), (0.5, 0.5), (4.0, 4.0), (4.0, 0.5), (0.75, 3.0)] {
+            let [part, usual, most, dry, short, long, more] = play(&odds, Pace::new(pace));
+            let says = format!("{pace:?}: {part:.1}%, {usual:.1} min, at most {most:.1}, {dry:.1} dry; {short:.0}% short, {long:.0}% long, {more:.0}% go over");
+            assert!((15.0..25.0).contains(&part) && (12.0..20.0).contains(&usual) && most < 50.0 && (45.0..70.0).contains(&dry), "{says}");
+            assert!((10.0..25.0).contains(&short) && (25.0..45.0).contains(&long) && (28.0..40.0).contains(&more), "{says}");
+        }
+    }
+
+    /// Each length comes as often as its table says, and what is drawn goes over all of it.
+    #[test]
+    fn lengths_are_drawn_from_their_tables() {
+        for lasts in [STEADY, SHOWERS, DOWNPOURS, STORMS, DRY_ONES] {
+            assert!((lasts.iter().map(|l| l.2).sum::<f32>() - 1.0).abs() < 1e-6 && lasts.windows(2).all(|l| l[0].1 <= l[1].0));
+            let all: Vec<f32> = (0..10_000).map(|i| drawn(lasts, i as f32 / 10_000.0)).collect();
+            assert!(all.windows(2).all(|w| w[0] <= w[1]) && all[0] == lasts[0].0 && (drawn(lasts, 1.0) - lasts[lasts.len() - 1].1).abs() < 0.01);
+            for &(from, to, often) in lasts {
+                let n = all.iter().filter(|m| (from..to).contains(*m)).count();
+                assert!((n as f32 / 10_000.0 - often).abs() < 0.001, "{from} to {to}: {n}");
+            }
+        }
+        for (name, brief) in [("am_shower_su", true), ("shower", true), ("am_heavyrain_su", true), ("am_heavyshowera", true), ("am_drizzle_w", false), ("am_rain_su", false), ("am_thunder_storm_su", false)] {
+            assert_eq!(is_brief(name), brief, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_pace_goes_there_and_back() {
+        for pace in [(1.0, 1.0), (0.5, 0.5), (4.0, 4.0), (4.0, 0.5), (0.75, 3.0)].map(Pace::new) {
+            let mut last = i64::MIN;
+            for clock in (20_000 * DAY - 7..20_002 * DAY).step_by(97) {
+                let own = pace.of(clock);
+                // (At half the length two of the clock's seconds are one.)
+                assert!(own >= last && (pace.clock(own) - clock).abs() <= 1, "{pace:?} {clock}: {own}, {}", pace.clock(own));
+                last = own;
+            }
+            let day = pace.of(20_001 * DAY) - pace.of(20_000 * DAY);
+            assert!((day as f64 - (14.0 * pace.day + 10.0 * pace.night) * HOUR as f64).abs() <= 1.0);
+        }
+        assert!((0..3 * DAY).all(|at| Pace::CLOCK.of(at) == at && Pace::CLOCK.clock(at) == at));
+        // Changed while it goes over from one to the other: it goes on from there, and takes as long as it had left.
+        let odds = odds(FlowStyle::Eventful, 5, FLORIDA);
+        let mut chain = Chain::begin(Few, Many, 0.3, 20_000 * DAY + 11 * HOUR, 3);
+        let mut now = 20_000 * DAY + 11 * HOUR;
+        for pace in [(4.0, 1.0), (0.5, 0.5), (1.0, 1.0)].map(Pace::new) {
+            let was = (chain.done(now), chain.next(now, &odds, |_| None));
+            chain.set_pace(pace, now);
+            assert!((chain.done(now) - was.0).abs() < 0.001 && was.1.is_none() && chain.next(now, &odds, |_| None).is_none());
+            now += (120.0 / pace.day) as i64;
+            assert!(chain.done(now) > was.0);
+        }
+        assert!((chain.done(now) - Chain::begin(Few, Many, 0.3, 0, 3).done(360)).abs() < 0.01);
+        // A hurricane begins by the clock, and is there for as many minutes.
+        for pace in [(1.0, 1.0), (4.0, 4.0), (0.5, 0.5)] {
+            let mut chain = Chain::begin(Clear, Clear, 1.0, 0, 3);
+            chain.set_pace(Pace::new(pace), 0);
+            let window = |at: i64| { let day = at.div_euclid(DAY) * DAY; Some(day + 12 * HOUR..day + 17 * HOUR) };
+            let (mut came, mut there) = (Vec::new(), 0.0);
+            for clock in (0..20 * DAY).step_by(30) {
+                while let Some(c) = chain.next(clock, &odds, window) {
+                    came.extend((c.to == Hurricane).then(|| hour_of(c.at + c.len)));
+                }
+                there += if chain.to() == Hurricane { 30.0 * pace.0 / HOUR as f32 / 20.0 } else { 0.0 };
+            }
+            assert!(came.len() == 20 && came.iter().all(|h| (10.5..13.0).contains(h)) && (4.5..7.5).contains(&there), "{pace:?}: {came:?}, {there} h");
+        }
+        // One that is longer than its day, and one each day: it ends at midnight, and the next comes when it is due.
+        let mut chain = Chain::begin(Clear, Clear, 1.0, 0, 3);
+        chain.set_pace(Pace::new((0.5, 0.5)), 0);
+        let window = |at: i64| { let day = at.div_euclid(DAY) * DAY; Some(day + 15 * HOUR..day + 22 * HOUR) };
+        let mut last = None;
+        for clock in (0..20 * DAY).step_by(30) {
+            while let Some(c) = chain.next(clock, &odds, window) {
+                if c.from == Hurricane {
+                    assert!(c.at.rem_euclid(DAY) < HOUR, "over at {}", hour_of(c.at));
+                }
+                last = (c.to == Hurricane).then_some(c.at).or(last);
+            }
+        }
+        assert!(last.is_some_and(|at| at > 19 * DAY));
+    }
+
+    /// One rain never gets worse again once it lets up, also when the clock is run on fast, so that each change is over
+    /// at once.
+    #[test]
+    fn a_rain_gets_worse_only_once() {
+        let odds = odds(FlowStyle::Natural, 5, FLORIDA);
+        for hurry in [false, true] {
+            let mut chain = Chain::begin(Clear, Clear, 1.0, 0, 9);
+            let (mut let_up, mut storms) = (false, 0);
+            for look in 0..400 * 144 {
+                let now = look * LOOK;
+                while let Some(c) = chain.next(now, &odds, |_| None) {
+                    let (a, b) = (c.from as usize, c.to as usize);
+                    storms += usize::from(b == Storm as usize && a != b);
+                    if !wet(b) {
+                        let_up = false;
+                    } else if wet(a) && a != b {
+                        assert!(b < a || !let_up, "{a} to {b} at {now}");
+                        let_up |= b < a;
+                    }
+                }
+                if hurry {
+                    chain.arrive(now);
+                }
+            }
+            assert!(storms > 50, "{storms}");
+        }
     }
 
     #[test]
     fn every_season_has_its_weather() {
         for (style, rank) in STYLES.into_iter().flat_map(|s| (0..8).map(move |r| (s, r))) {
-            let odds = odds(style, rank, FLORIDA);
+            // The eventful one as it goes with a share that the menu wants: by the table, not in rounds.
+            let odds = Odds { rounds: false, ..odds(style, rank, FLORIDA) };
             let seen = see(&odds, 700);
             let says = |f: Family| format!("{style:?} {rank} {f:?}: {:.1} of {:.1}, usual {:.1} h, longest {:.1} h", seen.all(f), wanted(&odds, f), seen.usual[f as usize], seen.longest[f as usize]);
             for f in ALL {
@@ -805,7 +1354,7 @@ mod tests {
             assert!(fair.wet() + fair.all(Fog) + fair.all(Overcast) == 0.0 && fair.wrong == 0 && fair.dull <= if style == FlowStyle::Eventful { 0 } else { 9999 });
             let base = of(style, rank, FLORIDA);
             let less = of(style, rank, Types { less_fog: true, less_clouds: true, ..FLORIDA });
-            assert!(less.all(Fog) < 0.75 * base.all(Fog) && less.all(Overcast) < 0.85 * base.all(Overcast));
+            assert!(less.all(Fog) < 0.8 * base.all(Fog) && less.all(Overcast) < 0.85 * base.all(Overcast), "{style:?} {rank}: {} {}, {} {}", less.all(Fog), base.all(Fog), less.all(Overcast), base.all(Overcast));
         }
     }
 
@@ -824,7 +1373,7 @@ mod tests {
         assert_eq!(shares(2, Types { dry_rain: Some(0), ..FLORIDA }), 0.0);
         // Longer rain: each wet weather, so more of it in all.
         for (style, rank) in STYLES.into_iter().flat_map(|s| [2, 5].map(|r| (s, r))) {
-            let [one, three] = [1.0, 3.0].map(|long| see(&Odds::new(style, rank, FLORIDA, long, [true; N]), 400));
+            let [one, three] = [1.0, 3.0].map(|long| see(&Odds::new(style, rank, FLORIDA, long, [true; N], false), 400));
             for f in [Shower, Rain] {
                 assert!(three.usual[f as usize] > 1.6 * one.usual[f as usize], "{style:?} {rank} {f:?}: {} {}", one.usual[f as usize], three.usual[f as usize]);
             }
@@ -838,19 +1387,19 @@ mod tests {
         for f in [Rain, Storm, Wind] {
             has[f as usize] = false;
         }
-        let odds = Odds::new(FlowStyle::Eventful, 1, FLORIDA, 1.0, has);
+        let odds = Odds::new(FlowStyle::Eventful, 1, FLORIDA, 1.0, has, false);
         let full = super::tests::odds(FlowStyle::Eventful, 1, FLORIDA);
         let sum = |of: &[Family]| of.iter().map(|&f| wanted(&full, f)).sum::<f32>();
         assert!((wanted(&odds, Shower) - sum(&[Shower, Rain, Storm])).abs() < 0.01 && (wanted(&odds, Many) - sum(&[Many, Wind])).abs() < 0.01);
         let seen = see(&odds, 300);
-        assert!(seen.wrong == 0 && seen.dull == 0 && seen.all(Shower) > 10.0);
+        assert!(seen.wrong == 0 && seen.dull == 0 && seen.all(Shower) > 6.0);
         // Overcast left out: a shower comes out of many clouds.
         let odds = super::tests::odds(FlowStyle::Natural, 5, Types { clouds: Some(0), ..FLORIDA });
         assert!(odds.links.iter().any(|l| (l.0, l.1) == (Many as usize, Shower as usize)) && odds.at_hand(Overcast) == Many);
         // Only fair weather: anything will do.
-        let odds = Odds::new(FlowStyle::Eventful, 5, FLORIDA, 1.0, std::array::from_fn(|f| f < 2));
+        let odds = Odds::new(FlowStyle::Eventful, 5, FLORIDA, 1.0, std::array::from_fn(|f| f < 2), false);
         assert!(see(&odds, 50).changes > 100 && odds.at_hand(Storm) == Few);
-        let odds = Odds::new(FlowStyle::Natural, 5, FLORIDA, 1.0, std::array::from_fn(|f| f == Storm as usize));
+        let odds = Odds::new(FlowStyle::Natural, 5, FLORIDA, 1.0, std::array::from_fn(|f| f == Storm as usize), false);
         assert!(see(&odds, 50).all(Storm) > 99.99);
     }
 
@@ -912,6 +1461,38 @@ mod tests {
         assert_eq!(chain.next(LOOK, &dry, |_| None).map(|c| c.to), Some(Overcast));
     }
 
+    /// How long it has been dry it knows at every minute, and just as well when the clock has jumped over the night.
+    #[test]
+    fn it_knows_when_it_was_wet_last() {
+        for style in STYLES {
+            let odds = odds(style, 5, FLORIDA);
+            let mut chain = Chain::begin(Rain, Rain, 1.0, 0, 7);
+            let go = |chain: &mut Chain, now: i64| while chain.next(now, &odds, |_| None).is_some() {};
+            let (mut last, mut slept, mut dry_nights) = (0, chain.clone(), 0);
+            for now in (0..60 * DAY).step_by(MINUTE as usize) {
+                go(&mut chain, now);
+                let wets = |f: Family| wet(f as usize);
+                if wets(chain.to) || wets(chain.from) && chain.done(now) < 1.0 {
+                    last = now;
+                    assert_eq!(chain.dry_for(now), 0);
+                }
+                let off = chain.dry_for(now) - (now - last);
+                assert!(off.abs() <= 16 * MINUTE, "{now}: {off}");
+                match now % DAY / MINUTE {
+                    1380 => slept = chain.clone(),
+                    420 if now > DAY => {
+                        go(&mut slept, now);
+                        assert_eq!(slept.dry_for(now), chain.dry_for(now));
+                        dry_nights += usize::from(chain.dry_for(now) >= 2 * HOUR);
+                    }
+                    _ => {}
+                }
+            }
+            assert!((10..58).contains(&dry_nights), "{dry_nights}");
+        }
+        assert_eq!(Chain::begin(Clear, Few, 0.5, 0, 1).dry_for(HOUR), i64::MAX);
+    }
+
     #[test]
     fn weather_types_have_their_family_by_name() {
         for &(_, shown, name) in crate::names::TYPE_NAMES {
@@ -937,12 +1518,12 @@ mod tests {
     fn a_seasons_types_come_when_the_title_has_them() {
         let mut season = Season::default();
         // Sunny by day, clear by night, clouds with one that is windy.
-        season.add(Clear, 1, 0.25, 0.75);
-        season.add(Clear, 2, 0.75, 1.0);
-        season.add(Clear, 2, 0.0, 0.25);
-        season.add(Few, 3, 0.2, 0.6);
-        season.add(Many, 4, 0.2, 0.6);
-        season.add(Many, 5, 0.0, 0.1);
+        season.add(Clear, 1, 0.25, 0.75, 1.0);
+        season.add(Clear, 2, 0.75, 1.0, 1.0);
+        season.add(Clear, 2, 0.0, 0.25, 1.0);
+        season.add(Few, 3, 0.2, 0.6, 1.0);
+        season.add(Many, 4, 0.2, 0.6, 1.0);
+        season.add(Many, 5, 0.0, 0.1, 1.0);
         assert_eq!(season.0[1].2, [1.0 / 8.0, 1.0 / 8.0, 0.0, 0.0, 0.0, 0.0, 1.0 / 8.0, 1.0 / 8.0]);
         let often = |season: &Season, family, hour: i64, but, ty| (0..1000).filter(|&i| season.pick(family, hour * HOUR, but, i as f32 / 1000.0) == Some(ty)).count();
         assert!(often(&season, Clear, 11, -1, 1) > 900 && often(&season, Clear, 22, -1, 2) > 900);

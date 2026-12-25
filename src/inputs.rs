@@ -7,7 +7,7 @@ use crate::pad::*;
 
 /// Offered by the menu; one only the file has is kept beside them.
 const KEYS: [&str; 5] = ["F12", "F3", "Home", "End", "Page Down"];
-const PADS: [&str; 4] = ["R1 + Left", "R1 + Down", "L1 + Left", "off"];
+const PADS: [&str; 5] = ["R1 + Left", "R1 + Right", "R1 + Down", "L1 + Left", "off"];
 
 const KEY_NAMES: &[(&str, u32)] = &[
     ("off", 0), ("Backspace", 0x08), ("Tab", 0x09), ("Enter", 0x0D), ("Pause", 0x13), ("Caps Lock", 0x14), ("Space", 0x20),

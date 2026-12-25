@@ -224,8 +224,16 @@ mod mem {
     pub(super) fn rd_all<T: Copy>(at: usize, v: &mut [T]) -> bool {
         (0..v.len()).all(|i| rd(at + i * size_of::<T>()).map(|n| v[i] = n).is_some())
     }
-    pub(super) fn wr<T: Copy>(_: usize, _: T) -> bool {
-        false
+    thread_local! {
+        /// What is there can be written over, too, if this test wants that.
+        pub(super) static WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub(super) fn wr<T: Copy>(at: usize, v: T) -> bool {
+        let can = WRITES.get() && rd::<T>(at).is_some();
+        if can {
+            there(at, v);
+        }
+        can
     }
     pub(super) fn wr_shared(_: usize, _: u32) -> bool {
         false
@@ -240,7 +248,7 @@ mod mem {
 
 use mem::{put_ptr, rd, rd_all, wr, wr_const, wr_shared};
 #[cfg(test)]
-use mem::there;
+use mem::{WRITES, there};
 
 #[path = "tracks.rs"]
 mod tracks;
@@ -447,13 +455,20 @@ unsafe extern "system" fn my_create_device(a: *mut u8, b: *mut u8, iid: *const u
 
 // ------------------------------------------------------------------ install
 
+/// Whether the imports of the title at `base` are filled in. Until then the place for one holds where its name is in the
+/// image: a small number, no address. A device that is there tells of it, too.
+pub(crate) fn bound(base: usize) -> bool {
+    let at = |rva: usize| rd::<usize>(base + rva).unwrap_or(0);
+    at(RVA_DEVICE) != 0 || (crate::loader::image_size(base)..1 << 47).contains(&at(RVA_IAT_CREATE))
+}
+
 /// From DllMain: hook the device's making as early as can be, before the game
 /// makes its pipelines. `base`: the title of build 1.0.2.1 (checked by the caller).
 pub(crate) fn early(base: usize) {
     if base == 0 || BASE.load(Ordering::Acquire) != 0 {
         return;
     }
-    if !claim() {
+    if !claim("DWSSnow-run") {
         return; // an old DWSSnow.asi does it
     }
     BASE.store(base, Ordering::Release);
@@ -474,22 +489,22 @@ pub(crate) fn early(base: usize) {
     }
 }
 
-/// One snow per process: the same lock the old DWSSnow.asi takes, so whichever
-/// comes first does it and the other stays idle.
+/// Whether this is the first in the process to take the lock `name`. One snow per process: the same
+/// lock the old DWSSnow.asi takes, so whichever comes first does it and the other stays idle.
 #[cfg(not(test))]
-fn claim() -> bool {
+pub(crate) fn claim(name: &str) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     // SAFETY: plain calls; the handle is kept for the process' life.
     unsafe {
-        let name: Vec<u16> = format!("Local\\DWSSnow-run-{}", GetCurrentProcessId()).encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = format!("Local\\{name}-{}", GetCurrentProcessId()).encode_utf16().chain([0]).collect();
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
     }
 }
 
 #[cfg(test)]
-fn claim() -> bool {
+pub(crate) fn claim(_: &str) -> bool {
     false
 }
 
@@ -860,6 +875,7 @@ impl Worker {
         if !falling && !self.far.lets_go(base, now) {
             return;
         }
+        self.showers.snow(falling.then(|| crate::settings::value(crate::settings::SNOW_QUICK)));
         // After the rain has its light: what falls farther off is made into the same.
         if falling {
             self.showers.none();
@@ -1228,6 +1244,7 @@ fn worker() {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut w, base))).is_err() {
         tracing::error!("snow: ended by an error of its own");
         w.showers.none();
+        w.showers.snow(None);
         w.far.rains(false);
         w.restore(base);
     }
@@ -1303,6 +1320,8 @@ fn run(w: &mut Worker, base: usize) {
 thread_local! {
     /// A test's thread has it as running, for the menu's Snow page.
     pub(crate) static PRETEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What [`set`] was last told there.
+    pub(crate) static TOLD: std::cell::Cell<(bool, bool, u8)> = const { std::cell::Cell::new((false, false, 0)) };
 }
 
 /// Whether native snow runs (here, or by an old DWSSnow.asi).
@@ -1320,6 +1339,8 @@ static BY_WEATHER: AtomicU8 = AtomicU8::new(kinds::HEAVY);
 /// Snow on the ground, and the weather's rain and snow falling as snow, of such a kind by the weather;
 /// false without native snow.
 pub(crate) fn set(ground: bool, falling: bool, kind: u8) -> bool {
+    #[cfg(test)]
+    TOLD.set((ground, falling, kind));
     BY_WEATHER.store(kind, Ordering::Relaxed);
     let flags = i32::from(ground) | i32::from(falling) << 1;
     let changed = if OURS.load(Ordering::Acquire) {
@@ -1333,6 +1354,14 @@ pub(crate) fn set(ground: bool, falling: bool, kind: u8) -> bool {
         tracing::info!("snow: native snow: ground {ground}, falling {falling}");
     }
     true
+}
+
+pub(crate) use tracks::{Passed, dry_him};
+
+/// How wet the ground is, at each of the game's weather updates, by what went by since the last one. Nothing without
+/// native snow.
+pub(crate) fn ground(passed: Passed) {
+    tracks::Ground::goes_on(passed);
 }
 
 /// An old DWSSnow.asi: one value shared with it (`Local\\DWSSnow-<process id>`),

@@ -13,15 +13,8 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: This mod, your layer (VODKA, larp, VIctory, darner...) and ViceHook
-      placeholder: "mod 0.5.2, VODKA 0.7.6, ViceHook 0.3.3"
-    validations:
-      required: true
-  - type: dropdown
-    id: fix
-    attributes:
-      label: Is Dynamic Weather Fix turned OFF in your launcher?
-      options: ["Yes, it is off", "No, it is on", "My launcher has no such option", "I don't know"]
+      description: This mod, your launcher, and ViceHook or VISE
+      placeholder: "mod 0.9.2, your launcher 2.5.0, ViceHook 0.30.0"
     validations:
       required: true
   - type: input
@@ -33,6 +26,6 @@ body:
     id: files
     attributes:
       label: Log and settings
-      description: Drag in DynamicWeatherSeasons.log and DynamicWeatherSeasons.ini from the mods folder. Copy the log before you start the game again, because each start overwrites it.
+      description: Drag in DynamicWeatherSeasons.log and DynamicWeatherSeasons.ini. They are next to ViceHook.dll. If the mod did not start, look next to DynamicWeatherSeasons.asi too. Copy the log before you start the game again, because each start overwrites it.
     validations:
       required: true
