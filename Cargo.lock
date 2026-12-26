@@ -78,7 +78,7 @@ version = "0.1.0"
 
 [[package]]
 name = "dynamic-weather-seasons"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "blake3",
  "darner-shader",

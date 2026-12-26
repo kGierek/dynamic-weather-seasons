@@ -445,7 +445,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Darner: its crates darner-shader and darner-tracy (release 2026.12.24.04)
+Darner: its crates darner-shader and darner-tracy (release 2026.12.25.01)
 ==============================================================================
 
 GPL-3.0-or-later, see LICENSE. The source is in the folder vendor, and the projects it comes from are named

@@ -1,4 +1,4 @@
-# Darner's crate `darner-shader` (release 2026.12.24.04), unchanged but for this file and without its tests' folder.
+# Darner's crate `darner-shader` (release 2026.12.25.01), unchanged but for this file and without its tests' folder.
 # Its credits: NOTICE.md. Its licence: ../../LICENSE.
 [package]
 name = "darner-shader"

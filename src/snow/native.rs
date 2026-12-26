@@ -334,7 +334,7 @@ fn patched_for(code: *const u8, size: usize) -> Option<(&'static [u8], &'static 
             let e = match std::panic::catch_unwind(|| builder::build(swap.patch, src)) {
                 Ok(Ok(b)) => {
                     let ours: &'static [u8] = Box::leak(b.into_boxed_slice());
-                    if !DARNER.load(Ordering::Acquire) || pack::ready(swap.name, ours) {
+                    if !DARNER.load(Ordering::Acquire) || pack::ready(swap.name, src, ours) {
                         return Ok(ours);
                     }
                     "it is not in Darner's pack yet"

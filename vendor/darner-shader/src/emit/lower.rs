@@ -78,6 +78,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: each `cbufferLoadLegacy` of the lowered IR, before clean-up, on a root constant
+    /// buffer of [`Self::rooted`]: whether the host's zero goes into its row.
+    #[cfg(test)]
+    pub(super) rooted_rows: Vec<bool>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -810,6 +814,8 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// With `exchange` and [`with_own_turns`]: see [`own_turns`].
+    own_turns: HashSet<Site>,
     ray_budget_mask: bool,
     probe_history: bool,
     probe_taps: Option<reflection_color::ProbeTaps>,
@@ -1255,6 +1261,48 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// The first-lane reads by which the lanes of a loop take turns (one descriptor a round):
+/// `v_readfirstlane_b32 s, v` and `v_cmp_eq_u32 m, s, v` (or `v_cmpx_eq_u32 s, v`, whose `m` is
+/// EXEC) of the same `v` in the test of a loop
+/// each lane leaves on its own ([`own_loop_tests`]), where the lane's own bit of `m` is part of
+/// what decides whether it leaves.
+///
+/// A lane acts on `s` in the round in which `s` is its own value and in no other, so it does not
+/// matter to it whose turn the other half of a console wave has meanwhile: each host wave may
+/// take the first lane of its own. An exchange is no way here: its two barriers are for every
+/// thread of the group, and the lanes go around a different number of times. With one value in
+/// the group all leave after one round, and nothing is seen. With two, those that left stand at
+/// the next barrier behind the loop while the others are at the loop's, and each half reads what
+/// the other has put down for something else (`1f1fbd86759b3da2`, the projected decals' tiles:
+/// where two meshes meet in a tile, its sphere was made of other corners, another time each
+/// frame, and the tile lost its decals: squares of 8 x 8 pixels without them).
+fn own_turns(p: &Program, st: &Structured) -> HashSet<Site> {
+    let tests = own_loop_tests(st).unwrap_or_default();
+    let mut reads = HashSet::new();
+    for (b, block) in p.blocks.iter().enumerate().filter(|&(b, _)| tests.get(b).copied().unwrap_or(false)) {
+        let LaneExit::Branch { when, .. } = st.exits[b] else { continue };
+        let decides = st.bools.support(when);
+        for (i, read) in block.insts.iter().enumerate().filter(|(_, i)| i.name() == "v_readfirstlane_b32") {
+            let (Fields::Valu(f), Some(&(_, first))) = (&read.fields, read.writes.first()) else { continue };
+            let Some(&Operand::Vector { reg, .. }) = f.src.first() else { continue };
+            let Some(own) = read.read(Reg::V(reg)) else { continue };
+            let compared = block.insts[i + 1..].iter().any(|c| {
+                let Fields::Valu(f) = &c.fields else { return false };
+                matches!(c.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
+                    && f.sdwa.is_none()
+                    && f.dpp.is_none()
+                    && f.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if c.read(Reg::S(code)) == Some(first)))
+                    && f.src.iter().any(|o| matches!(*o, Operand::Vector { reg, .. } if c.read(Reg::V(reg)) == Some(own)))
+                    && c.writes.iter().any(|w| decides.contains(&Atom::Lane(w.1)))
+            });
+            if compared {
+                reads.insert((b, i));
+            }
+        }
+    }
+    reads
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -2566,6 +2614,12 @@ static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: the group barriers the lowering added for its own dwords.
+    pub(super) static TEST_MEETINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
     /// ([`user_zero_wanted`]), whatever the host and the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -2603,6 +2657,22 @@ pub fn with_rooted<R>(rooted: bool, f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// See [`with_unknown_rows`].
+    static UNKNOWN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the reads of a table's constants in root constant buffers ([`with_rooted`]) at rows the driver does not know, where the
+/// host wants that at all (`super::shader::USER_ZERO`), or at the rows the code names, as without this: a pixel program of a mesh-shader
+/// pipeline, the only kind seen to read them wrong, wants the first. (Asked for by the maker of the pack. The translations that Darner's
+/// own renderer keeps stay as they are.)
+pub fn with_unknown_rows<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = UNKNOWN_ROWS.replace(on);
+    let out = f();
+    UNKNOWN_ROWS.set(before);
+    out
+}
+
+thread_local! {
     /// See [`with_tables`]: how many words fewer than its stage's a program may take, where it is asked for.
     static TABLES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -2619,6 +2689,20 @@ pub(super) fn with_table_words<R>(less: Option<u32>, f: impl FnOnce() -> R) -> R
     let before = TABLES.replace(less);
     let out = f();
     TABLES.set(before);
+    out
+}
+
+thread_local! {
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`] true everywhere): none asks its quad and none leaves
+/// at the kill, and the export discards the killed ones. The others keep their quad partners. (From VODKA, SousaTrashBin's.)
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    let before = KILLS_GO_ON.replace(true);
+    let out = f();
+    KILLS_GO_ON.set(before);
     out
 }
 
@@ -2711,6 +2795,19 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_own_turns`].
+    static OWN_TURNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the first-lane reads of [`own_turns`] taken from each host wave's own first
+/// lane, where a console wave64 runs as two waves of 32: no meeting of the group stands in a loop
+/// its lanes leave one after the other. (Asked for by the maker of the pack. Without it every
+/// program comes out as it did.)
+pub fn with_own_turns<R>(f: impl FnOnce() -> R) -> R {
+    let was = OWN_TURNS.replace(true);
+    let r = f();
+    OWN_TURNS.set(was);
+    r
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -2758,10 +2855,11 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
 /// such a lane reads dword 0, where it otherwise reads at whatever its address register
 /// holds (the result is dropped either way; `Lower::ds`). For the programs
-/// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
-/// before.
-pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
+/// [`super::by_hash::idle_lds_reads`] names, and for those a caller further out asked it for
+/// (the maker of the pack), so that every other program is lowered as before.
+pub fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = IDLE_LDS_READS.get();
+    IDLE_LDS_READS.set(on || was);
     let r = f();
     IDLE_LDS_READS.set(was);
     r
@@ -3159,6 +3257,12 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        if super::radeon().is_some() && x.native.stage == HwStage::Cs {
+            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+            s.coherent_views = insts().any(|i| i.name() == "s_barrier")
+                && insts().any(|i| memory(i) && i.name().contains("load"))
+                && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3411,6 +3515,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let own_turns = match &exchange {
+            Some((_, false, _)) if OWN_TURNS.get() => own_turns(p, x.st),
+            _ => HashSet::new(),
+        };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -3499,6 +3607,7 @@ impl<'a> Lower<'a> {
             second_pair: if LOCAL_WAVES.get() { None } else { second_pair },
             lane_batch: HashMap::new(),
             own_bits,
+            own_turns,
             exchange,
             clane: None,
             pair: None,
@@ -4313,6 +4422,12 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let rooted_rows = {
+            let rooted = self.s.root_cbvs.iter().filter(|r| r.0 >= super::shader::ROOTED_CBV).map(|r| r.1);
+            // (Without a zero none has it: no row is a handle.)
+            rooted.flat_map(|h| self.s.m.rows_with(h, self.user_zero.unwrap_or(h))).collect()
+        };
         let dxil = {
             let _zone = darner_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4322,6 +4437,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            rooted_rows,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -4767,22 +4884,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -4792,6 +4894,34 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// Row `row` of a constant buffer, plus a dword the host sets to 0 where the driver must not
+    /// know the row when it compiles the program (`USER_ZERO`, which says why); `row` itself
+    /// elsewhere, and for the load of that dword.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    /// [`Self::unknown_row`] of a table's root constant buffer, whose programs can do without ([`with_unknown_rows`]).
+    fn rooted_row(&mut self, at: usize, row: V) -> V {
+        if UNKNOWN_ROWS.get() { self.unknown_row(at, row) } else { row }
+    }
+
+    /// The dword [`Self::unknown_row`] adds, where it adds one.
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        if self.user_zero.is_none() {
+            self.user_zero_loading = true;
+            self.user_zero = Some(self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0));
+            self.user_zero_loading = false;
+        }
+        self.user_zero
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -6182,6 +6312,8 @@ impl<'a> Lower<'a> {
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
         self.meets.push(self.ir_block(block));
+        #[cfg(test)]
+        TEST_MEETINGS.set(TEST_MEETINGS.get() + 1);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -7431,6 +7563,12 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
         if !self.s.pixel || at != Some(self.cur_ir) {
+            return Ok(t);
+        }
+        if KILLS_GO_ON.get() {
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
@@ -9317,7 +9455,7 @@ impl<'a> Lower<'a> {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k as u32);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
+                let x = self.cbuffer_dword(h, a, self.rooted_register(src).is_some());
                 both.push((x, r));
             }
             let both = self.end_guarded(at, &both);
@@ -9420,7 +9558,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        if self.rooted_register(src).is_some() {
+        let rooted = self.rooted_register(src).is_some();
+        if rooted {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
         }
         let mut rows: HashMap<u32, V> = HashMap::new();
@@ -9432,6 +9571,7 @@ impl<'a> Lower<'a> {
                         Some(&r) => r,
                         None => {
                             let ri = self.s.m.i32(byte >> 4);
+                            let ri = if rooted { self.rooted_row(c, ri) } else { ri };
                             let r = self.s.op(
                                 c,
                                 "cbufferLoadLegacy.i32",
@@ -9449,7 +9589,7 @@ impl<'a> Lower<'a> {
                 None => {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    self.cbuffer_dword(h, a, rooted)
                 }
             };
             self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9791,8 +9931,11 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
-    fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+    /// The dword at a computed byte address of a constant buffer. `rooted`: one of a table's that
+    /// is a root constant buffer, whose row the driver must not know ([`Self::rooted_row`]) where
+    /// the address comes out a constant. The zero goes into the address, as whole rows: the
+    /// clean-up still sees which dwords share a row.
+    fn cbuffer_dword(&mut self, h: V, a: V, rooted: bool) -> V {
         let c = self.cur;
         // Its place in the row, where the address tells it (a record's stride and the offset in
         // it): the row is read at its first byte, one read for all its dwords.
@@ -9805,7 +9948,14 @@ impl<'a> Lower<'a> {
             _ => a,
         };
         let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let at = match if rooted && UNKNOWN_ROWS.get() { self.row_zero() } else { None } {
+            Some(zero) => {
+                let rows = self.s.m.bin(c, Bin::Shl, zero, four);
+                self.s.m.bin(c, Bin::Add, a, rows)
+            }
+            None => a,
+        };
+        let ri = self.s.m.bin(c, Bin::LShr, at, four);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -11252,6 +11402,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let h = self.s.root_cbv_handle(register);
         let row = self.s.m.i32(at / 4);
+        let row = self.rooted_row(c, row);
         let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
         self.s.m.extract(c, r, at % 4)
     }
@@ -12596,6 +12747,9 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
+                    if self.own_turns.contains(&(self.cur_ir, self.cur_inst)) {
+                        return int(self, mine);
+                    }
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
@@ -15704,12 +15858,13 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
+            let rooted = self.rooted_register(src).is_some();
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
                     Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
+                    None => self.cbuffer_dword(h, a, rooted),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }

@@ -1,4 +1,4 @@
-# Darner's crate `darner-tracy` (release 2026.12.24.04), unchanged but for this file: here it does nothing.
+# Darner's crate `darner-tracy` (release 2026.12.25.01), unchanged but for this file: here it does nothing.
 [package]
 name = "darner-tracy"
 version = "0.1.0"

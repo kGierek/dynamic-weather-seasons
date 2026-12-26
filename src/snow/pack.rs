@@ -26,8 +26,6 @@ mod binds;
 const TAG: &[u8; 8] = b"HUSTLER2";
 const HEAD: usize = 16;
 const ENTRY: usize = 56;
-/// The version of Darner's step that makes the pack, in the note beside it: another one may want other programs.
-const STEP: &str = "3";
 /// Its numbers of a pixel program's two forms: with the quad mask, and as it is.
 const FORMS: [(u8, bool); 2] = [(2, false), (0, true)];
 /// Where its view heap ends, and its view of nothing (`darner-pack`).
@@ -40,24 +38,29 @@ const STACK: usize = 64 << 20;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Card {
     nvidia: bool,
+    /// For AMD's, which kind, if the pack is from a Darner that tells them apart.
     amd: bool,
+    kind: Option<emit::Radeon>,
     lanes: u32,
+    rays: bool,
 }
 
 impl Card {
-    /// From the note: the game's hash, the card (`nvidia-32`), the step's version, the pack's length.
+    /// From the note: the game's hash, the card (`nvidia-32`, `amd-64-later`), the step's version, the pack's length. What the version
+    /// is does not matter: [`way`] looks at what the pack has.
     fn of(note: &str, bytes: u64) -> Result<Card, &'static str> {
         let words: Vec<&str> = note.split_whitespace().collect();
-        let [_, card, step, len] = words[..] else { return Err("its note is another one") };
-        if step != STEP {
-            return Err("it is of another version");
-        }
+        let [_, card, _, len] = words[..] else { return Err("its note is another one") };
         if len.parse() != Ok(bytes) {
             return Err("its note is for another one");
         }
-        let (maker, lanes) = card.split_once('-').ok_or("its card is not known")?;
-        let lanes = lanes.parse().map_err(|_| "its card is not known")?;
-        matches!(maker, "nvidia" | "amd" | "other").then_some(Card { nvidia: maker == "nvidia", amd: maker == "amd", lanes }).ok_or("its card is not known")
+        let unknown = "its card is not known";
+        let mut words = card.split('-');
+        let (maker, lanes) = (words.next().unwrap_or_default(), words.next().and_then(|l| l.parse().ok()).ok_or(unknown)?);
+        let rest: Vec<&str> = words.collect();
+        let kind = [("rdna2", emit::Radeon::Rdna2), ("later", emit::Radeon::Later)].into_iter().find(|k| rest.contains(&k.0)).map(|k| k.1);
+        let card = Card { nvidia: maker == "nvidia", amd: maker == "amd", kind, lanes, rays: !rest.contains(&"without") };
+        matches!(maker, "nvidia" | "amd" | "other").then_some(card).ok_or(unknown)
     }
 }
 
@@ -132,15 +135,17 @@ pub(super) fn state() -> String {
 }
 
 /// Whether the game may draw with `container` now. If not it is put into the pack, on a thread of its own, for the next start.
-pub(super) fn ready(name: &'static str, container: &'static [u8]) -> bool {
+/// `games`: the game's own program, in whose place it is to be.
+pub(super) fn ready(name: &'static str, games: &[u8], container: &'static [u8]) -> bool {
     let Some(Ok(pack)) = PACK.get() else { return false };
     let hash = hash(container);
     if FORMS.iter().all(|f| pack.has.contains(&(hash, f.0))) {
         return true;
     }
+    let games = games.to_vec();
     let work = move || {
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let done = std::panic::catch_unwind(|| convert(hash, container, pack.card).and_then(|made| put(&pack.path, hash, &made)));
+        let done = std::panic::catch_unwind(|| way(&pack.path, &games, pack.card).and_then(|way| convert(container, pack.card, way)).and_then(|made| put(&pack.path, hash, &made)));
         match done.unwrap_or_else(|_| Err("the converter gave up".to_owned())) {
             Ok(()) => {
                 tracing::info!("snow: {name} shader {hash:016x} made for Darner: it is used from the next start on");
@@ -161,26 +166,66 @@ pub(crate) fn news() -> bool {
 /// A program for the pack: its stage's number, its binding data, its code.
 type Made = (u8, Vec<u8>, Vec<u8>);
 
+/// How a Darner makes its programs, where one version does it otherwise than another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Way {
+    /// Lanes that take turns in a loop ask their own half of the console's wave alone.
+    turns: bool,
+    /// A table's constants are read at rows the driver does not know: in the programs that may stand behind a mesh program.
+    rows: bool,
+}
+
+const WAYS: [Way; 3] = [Way { turns: true, rows: true }, Way { turns: true, rows: false }, Way { turns: false, rows: false }];
+
 /// Both forms of a pixel program, as Darner makes them of the game's (`darner-pack`, `set_card` and `form`).
-fn convert(_hash: u64, container: &[u8], card: Card) -> Result<Vec<Made>, String> {
+fn convert(container: &[u8], card: Card, way: Way) -> Result<Vec<Made>, String> {
     emit::set_view_heap_limit(LAST_VIEW);
     emit::set_view_title_limit(NULL_VIEW);
     emit::set_no_root_lists();
     emit::set_host_nvidia(card.nvidia);
     emit::set_host_amd(card.amd);
+    emit::set_radeon(card.kind);
     emit::set_host_max_wave(card.lanes);
     emit::set_lean(card.nvidia);
-    emit::set_host_ray_queries(true);
+    emit::set_host_ray_queries(card.rays);
     let whole = Container::parse(container).map_err(|e| e.to_string())?;
     let part = whole.part(FourCC::DXIL).ok_or("no program in it")?;
     let all = darner_shader::native_programs(part.data).map_err(|e| e.to_string())?;
     let native = all.into_iter().find(|p| matches!(p.stage, HwStage::Ps)).ok_or("no pixel program in it")?;
     let form = |(stage, quad): (u8, bool)| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-        let host = emit::with_rooted(true, || emit::with_tables(true, made)).map_err(|e| e.to_string())?;
+        let bound = || emit::with_unknown_rows(way.rows, || emit::with_rooted(true, || emit::with_tables(true, made)));
+        let host = if way.turns { emit::with_own_turns(bound) } else { bound() }.map_err(|e| e.to_string())?;
         Ok((stage, binds::written(&host, &native, &[])?, host.dxil))
     };
     FORMS.into_iter().map(form).collect()
+}
+
+/// How the Darner that made this pack makes its programs: as it made the game's own, `games`, which stands in there. No version of Darner has to
+/// be known for that. If nothing we can do binds the same as what it made, ours would not be drawn, or drawn wrong: then they stay out.
+fn way(path: &Path, games: &[u8], card: Card) -> Result<Way, String> {
+    let said = |e: std::io::Error| e.to_string();
+    let (mut file, hash) = (File::open(path).map_err(said)?, hash(games));
+    let list = rows(&mut file)?;
+    let mut its = Vec::new();
+    for (stage, _) in FORMS {
+        let row = list.iter().find(|r| (u64_at(*r, 0), r[8], r[9]) == (hash, stage, 0)).ok_or("the game's own is not in the pack")?;
+        let mut binds = vec![0; u32_at(row, 48) as usize];
+        let mut code = vec![0; u32_at(row, 12) as usize];
+        file.seek(SeekFrom::Start(u64_at(row, 16))).and_then(|_| file.read_exact(&mut binds)).and_then(|()| file.read_exact(&mut code)).map_err(said)?;
+        its.push((stage, binds, code));
+    }
+    let (way, same) = closest(&its, |way| convert(games, card, way)).ok_or("this Darner makes its programs otherwise")?;
+    tracing::info!("snow: Darner's own {hash:016x} is made as we do it: {way:?}, {}", if same { "to the last byte" } else { "it binds the same" });
+    Ok(way)
+}
+
+/// The first way that makes the same as `its`, else the first that binds the same, and whether all is the same.
+fn closest(its: &[Made], made: impl Fn(Way) -> Result<Vec<Made>, String>) -> Option<(Way, bool)> {
+    let all: Vec<(Way, Vec<Made>)> = WAYS.into_iter().filter_map(|way| Some((way, made(way).ok()?))).collect();
+    let binds = |m: &[Made]| m.len() == its.len() && m.iter().zip(its).all(|(a, b)| (a.0, &a.1) == (b.0, &b.1));
+    let same = all.iter().find(|(_, m)| m == its).map(|(way, _)| (*way, true));
+    same.or_else(|| all.iter().find(|(_, m)| binds(m)).map(|(way, _)| (*way, false)))
 }
 
 /// Puts the programs into the room behind the list: first what they are, from its end, then their rows, and at last how many there are.
@@ -281,6 +326,22 @@ mod tests {
     }
 
     #[test]
+    fn ours_are_made_as_darner_made_the_games() {
+        let of = |binds: &[u8], code: &[u8]| vec![(2, binds.to_vec(), code.to_vec()), (0, binds.to_vec(), code.to_vec())];
+        let its = of(b"binds", b"code");
+        let made = |all: [Option<Vec<Made>>; 3]| closest(&its, move |way| all[WAYS.iter().position(|w| *w == way).unwrap()].clone().ok_or_else(String::new));
+        let (same, binds, no) = (Some(of(b"binds", b"code")), Some(of(b"binds", b"other")), Some(of(b"others", b"code")));
+        assert_eq!(made([binds.clone(), same.clone(), None]), Some((WAYS[1], true)));
+        assert_eq!(made([no.clone(), None, binds]), Some((WAYS[2], false)));
+        assert_eq!(made([no.clone(), no, None]), None);
+        // One whose program is not in there says so.
+        let path = folder("way").join("render.pack");
+        std::fs::write(&path, pack(200, &[(7, 2, 0, b"binds", b"the code"), (7, 0, 0, b"b", b"c")])).unwrap();
+        let card = Card { nvidia: true, amd: false, kind: None, lanes: 32, rays: true };
+        assert!(way(&path, b"nothing", card).unwrap_err().contains("not in the pack"));
+    }
+
+    #[test]
     fn a_full_pack_is_left_alone() {
         let path = folder("full").join("render.pack");
         let before = pack(2, &[(7, 2, 0, b"binds", b"the code"), (7, 0, 0, b"b", b"c")]);
@@ -299,8 +360,14 @@ mod tests {
             open(&[at.join("native"), at.clone()])
         };
         let pack = with(format!("0123abcd nvidia-32 3 {}\n", bytes.len())).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((pack.card, pack.has), (Card { nvidia: true, amd: false, lanes: 32 }, HashSet::from([(7, 2), (7, 0)])));
-        for note in [format!("0123abcd nvidia-32 4 {}", bytes.len()), "0123abcd nvidia-32 3 5".to_owned(), format!("0123abcd voodoo-1 3 {}", bytes.len()), String::new()] {
+        assert_eq!((pack.card, pack.has), (Card { nvidia: true, amd: false, kind: None, lanes: 32, rays: true }, HashSet::from([(7, 2), (7, 0)])));
+        // Whatever version of Darner it is from, and for each card any of them knows.
+        assert!(with(format!("0123abcd nvidia-32 4 {}", bytes.len())).is_ok());
+        for (word, kind, rays) in [("amd-64", None, true), ("amd-64-later", Some(emit::Radeon::Later), true), ("amd-64-rdna2-without-rays", Some(emit::Radeon::Rdna2), false)] {
+            let card = with(format!("0123abcd {word} 3 {}", bytes.len())).unwrap_or_else(|e| panic!("{e}")).card;
+            assert_eq!(card, Card { nvidia: false, amd: true, kind, lanes: 64, rays });
+        }
+        for note in ["0123abcd nvidia-32 3 5".to_owned(), format!("0123abcd voodoo-1 3 {}", bytes.len()), String::new()] {
             assert!(with(note).is_err());
         }
     }
