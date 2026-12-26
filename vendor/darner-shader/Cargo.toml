@@ -1,0 +1,27 @@
+# Darner's crate `darner-shader` (release 2026.12.24.04), unchanged but for this file and without its tests' folder.
+# Its credits: NOTICE.md. Its licence: ../../LICENSE.
+[package]
+name = "darner-shader"
+description = "Xbox shader containers (DXBC/DXIL + precompiled GFX10) to host shaders."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+thiserror = "2.0.21"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+blake3 = "1.8.7"
+darner-tracy = { path = "../darner-tracy" }
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }
+windows = { version = "0.62.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[features]
+host = ["dep:windows"]
+diagnostics = []

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::super::builder::fnv1a;
 use super::{AREA_FROM, RVA_CITY_AREA, RVA_GROUNDTEX, RVA_SNOWREND, RVA_WHITETEX, rd, wr, wr_const};
@@ -44,6 +44,20 @@ use soles::{Print, Said, Sole};
 pub(super) use wet::Ground;
 pub(crate) use wet::{Passed, frame as dry_him};
 use wind::Swept;
+
+/// See [`marks::ANEW`].
+pub(super) fn stands_anew(slept: bool) {
+    marks::ANEW.fetch_add(1, Ordering::Relaxed);
+    if slept {
+        marks::SLEPT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// See [`marks::BEDS`].
+pub(super) fn keep_beds_in(file: std::path::PathBuf) {
+    let _ = marks::PARKED.set(file.with_extension("parked"));
+    let _ = marks::BEDS.set(file);
+}
 
 /// The place a vector of the game's says, for [`super::shed`].
 pub(super) fn place(v: [f32; 4]) -> [f32; 3] {
@@ -319,6 +333,10 @@ fn thinned(press: u8) -> u8 {
 /// The large picture has no room for how the snow is pressed: a line only one vehicle rolled has this
 /// much of it (of 255), and so much is all of the snow for the pass, pressed down.
 const ONCE: u8 = 128;
+/// The game's own shader knows nothing of that and would show all of the snow there: with it, it is thin snow.
+fn once() -> u8 {
+    if super::plain() { THINNEST } else { ONCE }
+}
 /// What a tyre's pattern repeats after (m): the pass draws it. It has it from the points of a wheel's
 /// dent, in turns as on a chessboard: one says which way the wheel rolled, in so many steps of a turn, and
 /// how far the pattern had come there, in so many steps of its length; the next one how far to the left or
@@ -402,6 +420,10 @@ const LINGER: u64 = 600;
 /// while pictures and frames come as they should.
 const MOST_FAR: usize = 8;
 const MOST_NEAR: usize = 64;
+/// Darner has a new picture some ms after it was told of it ([`tell`]), and until then shows what it had from the
+/// same place in memory, or holds the frame up for it. So there a picture is used only so long after it was made,
+/// the large one after three times that.
+const LATE: Duration = Duration::from_millis(30);
 /// A wheel's place in memory is about this far ahead of the car on the screen (s; by how far
 /// tracks were off in screenshots). Lines are drawn on by the time the picture takes to make
 /// and a quarter of the time to the next, less this, for that picture only: a track that
@@ -1516,8 +1538,9 @@ impl Sheet {
             to.copy_from_slice(&self.cover[at..at + 4]);
             if self.fine.is_empty() {
                 // No room for what is only pressed: there it is a little less snow.
+                let once = once();
                 for (to, first) in to.iter_mut().zip(&self.first[at..at + 4]) {
-                    *to = (*to).min(ONCE + (u16::from(of_red(first >> 11)) * u16::from(255 - ONCE) / 255) as u8);
+                    *to = (*to).min(once + (u16::from(of_red(first >> 11)) * u16::from(255 - once) / 255) as u8);
                 }
             }
         }
@@ -1671,7 +1694,9 @@ impl Sheet {
     fn put(&mut self, was: &[(usize, u64)]) {
         let row = self.side / 4;
         for &(i, had) in was {
-            self.spread(i % row, i / row, (self.packed[i] ^ had) & !0x1F_001F != 0);
+            // A record's or a tile's is all of it, also where it is as the ground's there: that may be pressed, which only
+            // the points know, and the tracks 60 m away were on the roofs here.
+            self.spread(i % row, i / row, (self.packed[i] ^ had) & !0x1F_001F != 0 || coats::is_said(i, row));
         }
     }
 
@@ -2255,6 +2280,9 @@ fn far_thread(shared: &Shared) {
         }
         let tex = make(base, &s.packed, side, BC1, false);
         was.into_iter().rev().for_each(|(i, p)| s.packed[i] = p);
+        if tex != 0 && super::darner() {
+            std::thread::sleep(LATE * 3);
+        }
         let mut f = held(&shared.far);
         if tex == 0 {
             // Too large for it, maybe: the next smaller one from now on.
@@ -2779,6 +2807,8 @@ pub(super) struct Tracks {
     took: f32,
     now: usize,
     old: Old,
+    /// Pictures made that are not used yet, when they were (see [`LATE`]), and the vehicles in each.
+    late: VecDeque<(Instant, Tile, Vec<Bared>)>,
     failed: u32,
     /// The game makes no small picture with a colour for each point: it gets it in BC1.
     coarse: bool,
@@ -2836,6 +2866,7 @@ impl Tracks {
             took: 0.0,
             now: 0,
             old: Old::default(),
+            late: VecDeque::new(),
             failed: 0,
             coarse: false,
             made: 0,
@@ -2899,6 +2930,9 @@ impl Tracks {
         if let Some(s) = &mut self.sheet {
             s.now = now;
         }
+        // Not the picture's own: there is none yet as the first vehicles are seen.
+        self.marks.bubble = Bubble { cam: [cam[0], cam[1]], ..self.bubble };
+        self.marks.last = self.player.last();
         self.turn = (self.turn + 1) % TURNS;
         if now >= self.next_find {
             self.next_find = now + FINDS;
@@ -2918,9 +2952,6 @@ impl Tracks {
         for (n, set) in todo.into_iter().enumerate() {
             let Some(mut had) = Had::look(self.had.remove(&set), set) else { continue };
             let whose = self.player.whose(set);
-            if self.with_cars {
-                self.coats.look(base, set, n < near, now);
-            }
             if now >= had.ask {
                 had.ask = now + 1000;
                 let pulls = player::pulls(base, set);
@@ -3026,7 +3057,9 @@ impl Tracks {
                 self.dirty |= self.sheet.as_mut().is_some_and(|s| s.draw(&l));
                 keep.push(l);
             }
-            if self.with_marks && here {
+            // What has bare ground under it has all its snow on it, and what came over the snow has neither.
+            self.marks.only_who = !self.with_marks;
+            if (self.with_marks || self.with_cars) && here {
                 let mean = ground.iter().map(|&z| f32::from(z)).sum::<f32>() / ground.len().max(1) as f32 / PARTS;
                 let under = self.marks.vehicle(base, set, rolled, mean, self.snowing, now, whose, || player::empty(base, set));
                 if let Some(l) = under {
@@ -3036,7 +3069,13 @@ impl Tracks {
                     }
                 }
             }
+            if self.with_cars {
+                self.coats.look(base, set, n < near, self.marks.came_there(set), now);
+            }
             self.had.insert(set, had);
+        }
+        if self.marks.slept_now() {
+            self.coats.night();
         }
         self.near = close_by;
         for (l, stays) in self.marks.gone(cam, self.reach, self.snowing, now) {
@@ -3078,7 +3117,7 @@ impl Tracks {
         if let Some(t) = self.last {
             self.gap = self.gap * 0.7 + t.elapsed().as_secs_f32().min(0.05) * 0.3;
         }
-        let lead = LEAD + self.took + self.gap * 0.25;
+        let lead = LEAD + self.took + self.gap * 0.25 + if super::darner() { LATE.as_secs_f32() } else { 0.0 };
         let mut was = Noted::default();
         for l in self.wheels.values().filter_map(|w| w.ahead(lead)) {
             sheet.draw_noting(&l, Some(&mut was));
@@ -3119,23 +3158,38 @@ impl Tracks {
             }
             return;
         }
-        {
-            let mut t = held(&TILE);
-            let mut riders = t.riders.take().unwrap_or_default();
-            riders.now(&self.bared);
-            *t = Tile { tex, blocks: sheet.fine.is_empty(), water: !sheet.fine.is_empty() && self.water.is(sheet.from), from: sheet.from, rend, when: self.bared_at, riders: Some(riders) };
-        }
+        let water = !sheet.fine.is_empty() && self.water.is(sheet.from);
+        self.late.push_back((Instant::now(), Tile { tex, blocks: sheet.fine.is_empty(), water, from: sheet.from, rend, when: self.bared_at, riders: None }, self.bared.clone()));
         if self.failed >= 20 {
             tracing::info!("snow tracks: small textures again");
         }
         (self.failed, self.lone) = (0, self.bared.first().map_or(0, Bared::lone));
         self.made += 1;
-        if self.now != 0 {
-            self.old.add(self.now);
+        self.show();
+    }
+
+    /// The snow pass takes the newest picture that may be used: the one just made, but on Darner (see [`LATE`]).
+    fn show(&mut self) {
+        while let Some((_, tile, bared)) = self.late.pop_front_if(|l| !super::darner() || l.0.elapsed() >= LATE) {
+            let tex = tile.tex;
+            {
+                let mut t = held(&TILE);
+                let mut riders = t.riders.take().unwrap_or_default();
+                riders.now(&bared);
+                *t = Tile { riders: Some(riders), ..tile };
+            }
+            if self.now != 0 {
+                self.old.add(self.now);
+            }
+            self.now = tex;
+            // From here on the look may have it used.
+            super::NEAR_TILE.store(true, Ordering::Release);
         }
-        self.now = tex;
-        // From here on the look may have it used.
-        super::NEAR_TILE.store(true, Ordering::Release);
+    }
+
+    /// Those not used yet never are.
+    fn drop_late(&mut self) {
+        self.late.drain(..).for_each(|(_, t, _)| self.old.add(t.tex));
     }
 
     /// Lets go of the textures no longer in use.
@@ -3163,6 +3217,7 @@ impl Tracks {
     /// The small picture may be out of place by now: not used till the next one.
     pub(super) fn pause(&mut self) {
         super::NEAR_TILE.store(false, Ordering::Release);
+        self.drop_late();
         self.dirty = true;
     }
 
@@ -3178,6 +3233,7 @@ impl Tracks {
         if self.on {
             self.on = false;
             super::NEAR_TILE.store(false, Ordering::Release);
+            self.drop_late();
             self.sheet = None;
             self.feet.clear();
             self.soles.clear();
@@ -3296,7 +3352,7 @@ impl Tracks {
             });
         }
         if let Some(s) = &self.sheet {
-            self.dirty_out |= self.water.look(base, to.water && hooked && !self.coarse, (s.from, NEAR_SPAN), cam[2], now);
+            self.dirty_out |= self.water.look(base, to.water && hooked && !self.coarse && !super::plain(), (s.from, NEAR_SPAN), cam[2], now);
         }
         (self.with_cars, self.snowing) = (to.cars, to.snowing);
         self.player.look(base, now);
@@ -3384,12 +3440,14 @@ impl Tracks {
             }
         }
         self.little.clear();
-        if hooked && !self.coarse {
+        // The game's own shader cannot read the words for them: there they are dents, as farther off.
+        if hooked && !self.coarse && !super::plain() {
             self.dirty_calm |= self.soles.look(mid, trod, now, |mid, by| held(&shared.lines).soles(mid, by, now));
         }
         // After many failures in a row, tried again only now and then.
         let may = self.old.len() <= MOST_NEAR && (self.failed < 20 || self.last.is_none_or(|t| t.elapsed().as_secs() >= 10));
         let since = self.last.map_or(u128::MAX, |t| t.elapsed().as_millis());
+        self.show();
         if hooked && may && self.wants(since) {
             self.hand_over(base, r);
         }
@@ -3433,8 +3491,98 @@ fn make<T>(base: usize, picture: &[T], side: usize, kind: u8, tile: bool) -> usi
         if tile {
             desc.0[0xD] |= 0x80;
         }
-        make(0x3EB2_F795_D1A8_1BC6, desc.0.as_ptr(), 0, 2, &fill, 8, 0, &zero, 0, 0)
+        let tex = make(0x3EB2_F795_D1A8_1BC6, desc.0.as_ptr(), 0, 2, &fill, 8, 0, &zero, 0, 0);
+        if tex != 0 && super::darner() {
+            tell(base, tex);
+            later(base, tex, fill.bytes);
+        }
+        tex
     }
+}
+
+/// Where a texture of [`make`] lies: it has no object of D3D's, only its memory.
+#[cfg(not(test))]
+fn memory(tex: usize) -> Option<usize> {
+    rd::<usize>(tex + 0x18).filter(|a| (0x10000..1 << 47).contains(a))
+}
+
+/// Tells Darner's native build that a new texture is written. It knows one that has only its memory by where it lies
+/// and how large it is, and reads that once. When another picture comes to lie there it takes it for the one it has,
+/// until it looks over all such memory again, some seconds later: so tracks of an old picture were seen where the new
+/// one lies, and went along with the player. But it reads the memory anew when somebody makes an object there, and
+/// when that goes it takes what comes next for new. So one is made and let go of, and nothing is written.
+#[cfg(not(test))]
+fn tell(base: usize, tex: usize) -> bool {
+    const AT_ADDRESS: usize = 133; // the console's CreatePlacedResourceX: an object in memory that is there already
+    const RELEASE: usize = 2;
+    type Make = unsafe extern "system" fn(usize, usize, *const [u32; 14], u32, usize, usize, *mut usize) -> i32;
+    let (width, height) = (rd::<u16>(tex + 0x38).unwrap_or(0), rd::<u16>(tex + 0x3A).unwrap_or(0));
+    let method = |object: usize, n: usize| rd::<usize>(object).and_then(|t| rd::<usize>(t + 8 * n)).filter(|&m| m > 0x10000);
+    let device = rd::<usize>(base + super::RVA_DEVICE).filter(|&d| d != 0);
+    let (at, create) = (memory(tex), device.and_then(|d| method(d, AT_ADDRESS)));
+    let mut hr = -1;
+    if let (Some(at), Some(device), Some(create), true) = (at, device, create, width != 0 && height != 0) {
+        // A D3D12_RESOURCE_DESC: two dimensions, one slice and one level, no target and nothing shaders write.
+        let mut desc = [0u32; 14];
+        (desc[0], desc[4], desc[6], desc[7], desc[8], desc[9]) = (3, width.into(), height.into(), 1 | 1 << 16, u32::from(rd::<u8>(tex + 0x3F).unwrap_or(0)), 1);
+        // SAFETY: Darner's device, whose method takes these ([`super::darner`]); the memory is that of a texture of ours.
+        // The object is nobody else's, and its memory not its own: with it nothing goes but itself.
+        unsafe {
+            let create: Make = std::mem::transmute(create);
+            let mut object = 0;
+            hr = create(device, at, &desc, 0, 0, 0, &mut object);
+            if hr >= 0 && let Some(release) = Some(object).filter(|&o| o > 0x10000).and_then(|o| method(o, RELEASE)) {
+                let release: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(release);
+                release(object);
+            }
+        }
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if hr >= 0 {
+            tracing::info!("snow tracks: the layer is told of each picture ({width} x {height})");
+        } else {
+            tracing::warn!("snow tracks: the layer cannot be told of a picture ({width} x {height}, memory {at:x?}, method {create:x?}, hr {hr:#x}): tracks may be in wrong places");
+        }
+    });
+    hr >= 0
+}
+
+/// Looks at the first pictures again a while after they were made: were they not whole then, the layer is told once more,
+/// of these and of all after them.
+#[cfg(not(test))]
+fn later(base: usize, tex: usize, bytes: usize) {
+    const LOOKS: usize = 40;
+    static LOOKED: AtomicUsize = AtomicUsize::new(0);
+    static COME_LATE: AtomicBool = AtomicBool::new(false);
+    let late = COME_LATE.load(Ordering::Relaxed);
+    if !late && LOOKED.fetch_add(1, Ordering::Relaxed) >= LOOKS {
+        return;
+    }
+    let was = some_of(tex, bytes);
+    // (It is not let go of for longer than that.)
+    let look = move || {
+        std::thread::sleep(LATE / 2);
+        let is = some_of(tex, bytes);
+        if is != was || late {
+            tell(base, tex);
+        }
+        if is != was && !COME_LATE.swap(true, Ordering::Relaxed) {
+            tracing::info!("snow tracks: the game has a picture in its memory only some time after it was made: the layer is told twice");
+        }
+    };
+    let _ = std::thread::Builder::new().name("dws-late".into()).spawn(look);
+}
+
+/// Some of what lies in a texture's memory, `None` if it cannot be read: whether the game has all of it there by the
+/// time it is back from [`make`].
+#[cfg(not(test))]
+fn some_of(tex: usize, bytes: usize) -> Option<u64> {
+    let at = memory(tex)?;
+    (0..64).try_fold(0u64, |sum, n| {
+        let mut part = [0u8; 256];
+        super::rd_all(at + (bytes - part.len()) / 63 * n / 16 * 16, &mut part).then(|| sum.rotate_left(7) ^ fnv1a(&part))
+    })
 }
 
 #[cfg(not(test))]

@@ -80,6 +80,12 @@ fn vehicle_of(base: usize, read: Read, ped: usize, n: usize) -> Option<usize> {
     inside.then(|| ptr(read, state + STATE_VEHICLE))?.filter(|&v| which(read, v, VEHICLE).is_some())
 }
 
+/// The one he is in or was in last.
+fn last_of(base: usize, read: Read, ped: usize, n: usize) -> Option<usize> {
+    let state = part(read, PEOPLE.map(|at| base + at), n, SLOT_STATE).filter(|&s| of(read, s, ped))?;
+    ptr(read, state + STATE_VEHICLE).filter(|&v| which(read, v, VEHICLE).is_some())
+}
+
 /// The set of wheels of a vehicle, as [`super`] knows vehicles by.
 fn wheels(base: usize, read: Read, vehicle: usize) -> Option<usize> {
     part(read, VEHICLES.map(|at| base + at), which(read, vehicle, VEHICLE)?, WHEEL_SLOT).filter(|&set| of(read, set, vehicle))
@@ -125,6 +131,8 @@ pub(super) struct Player {
     id: usize,
     /// Its wheels, and those of what it pulls; 0 for none.
     wheels: [usize; 2],
+    /// The wheels of the one the game has as his last, also if he was in none since it was loaded.
+    last: usize,
     next: u64,
     /// Told of him and of his vehicle in the log.
     said: [bool; 2],
@@ -144,6 +152,7 @@ impl Player {
             return;
         };
         self.ped = ped;
+        self.last = last_of(base, read, ped, n).and_then(|v| wheels(base, read, v)).unwrap_or_default();
         if let Some(v) = vehicle_of(base, read, ped, n) {
             (self.vehicle, self.id) = (v, read(v + 0x9C, 4).unwrap_or_default());
             let of = |v: Option<usize>| v.and_then(|v| wheels(base, read, v)).unwrap_or_default();
@@ -156,7 +165,7 @@ impl Player {
         }
         if !self.said[0] {
             let marked = ptr(read, base + RVA_PLAYERS).and_then(|all| read(all + n, 1)).is_some_and(|b| b & 3 == 2);
-            tracing::info!("snow tracks: the player is found: person {n}, marked as the player: {marked}, in a vehicle: {}", self.vehicle != 0);
+            tracing::info!("snow tracks: the player is found: person {n}, marked as the player: {marked}, in a vehicle: {}, his last known: {}", self.vehicle != 0, self.last != 0);
         }
         if !self.said[1] && self.wheels[0] != 0 {
             tracing::info!("snow tracks: the player's vehicle is found, and its wheels; it pulls another: {}", self.wheels[1] != 0);
@@ -167,6 +176,11 @@ impl Player {
     /// The vehicle he is in or was in last; 0: none.
     pub(super) fn vehicle(&self) -> usize {
         self.vehicle
+    }
+
+    /// The wheels of the one he is in or was in last, as the game has it; 0: none.
+    pub(super) fn last(&self) -> usize {
+        if self.wheels[0] != 0 { self.wheels[0] } else { self.last }
     }
 
     /// Whose a vehicle's tracks are, by its set of wheels.

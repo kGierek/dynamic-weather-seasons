@@ -56,6 +56,22 @@ static ORIG_STREAM: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicUsize = AtomicUsize::new(0); // the device's table
 /// There is a log by now ([`start`]).
 static LOG: AtomicBool = AtomicBool::new(false);
+/// The layer is Darner's native build, which draws only with programs of its pack: see [`pack`].
+static DARNER: AtomicBool = AtomicBool::new(false);
+
+fn is_darner(layer: &str) -> bool {
+    layer.eq_ignore_ascii_case("darner.exe")
+}
+
+fn darner() -> bool {
+    DARNER.load(Ordering::Acquire)
+}
+
+/// The ground snow is drawn with the game's own shader, as on Darner until ours is in its pack: it lays the snow and the
+/// tracks in it, but none on vehicles, and would take what the picture says of those for snow on what stands beside them.
+fn plain() -> bool {
+    darner() && !matches!(SWAPPED[1].made.get(), Some(Ok(_)))
+}
 
 /// A shader of the game's that is swapped, and the one it is swapped for once it was made.
 struct Swap {
@@ -272,6 +288,9 @@ pub(crate) mod kinds;
 /// How well rain is seen.
 #[path = "seen.rs"]
 mod seen;
+/// Our shaders in Darner's pack.
+#[path = "pack.rs"]
+pub(crate) mod pack;
 /// All of it red, for whoever wants that.
 #[path = "blood.rs"]
 mod blood;
@@ -313,7 +332,13 @@ fn patched_for(code: *const u8, size: usize) -> Option<(&'static [u8], &'static 
     swap.made
         .get_or_init(|| {
             let e = match std::panic::catch_unwind(|| builder::build(swap.patch, src)) {
-                Ok(Ok(b)) => return Ok(Box::leak(b.into_boxed_slice())),
+                Ok(Ok(b)) => {
+                    let ours: &'static [u8] = Box::leak(b.into_boxed_slice());
+                    if !DARNER.load(Ordering::Acquire) || pack::ready(swap.name, ours) {
+                        return Ok(ours);
+                    }
+                    "it is not in Darner's pack yet"
+                }
                 Ok(Err(e)) => e,
                 Err(_) => "a panic while rebuilding",
             };
@@ -412,6 +437,9 @@ fn falls() -> ([u8; 2], u8, bool) {
 }
 
 fn hook_device(dev: usize) {
+    // Two threads may find it: hooked twice it would call itself.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if dev != 0 {
         let (chosen, kind, rain) = falls();
         flakes::room(BASE.load(Ordering::Acquire), chosen, kinds::most(kind), rain);
@@ -471,6 +499,12 @@ pub(crate) fn early(base: usize) {
     if !claim("DWSSnow-run") {
         return; // an old DWSSnow.asi does it
     }
+    // Before the first pipeline can come by.
+    let exe = std::env::current_exe().ok();
+    if exe.as_ref().and_then(|p| p.file_name()).is_some_and(|n| is_darner(&n.to_string_lossy())) {
+        DARNER.store(true, Ordering::Release);
+        pack::begin(exe);
+    }
     BASE.store(base, Ordering::Release);
     OURS.store(true, Ordering::Release);
     if let Some(dev) = rd::<usize>(base + RVA_DEVICE).filter(|&d| d != 0) {
@@ -486,6 +520,21 @@ pub(crate) fn early(base: usize) {
             }
         }
         _ => {}
+    }
+    // Darner makes the device another way, and the game makes most of its pipelines right after: looked for until it is there.
+    if DARNER.load(Ordering::Acquire) {
+        let look = move || {
+            for _ in 0..120_000 {
+                if HOOKED.load(Ordering::Acquire) != 0 {
+                    return;
+                }
+                if let Some(dev) = rd::<usize>(base + RVA_DEVICE).filter(|&d| d != 0) {
+                    return hook_device(dev);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let _ = std::thread::Builder::new().name("dws-device".into()).spawn(look);
     }
 }
 
@@ -521,6 +570,9 @@ pub(crate) fn start() {
     // that is before there is a log: those with the plants far off are among them at every start. The
     // others come when something is first drawn with them.
     LOG.store(true, Ordering::Release);
+    if DARNER.load(Ordering::Acquire) {
+        tracing::info!("snow: Darner's pack: {}", pack::state());
+    }
     for s in &SWAPPED {
         match s.made.get() {
             Some(Ok(b)) => tracing::info!("snow: {} shader rebuilt ({} -> {} bytes), swapped while the game loaded (pipelines: {})", s.name, s.patch.size, b.len(), s.many()),
@@ -928,7 +980,7 @@ impl Worker {
             if !built {
                 self.tracks.pause();
             }
-            let cars = crate::settings::value(crate::settings::SNOW_CARS) != 0;
+            let cars = crate::settings::value(crate::settings::SNOW_CARS) != 0 && !plain();
             let strength = usize::from(crate::settings::value(crate::settings::SNOW_STRENGTH));
             tracks::Ground::look(built);
             full_cover(base, r, true, if cars { (self.parked * 32.0).round() / 32.0 } else { 0.0 }, strength);
@@ -993,6 +1045,12 @@ impl Worker {
 #[cfg(test)]
 mod swap_tests {
     use super::*;
+
+    #[test]
+    fn darner_is_known_by_its_name() {
+        assert!(is_darner("darner.exe") && is_darner("Darner.exe"));
+        assert!(!["larp.exe", "larp-more-better.exe", "victory.exe", ""].iter().any(|l| is_darner(l)));
+    }
 
     /// Each shader is counted by itself, whether there is a log or not, and those the layer refuses too.
     #[test]
@@ -1296,7 +1354,8 @@ fn run(w: &mut Worker, base: usize) {
                 feet: s::value(s::FOOTPRINTS) != 0,
                 marks: s::value(s::MARKS) != 0,
                 wind: if s::value(s::HELI) != 0 { s::HELI_HIGHS[usize::from(s::value(s::HELI_HIGH)).min(s::HELI_HIGHS.len() - 1)] } else { 0.0 },
-                cars: s::value(s::SNOW_CARS) != 0,
+                // The game's own shader would take what the picture says of them for snow on what stands beside them.
+                cars: s::value(s::SNOW_CARS) != 0 && !plain(),
                 lies: w.parked,
                 fell: w.on_cars,
                 snowing: FLAGS.load(Ordering::Acquire).max(0) & FALLING != 0,
@@ -1322,6 +1381,16 @@ thread_local! {
     pub(crate) static PRETEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What [`set`] was last told there.
     pub(crate) static TOLD: std::cell::Cell<(bool, bool, u8)> = const { std::cell::Cell::new((false, false, 0)) };
+}
+
+/// He went to sleep or loads a game: what stands about then was put there anew.
+pub(crate) fn stands_anew(slept: bool) {
+    tracks::stands_anew(slept);
+}
+
+/// Where the player slept is kept in this file.
+pub(crate) fn keep_beds_in(file: std::path::PathBuf) {
+    tracks::keep_beds_in(file);
 }
 
 /// Whether native snow runs (here, or by an old DWSSnow.asi).

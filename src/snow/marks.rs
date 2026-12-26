@@ -3,10 +3,13 @@
 //! written.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::super::{rd, rd_all};
 use super::wind::{Gust, strength};
-use super::{Line, RVA_SLOTS, RVA_SLOTS_PER, RVA_WHEELS, WHEEL_SLOT, Whose, high, stay};
+use super::{Bubble, Line, RVA_SLOTS, RVA_SLOTS_PER, RVA_WHEELS, WHEEL_SLOT, Whose, high, stay};
 
 const RVA_VEHICLES: usize = 0xABB_F820; // the table of the entities of the vehicle kind
 const RVA_ALL_VEHICLES: usize = 0xABB_E8C8; // -> the first one, and at +8 their size
@@ -27,6 +30,34 @@ const EMPTY: u8 = 2;
 const ASKS: u64 = 400;
 /// Of so many vehicles it is kept that they came over the snow, those that drove last.
 const CAME: usize = 1000;
+/// One first seen no farther than this (m) from where one stood that came over the snow is that one: the game may give
+/// what the player parked another number, or take it away and put it there again.
+const SAME: f32 = 1.0;
+/// So often he went to sleep or loaded a game: what stands there then was put there anew, wherever it is.
+pub(crate) static ANEW: AtomicU32 = AtomicU32::new(0);
+/// And so often he slept.
+pub(crate) static SLEPT: AtomicU32 = AtomicU32::new(0);
+/// The file with where he slept, for the next start: a game that is loaded there is as after a night.
+pub(crate) static BEDS: OnceLock<PathBuf> = OnceLock::new();
+/// So many of those places are kept; a game is loaded at one if he is this near to it (m); and what comes about so long
+/// (ms) after a sleep or such a load was there all the night.
+const PLACES: usize = 32;
+const BY_THE_BED: f32 = 60.0;
+const WAKES: u64 = 10_000;
+/// The file with where he left what he drove, the last first, for the next start: as a game is loaded, what others parked
+/// was there before the snow, but not his. So many are kept, and it is one of them if it stands this near to there (m).
+/// He left it, or waits in it, once it stood for so long (ms).
+pub(crate) static PARKED: OnceLock<PathBuf> = OnceLock::new();
+const LEFT: usize = 100;
+const HERE: f32 = 2.0;
+/// What the game keeps a vehicle for, in these four bits: its own traffic and what it parks have the lower numbers, the
+/// player's own car is one of those it never takes away, and the last is a script's.
+const KEPT_FOR: usize = 0xE8;
+const FOR_GOOD: u32 = 6;
+const A_SCRIPTS: u32 = 7;
+const RESTS: u64 = 1500;
+/// So long after it was first seen (ms) it can still turn out to be his: then the snow is off its roof, too.
+const JUDGED: u64 = 5000;
 /// Asked again this much later (ms) where the ground under it was not to be had.
 const AGAIN: u64 = 15_000;
 /// The snow is gone from this part of an explosion's reach, and between these (m).
@@ -107,6 +138,15 @@ struct Vehicle {
     under: Option<Line>,
     /// Who left it here.
     whose: Whose,
+    /// It stood here all the night, or was first seen as a game was loaded.
+    night: bool,
+    loaded: bool,
+    /// When it was first seen, and whether it had come there over the snow by then: it has no more snow on it than fell
+    /// since. What it did later does not count.
+    first: u64,
+    came: bool,
+    /// Of his: whether it is kept that it stands here, and that he got out.
+    kept: [bool; 2],
 }
 
 /// The ground under a vehicle as it goes: while snow falls it is covered from then on, as what is old in
@@ -115,12 +155,148 @@ fn left(l: Line, snowing: bool, now: u64) -> Line {
     Line { at: now.saturating_sub(if snowing { stay(l.whose) / 2 } else { 0 }).max(1), ..l }
 }
 
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// Writes a file on a thread of its own, as a disk may be slow. Of more than one at a time the last counts.
+fn write(file: &Path, text: String, what: &'static str, last: &'static AtomicU32) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let (file, n) = (file.to_path_buf(), last.fetch_add(1, Ordering::AcqRel) + 1);
+    let _ = std::thread::Builder::new().name("dws-places".into()).spawn(move || {
+        let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.load(Ordering::Acquire) != n {
+            return;
+        }
+        let mut tmp = file.clone().into_os_string();
+        tmp.push(".tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &file)) {
+            tracing::warn!("snow tracks: where he {what} is not kept: {e}");
+        }
+    });
+}
+
+/// The places a file has, one in each line, no more than `most`.
+fn places<const N: usize>(text: &str, most: usize) -> Vec<[f32; N]> {
+    let one = |l: &str| {
+        let v: Vec<f32> = l.split_whitespace().map(|v| v.parse().ok().filter(|v: &f32| v.is_finite())).collect::<Option<_>>()?;
+        v.try_into().ok()
+    };
+    text.lines().filter_map(one).take(most).collect()
+}
+
+fn read<const N: usize>(file: Option<&Path>, most: usize) -> Vec<[f32; N]> {
+    file.and_then(|f| std::fs::read_to_string(f).ok()).map_or(Vec::new(), |t| places(&t, most))
+}
+
+fn text<const N: usize>(all: impl Iterator<Item = [f32; N]>) -> String {
+    all.map(|p| p.map(|v| format!("{v:.1}")).join(" ") + "\n").collect()
+}
+
+/// Where he slept, the last first.
+#[derive(Default)]
+struct Beds {
+    all: Vec<[f32; 2]>,
+    read: bool,
+}
+
+impl Beds {
+    /// Reads the file the first time.
+    fn look(&mut self, file: Option<&Path>) {
+        if !std::mem::replace(&mut self.read, true) {
+            self.all = read(file, PLACES);
+        }
+    }
+
+    fn near(&self, p: [f32; 2]) -> bool {
+        self.all.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < BY_THE_BED)
+    }
+
+    /// He slept here.
+    fn slept(&mut self, p: [f32; 2], file: Option<&Path>) {
+        if !p.iter().all(|v| v.is_finite()) || self.all.first().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < 5.0) {
+            return;
+        }
+        self.all.retain(|q| (q[0] - p[0]).hypot(q[1] - p[1]) >= 20.0);
+        self.all.insert(0, p);
+        self.all.truncate(PLACES);
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        if let Some(file) = file {
+            write(file, text(self.all.iter().copied()), "slept", &LAST);
+        }
+    }
+}
+
+/// Where he left what he drove, the last first, and whether that counts: what stood there as he slept did so all the
+/// night, but the game that is loaded next may be from before that.
+#[derive(Default)]
+struct Parked {
+    all: Vec<([f32; 3], bool)>,
+    read: bool,
+    /// He slept, and no game was loaded since: where his others stand they did so all the night.
+    slept: bool,
+    /// Where he waits in one: only the last of these is kept.
+    waits: Option<[f32; 3]>,
+}
+
+impl Parked {
+    fn look(&mut self, file: Option<&Path>) {
+        if !std::mem::replace(&mut self.read, true) {
+            self.all = read(file, LEFT).into_iter().map(|p| (p, true)).collect();
+        }
+    }
+
+    fn count(&mut self, all: bool) {
+        self.slept = !all;
+        self.all.iter_mut().for_each(|p| p.1 = all);
+    }
+
+    fn holds(&self, p: [f32; 3]) -> bool {
+        self.all.iter().any(|(q, counts)| *counts && apart(*q, p) < HERE)
+    }
+
+    /// One of his stands here, and he is in it (`waits`) or got out.
+    fn stands(&mut self, p: [f32; 3], waits: bool, file: Option<&Path>) {
+        let was = std::mem::replace(&mut self.waits, waits.then_some(p));
+        self.all.retain(|(q, _)| Some(*q) != was && apart(*q, p) >= HERE);
+        self.all.insert(0, (p, true));
+        self.all.truncate(LEFT);
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        if let Some(file) = file {
+            write(file, text(self.all.iter().map(|p| p.0)), "parked", &LAST);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Marks {
+    /// The bubble as it is now: under what is first seen standing in it the ground is not bare, but by his bed.
+    pub(super) bubble: Bubble,
+    /// The wheels' set of what he is in or was in last, as the game itself has it; 0: none.
+    pub(super) last: usize,
+    beds: Beds,
+    parked: Parked,
+    slept: u32,
+    /// Till then (ms) what is first seen was there all the night.
+    wakes: u64,
+    /// And till then as the game was loaded.
+    loads: u64,
     vehicles: HashMap<usize, Vehicle>,
-    /// Those that rolled while the snow lay, by which one they are, and when last: such a one may be out of
-    /// sight for a while and stand there again.
-    came: HashMap<u32, u64>,
+    /// Those that rolled while the snow lay, by which one they are, and when and where last: such a one may be out of
+    /// sight for a while and stand there again. The places count until [`ANEW`] is another.
+    came: HashMap<u32, (u64, Option<[f32; 3]>)>,
+    /// And those that stood there before the snow, with where: they still do if the game took their wheels away for a while.
+    stood: HashMap<u32, [f32; 3]>,
+    /// He just slept ([`Marks::slept_now`]).
+    slept_now: bool,
+    /// No ground is to be bare, only who came over the snow is to be known.
+    pub(super) only_who: bool,
+    anew: u32,
+    /// Where the player's own rolled last, and how often the log had a bare ground close to there.
+    his: Option<[f32; 3]>,
+    said: u8,
+    told: bool,
+    said_his: u8,
     /// The explosions seen, with when they began, and the fires with when they were drawn.
     blasts: HashMap<usize, u32>,
     fires: HashMap<(usize, u32), u64>,
@@ -147,6 +323,23 @@ fn ptr(at: usize) -> Option<usize> {
 /// Which vehicle has a set of wheels.
 fn id_of(set: usize) -> Option<u32> {
     rd::<u32>((ptr(set + 8)? & !0xF) + 0x9C)
+}
+
+/// What the game keeps an entity for.
+fn kept_for(entity: usize) -> Option<u32> {
+    rd::<u32>(entity + KEPT_FOR).map(|v| v >> 18 & 0xF)
+}
+
+/// Why a vehicle that stood there as it was first seen is one he drove there, if it is.
+fn his(set: usize, last: usize, loaded: bool, own: &Parked) -> Option<&'static str> {
+    let entity = entity_of(set);
+    match entity.and_then(kept_for) {
+        _ if loaded && set == last => Some("he was in it last"),
+        _ if entity.and_then(place_of).is_some_and(|p| own.holds(p)) => Some("he left it there"),
+        Some(FOR_GOOD) if !own.slept => Some("the game keeps it for good"),
+        Some(A_SCRIPTS) if loaded => Some("a script has it"),
+        _ => None,
+    }
 }
 
 /// The vehicle of a wheels' set.
@@ -299,6 +492,8 @@ impl Marks {
     pub(super) fn clear(&mut self) {
         self.vehicles.clear();
         self.came.clear();
+        self.stood.clear();
+        self.his = None;
         self.fires.clear();
         self.slides.clear();
         self.helis.clear();
@@ -462,29 +657,88 @@ impl Marks {
         self.vehicles.values().filter_map(|v| v.under)
     }
 
+    /// After a sleep all that stands there did so all the night, his own too; and so it is where he loads a game by a bed
+    /// he slept in.
+    fn wake(&mut self, now: u64) {
+        let file = BEDS.get().map(PathBuf::as_path);
+        let (anew, slept) = (ANEW.load(Ordering::Relaxed), SLEPT.load(Ordering::Relaxed));
+        let first = !self.beds.read;
+        self.beds.look(file);
+        self.parked.look(PARKED.get().map(PathBuf::as_path));
+        if std::mem::replace(&mut self.anew, anew) == anew && !first {
+            return;
+        }
+        let sleeps = std::mem::replace(&mut self.slept, slept) != slept && !first;
+        // No number from before a load is that of the same vehicle.
+        self.came.clear();
+        self.stood.clear();
+        self.his = None;
+        self.parked.count(!sleeps);
+        self.loads = if sleeps { 0 } else { now + WAKES };
+        if sleeps {
+            self.slept_now = true;
+            self.beds.slept(self.bubble.cam, file);
+            for v in self.vehicles.values_mut().filter(|v| v.under.is_none()) {
+                (v.before, v.night, v.since, v.asked, v.empty, v.came) = (true, true, now, now, 0, false);
+            }
+        }
+        let by_the_bed = sleeps || self.beds.near(self.bubble.cam);
+        if by_the_bed {
+            self.wakes = now + WAKES;
+        }
+        if by_the_bed && !std::mem::replace(&mut self.told, true) {
+            tracing::info!("snow tracks: he {}: the ground is bare under what stands about", if sleeps { "slept" } else { "loaded a game where he sleeps" });
+        }
+    }
+
     /// A vehicle looked at, by its wheels' set, whether it rolled, how high they stand, whose it is now, and whether
     /// nobody is at its wheel. A line to draw now (not kept), or to keep, as it drove away.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn vehicle(&mut self, base: usize, set: usize, rolled: bool, ground: f32, snowing: bool, now: u64, whose: Whose, empty: impl FnOnce() -> bool) -> Option<Line> {
-        let came = &mut self.came;
+        self.wake(now);
+        let (night, loaded, last) = (now < self.wakes, now < self.loads, self.last);
+        let (came, his_own, bubble, stood_there) = (&mut self.came, &mut self.parked, self.bubble, &mut self.stood);
+        let place = || entity_of(set).and_then(place_of);
         let v = self.vehicles.entry(set).or_insert_with(|| {
             let id = id_of(set);
-            Vehicle { id, since: now, seen: now, before: id.is_none_or(|id| !came.contains_key(&id)), empty: 0, asked: now, under: None, whose }
+            let known = id.is_some_and(|id| came.contains_key(&id));
+            // As a game is loaded what stands about was put there with it, near or not.
+            let there = || place().is_some_and(|p| !loaded && bubble.holds([p[0], p[1]], false) || came.values().filter_map(|c| c.1).any(|c| apart(p, c) < SAME));
+            let again = id.and_then(|id| stood_there.get(&id)).zip(place()).is_some_and(|(a, b)| apart(*a, b) < SAME);
+            let before = night || again || !known && !there();
+            let came = !before || !night && !again && his(set, last, loaded, his_own).is_some();
+            Vehicle { first: now, came, id, since: now, seen: now, before, empty: 0, asked: now, under: None, whose, night, loaded, kept: [false; 2] }
         });
         v.seen = now;
+        // It may not have had its number yet as it was first seen.
+        v.id = v.id.or_else(|| id_of(set));
         if rolled {
             // The player's if he left it here, and if he is the one who drives away.
             let by = std::mem::replace(&mut v.whose, whose).max(whose);
-            (v.since, v.before) = (now, false);
+            (v.since, v.before, v.night, v.kept) = (now, false, false, [false; 2]);
+            let at = place();
+            if whose == Whose::Player {
+                self.his = at.or(self.his);
+            }
             if let Some(id) = v.id {
-                came.insert(id, now);
+                stood_there.remove(&id);
+                came.insert(id, (now, at));
                 if came.len() > CAME * 2 {
-                    let mut when: Vec<u64> = came.values().copied().collect();
+                    let mut when: Vec<u64> = came.values().map(|c| c.0).collect();
                     let from = *when.select_nth_unstable(CAME).1;
-                    came.retain(|_, at| *at >= from);
+                    came.retain(|_, c| c.0 >= from);
                 }
             }
             return v.under.take().map(|l| left(Line { whose: by, ..l }, snowing, now));
+        }
+        if !v.before && whose == Whose::Player && set == last && !v.kept[1] && now.saturating_sub(v.since) >= RESTS && now.saturating_sub(v.asked) >= ASKS {
+            v.asked = now;
+            let out = empty();
+            if (out || !v.kept[0]) && let Some(p) = place().filter(|_| his_own.read) {
+                v.kept = [true, out];
+                his_own.stands(p, !out, PARKED.get().map(PathBuf::as_path));
+            }
+            return None;
         }
         let stood = now.saturating_sub(v.since) >= STOOD;
         if v.before && v.under.is_none() && !stood && now.saturating_sub(v.asked) >= ASKS {
@@ -496,12 +750,55 @@ impl Marks {
         if v.under.is_some() || !(parked || stood && v.before) {
             return None;
         }
-        v.under = ground_under(base, set, ground);
+        // His own came over the snow, whenever that was.
+        let again = v.id.and_then(|id| stood_there.get(&id)).zip(place()).is_some_and(|(a, b)| apart(*a, b) < SAME);
+        let his = if v.night || again { None } else { his(set, last, v.loaded, his_own) };
+        // For bug reports: which of those about him as the game was loaded was taken for his.
+        if v.loaded && self.said_his < 12 && (v.under.is_none() && !v.kept[0]) {
+            self.said_his += 1;
+            let off = place().map_or(-1.0, |p| (p[0] - bubble.cam[0]).hypot(p[1] - bubble.cam[1]));
+            tracing::info!(
+                "snow tracks: a vehicle {off:.0} m off as the game was loaded, kept for {:?} ({:x?}): {}",
+                entity_of(set).and_then(kept_for),
+                entity_of(set).and_then(|e| rd::<u32>(e + KEPT_FOR)),
+                his.map_or("others', bare ground".to_owned(), |why| format!("his, as {why}"))
+            );
+        }
+        if his.is_some() {
+            v.before = false;
+            v.came |= now.saturating_sub(v.first) < JUDGED;
+            return None;
+        }
+        if let Some((id, p)) = v.id.zip(place()) {
+            if stood_there.len() > CAME * 2 {
+                stood_there.clear();
+            }
+            stood_there.insert(id, p);
+        }
+        v.under = if self.only_who { None } else { ground_under(base, set, ground) };
         if v.under.is_none() {
             v.since = now.saturating_sub(STOOD - AGAIN); // not now
             (v.empty, v.asked) = (0, now + AGAIN);
+        } else if self.said < 5 && let Some(far) = self.his.zip(place()).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).filter(|d| *d < 8.0) {
+            self.said += 1;
+            tracing::info!(
+                "snow tracks: bare ground under a vehicle {far:.1} m from where the player's stood: number {:x?}, seen for {:.1} s, {} came over the snow",
+                v.id,
+                now.saturating_sub(v.since) as f32 / 1000.0,
+                came.len()
+            );
         }
         v.under
+    }
+
+    /// Whether a vehicle had come over the snow to where it was first seen, by its wheels' set.
+    pub(super) fn came_there(&self, set: usize) -> bool {
+        self.vehicles.get(&set).is_some_and(|v| v.came)
+    }
+
+    /// Whether he slept since this was last asked.
+    pub(super) fn slept_now(&mut self) -> bool {
+        std::mem::take(&mut self.slept_now)
     }
 
     /// It is at another place all at once (`jumped`), or another one may have its set of wheels now,
@@ -847,6 +1144,153 @@ mod tests {
         assert_eq!(left(l, true, 5).at, 1);
     }
 
+    /// In the bubble nothing gets bare ground under it, but after a sleep, his own that he drove there too, and where he
+    /// loads a game by a bed he slept in. Out of it all is as without one.
+    #[test]
+    fn in_the_bubble_the_ground_is_bare_after_a_night_only() {
+        use super::super::super::there;
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock();
+        let (set, entity) = (0x7600_0000usize, 0x7601_0000usize);
+        there(set + 8, entity);
+        there(entity + 0x9C, 40u32);
+        let bubble = Bubble { cam: [100.0, 200.0], far: 50.0, ..Bubble::default() };
+        let at = |x: f32| there(entity + 0x70, [x, 200.0f32, 5.0, 0.0]);
+        let first = |m: &mut Marks, now: u64| {
+            m.vehicles.clear();
+            m.vehicle(0, set, false, 0.0, false, now, Others, || true);
+            m.vehicles[&set].before
+        };
+        // Long after the game was loaded.
+        let of = |bubble: Bubble| Marks { bubble, anew: ANEW.load(Ordering::Relaxed), slept: SLEPT.load(Ordering::Relaxed), beds: Beds { all: Vec::new(), read: true }, ..Marks::default() };
+        let mut m = of(bubble);
+        for (x, before) in [(110.0, false), (149.0, false), (151.0, true)] {
+            at(x);
+            assert_eq!(first(&mut m, 1000), before, "{x}");
+        }
+        at(151.0);
+        assert!(first(&mut Marks::default(), 1000));
+        // He drives there and gets out: nothing. He sleeps: it stood there all the night; what comes a moment later, too.
+        at(110.0);
+        m.vehicles.clear();
+        m.vehicle(0, set, true, 0.0, false, 2000, Player, || false);
+        m.vehicle(0, set, false, 0.0, false, 3000, Player, || true);
+        assert!(!m.vehicles[&set].before);
+        (ANEW.fetch_add(1, Ordering::Relaxed), SLEPT.fetch_add(1, Ordering::Relaxed));
+        m.vehicle(0, set, false, 0.0, false, 4000, Player, || true);
+        assert!(m.vehicles[&set].before && m.beds.all == [[100.0, 200.0]]);
+        assert!(!m.came_there(set) && m.slept_now() && !m.slept_now());
+        // Of his others, too: one the game keeps for good, out of the bubble.
+        there(entity + KEPT_FOR, FOR_GOOD << 18);
+        (at(190.0), first(&mut m, 4001 + WAKES));
+        assert!(!m.came_there(set));
+        (at(110.0), there(entity + KEPT_FOR, 0u32));
+        assert!(first(&mut m, 5000) && !first(&mut m, 4001 + WAKES));
+        // He drives off again.
+        m.vehicle(0, set, true, 0.0, false, 20_000, Player, || false);
+        assert!(!m.vehicles[&set].before);
+        // A new start by that bed, and one far from it.
+        for (cam, before) in [([130.0, 200.0], true), ([100.0, 270.0], false)] {
+            let mut m = Marks { beds: Beds { all: vec![[100.0, 200.0]], read: true }, ..of(Bubble { cam, far: 90.0, ..bubble }) };
+            ANEW.fetch_add(1, Ordering::Relaxed);
+            first(&mut m, 1000);
+            assert_eq!(m.vehicles[&set].night, before, "{cam:?}");
+        }
+        // The file.
+        let file = std::env::temp_dir().join(format!("dws-{}.beds", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut b = Beds::default();
+        b.look(Some(&file));
+        (0..40).for_each(|i| b.slept([i as f32 * 25.0, 1.5], None));
+        b.slept([980.0, 1.5], Some(&file));
+        assert!((0..200).any(|_| std::fs::read_to_string(&file).is_ok_and(|t| t.lines().count() == PLACES) || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
+        let mut c = Beds::default();
+        c.look(Some(&file));
+        assert!(c.all == b.all && c.all[0] == [980.0, 1.5] && places::<2>("1\nx y\n1 NaN\n\n4 5 6\n1 2\n", 9) == [[1.0, 2.0]]);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// As a game is loaded away from a bed, what others parked gets bare ground, near or not, also if the tracks begin
+    /// before they know of the load; his own does not: neither the one the game has as his last, nor any other he left.
+    #[test]
+    fn as_a_game_is_loaded_the_ground_is_bare_under_what_others_parked() {
+        use super::super::super::there;
+        let (set, entity) = (0x7700_0000usize, 0x7701_0000usize);
+        there(set + 8, entity);
+        there(entity + 0x9C, 41u32);
+        there(entity + 0x70, [110.0f32, 200.0, 5.0, 0.0]);
+        let bubble = Bubble { cam: [100.0, 200.0], far: 50.0, ..Bubble::default() };
+        // Without the game no ground is found, so a vehicle that is to have one is asked again later.
+        let bare = |m: &mut Marks, from: u64| {
+            m.vehicles.clear();
+            (0..10).for_each(|i| assert!(m.vehicle(0, set, false, 0.0, false, from + i * 500, Others, || true).is_none()));
+            m.vehicles[&set].asked > from + 5000
+        };
+        let start = |left: &[[f32; 3]], last: usize| Marks { bubble, last, parked: Parked { all: left.iter().map(|p| (*p, true)).collect(), read: true, ..Parked::default() }, ..Marks::default() };
+        for (left, last, is) in [(&[][..], 0, true), (&[], set, false), (&[], set + 1, true), (&[[111.0, 200.5, 5.2]], 0, false), (&[[113.0, 200.0, 5.0]], 0, true), (&[[110.0, 200.0, 9.0]], 0, true)] {
+            assert_eq!(bare(&mut start(left, last), 1000), is, "{left:?} {last:x}");
+        }
+        // By what the game keeps it for, with other bits about that.
+        for kept in 0..16u32 {
+            there(entity + KEPT_FOR, kept << 18 | 0xFFC3_0005);
+            assert_eq!(bare(&mut start(&[], 0), 1000), !matches!(kept, 6 | 7), "{kept}");
+        }
+        // What has snow on its roof is what has bare ground under it: known at once, or as soon as the game says whose it is.
+        let roof = |m: &Marks| !m.came_there(set);
+        for (kept, last, is) in [(5u32, 0, true), (6, 0, false), (7, 0, false), (5, set, false)] {
+            there(entity + KEPT_FOR, kept << 18);
+            let mut m = start(&[], last);
+            m.vehicle(0, set, false, 0.0, false, 1000, Others, || true);
+            assert!(roof(&m) == is && bare(&mut m, 1000) == is && roof(&m) == is, "{kept}");
+            let mut m = Marks { only_who: true, ..start(&[], 0) };
+            m.vehicle(0, set, false, 0.0, false, 1000, Others, || true);
+            m.last = last;
+            bare(&mut m, 1000);
+            assert_eq!(roof(&m), is, "{kept}");
+            // He gets into one that stood there, much later: it keeps what it has.
+            m.vehicles.get_mut(&set).unwrap().before = true;
+            m.last = set;
+            (0..10).for_each(|i| _ = m.vehicle(0, set, false, 0.0, false, 50_000 + i * 500, Others, || true));
+            assert_eq!(roof(&m), is, "{kept}");
+        }
+        there(entity + KEPT_FOR, 5u32 << 18);
+        // In the bubble later on: neither. One that drives off keeps what it has on it.
+        let mut m = start(&[], 0);
+        assert!(bare(&mut m, 1000) && roof(&m));
+        m.vehicle(0, set, true, 0.0, false, 7000, Others, || false);
+        assert!(roof(&m) && !bare(&mut m, 1001 + WAKES) && !roof(&m));
+        // One that stood there is known again, if the game took its wheels away for a while; not at another place.
+        let mut m = start(&[], 0);
+        bare(&mut m, 1000);
+        for (x, is) in [(110.0f32, true), (113.0, false)] {
+            there(entity + 0x70, [x, 200.0, 5.0, 0.0]);
+            assert!(bare(&mut m, 200_000) == is && roof(&m) == is, "{x}");
+        }
+        there(entity + 0x70, [110.0f32, 200.0, 5.0, 0.0]);
+        // Later in the game nothing in the bubble does.
+        let mut m = start(&[], 0);
+        assert!(bare(&mut m, 1000));
+        there(entity + 0x9C, 42u32); // another one
+        assert!(!bare(&mut m, 1001 + WAKES));
+        there(entity + 0x9C, 41u32);
+        // He drives there and gets out; that is kept once, and where he only waited is not.
+        let mut m = Marks { last: set, ..start(&[], 0) };
+        let mut now = 100_000;
+        for (x, out) in [(110.0f32, false), (150.0, false), (190.0, true), (230.0, false)] {
+            there(entity + 0x70, [x, 200.0, 5.0, 0.0]);
+            m.vehicle(0, set, true, 0.0, false, now, Player, || out);
+            (1..20).for_each(|i| assert!(m.vehicle(0, set, false, 0.0, false, now + i * 500, Player, || out).is_none()));
+            now += 20_000;
+        }
+        assert_eq!(m.parked.all, [([230.0, 200.0, 5.0], true), ([190.0, 200.0, 5.0], true)]);
+        // It counts at the next start, of which the game may have none as his last.
+        let kept = places::<3>(&text(m.parked.all.iter().map(|p| p.0)), LEFT);
+        for x in [190.0f32, 230.0, 150.0] {
+            there(entity + 0x70, [x, 200.0, 5.0, 0.0]);
+            assert_eq!(bare(&mut start(&kept, 0), 1000), x == 150.0, "{x}");
+        }
+    }
+
     /// Under one that came over the snow the ground is never bare, however long it stands and snows, and
     /// however long nobody saw it. Under one that was there before it is.
     #[test]
@@ -886,6 +1330,26 @@ mod tests {
             m.vehicle(0, set, false, 0.0, false, now, Others, || true);
             assert_eq!(m.vehicles[&set].before, !came);
         }
+        // And by where it stands, if the game gives it another number or takes it away and puts it there again; but not one
+        // beside it.
+        let mut m2 = Marks::default();
+        there(entity + 0x70, [10.0f32, 20.0, 5.0, 0.0]);
+        there(entity + 0x9C, 90u32);
+        m2.vehicle(0, set, true, 0.0, false, 1_100_000, Player, || true);
+        for (id, x, before) in [(91u32, 10.3f32, false), (92, 12.5, true), (90, 10.0, false)] {
+            m2.vehicles.clear();
+            there(entity + 0x70, [x, 20.0f32, 5.0, 0.0]);
+            there(entity + 0x9C, id);
+            m2.vehicle(0, set, false, 0.0, false, 1_200_000, Others, || true);
+            assert_eq!(m2.vehicles[&set].before, before, "{id}");
+        }
+        // One without a number at first has it once it rolls.
+        let (mut m3, late) = (Marks::default(), 0x7500_0000usize);
+        m3.vehicle(0, late, false, 0.0, false, 1000, Others, || false);
+        there(late + 8, entity);
+        there(entity + 0x9C, 95u32);
+        m3.vehicle(0, late, true, 0.0, false, 1100, Others, || false);
+        assert!(m3.came.contains_key(&95));
         // Not of all there ever were: of those that drove last.
         for n in 0..5000u32 {
             there(entity + 0x9C, 100 + n);

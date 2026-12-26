@@ -18,6 +18,7 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::w;
 
 use crate::vh::Pad;
 
@@ -271,7 +272,9 @@ pub(crate) fn poll(api: &crate::vh::Api) -> (u32, u32) {
     });
     let (pressed, held, block) =
         OTHERS.lock().unwrap_or_else(|e| e.into_inner()).frame(ms, own, OPEN.load(Relaxed), combo(), || api.pad());
-    if block {
+    // While the menu is open all the time where only ViceHook has the pad: what is kept back once it was seen
+    // pressed can have reached the game by then.
+    if block || own.is_none() && OPEN.load(Relaxed) {
         api.block_pad();
     }
     (pressed | PRESSED.swap(0, Relaxed), held | own.map_or(0, |own| own.held))
@@ -425,15 +428,18 @@ unsafe fn ended(done: i32, handle: HANDLE, overlapped: *const OVERLAPPED, got: *
 pub(crate) fn install() -> bool {
     static DONE: OnceLock<bool> = OnceLock::new();
     *DONE.get_or_init(|| {
-        let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        // SAFETY: the running program; each stand-in has its function's signature
+        // The layer is the running program, but Darner's native build is a library beside the game's own.
+        // SAFETY: plain lookups.
+        let layers = unsafe { [GetModuleHandleW(std::ptr::null()), GetModuleHandleW(w!("darner_native.dll"))] };
+        // SAFETY: modules that stay loaded; each stand-in has its function's signature
         // and this module stays loaded.
         unsafe {
-            let Some(read) = import(exe, b"ReadFile") else { return false };
-            let (timed, untimed) = (import(exe, b"GetOverlappedResultEx"), import(exe, b"GetOverlappedResult"));
-            if timed.is_none() && untimed.is_none() {
-                return false;
-            }
+            let found = layers.into_iter().filter(|m| !m.is_null()).find_map(|m| {
+                let of = |name| import(m as usize, name);
+                let (read, timed, untimed) = (of(b"ReadFile")?, of(b"GetOverlappedResultEx"), of(b"GetOverlappedResult"));
+                (timed.is_some() || untimed.is_some()).then_some((read, timed, untimed))
+            });
+            let Some((read, timed, untimed)) = found else { return false };
             redirect(read, read_file as *const () as usize, &READ_FILE)
                 && timed.is_none_or(|at| redirect(at, result as *const () as usize, &RESULT))
                 && untimed.is_none_or(|at| redirect(at, plain as *const () as usize, &PLAIN))

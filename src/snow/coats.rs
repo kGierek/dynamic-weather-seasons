@@ -156,6 +156,8 @@ struct Coat {
     left: f32,
     /// So often it is still asked whether somebody is at its wheel, as one first seen standing.
     asks: u8,
+    /// It was first seen standing and is taken to have stood there before the snow, so it has all of it.
+    whole: bool,
     /// Looked at without its wheels, if it has any, up to so far off (m); 0: only by them.
     far: f32,
     /// How much it keeps the pattern it set off with, as one of the nearest (0 to 1).
@@ -173,7 +175,14 @@ impl Coat {
     fn new((entity, id): (usize, u32), sides: Box3, now: u64) -> Option<Coat> {
         let at = pose(entity, id)?.1;
         let drive = Drive { ground: 1.0, ..Drive::default() };
-        Some(Coat { entity, id, sides, at: [at[0], at[1]], looked: now, speed: None, over: 0.0, left: 1.0, asks: ASKS, far: 0.0, keeps: 0.0, drive, prints: Vec::new(), tile: Default::default() })
+        Some(Coat { entity, id, sides, at: [at[0], at[1]], looked: now, speed: None, over: 0.0, left: 1.0, asks: ASKS, whole: true, far: 0.0, keeps: 0.0, drive, prints: Vec::new(), tile: Default::default() })
+    }
+
+    /// It came there over the snow or drives: it has only what `fell` on it.
+    fn caught(&mut self, fell: f32) {
+        self.whole = false;
+        self.drive.caught(fell);
+        self.left = (1.0 - self.drive.gone).max(self.drive.new);
     }
 
     /// What it was like when last seen, and where a place is on it (see [`on_it`]), if that is
@@ -863,6 +872,16 @@ pub(super) fn put_all(cars: &[Bared], (from, to): (f32, f32), packed: &mut [u64]
     }
 }
 
+/// Whether this block of the small picture is where records or tiles are.
+pub(super) fn is_said(i: usize, blocks: usize) -> bool {
+    let ([right, down], [x, y]) = (APART, [i % blocks, i / blocks]);
+    // (No other picture has any.)
+    if blocks != super::NEAR_SIDE / 4 {
+        return false;
+    }
+    if y == 0 { x < CARS * BLOCKS } else { y <= (TILES / 4 + 1) * down && (x < 2 * right || x >= blocks - 2 * right) }
+}
+
 /// How much of the snow goes in a second at this speed.
 fn takes(speed: f32) -> f32 {
     if speed > FROM { (TAKES * speed * speed).min(MOST) } else { 0.0 }
@@ -1049,11 +1068,19 @@ impl Coats {
             (off < far).then_some((*key, off < NEAR))
         };
         let all: Vec<(usize, bool)> = self.all.iter().filter_map(one).collect();
-        all.into_iter().for_each(|(key, near)| self.look(base, key, near, now));
+        all.into_iter().for_each(|(key, near)| self.look(base, key, near, false, now));
     }
 
-    /// Looks at a vehicle, by its wheels' set.
-    pub(super) fn look(&mut self, base: usize, set: usize, near: bool, now: u64) {
+    /// He slept: on all that stand the snow of the night lies.
+    pub(super) fn night(&mut self) {
+        for c in self.all.values_mut().filter(|c| c.over == 0.0 && c.speed.is_none_or(|v| v[0].hypot(v[1]) <= STANDS)) {
+            (c.drive.gone, c.drive.new, c.left, c.asks) = (0.0, 0.0, 1.0, 0);
+        }
+    }
+
+    /// Looks at a vehicle, by its wheels' set. `came`: it had come over the snow to where it was first seen, so there is
+    /// no more on it than fell since ([`super::marks::Marks::came_there`]).
+    pub(super) fn look(&mut self, base: usize, set: usize, near: bool, came: bool, now: u64) {
         if self.all.get(&set).is_some_and(|c| now.saturating_sub(c.looked) < if near { LOOK_NEAR } else { LOOK }) {
             return;
         }
@@ -1065,7 +1092,10 @@ impl Coats {
                 let known = self.all.iter().find(|(_, c)| (c.entity, c.id) == (entity, id)).map(|(key, _)| *key);
                 known.and_then(|key| self.all.remove(&key)).or_else(|| Coat::new((entity, id), box_of(base, entity)?, now))
             };
-            let new = new();
+            let mut new = new();
+            if let Some(c) = new.as_mut().filter(|c| came && c.whole) {
+                c.caught(self.fell);
+            }
             self.all.extend(new.map(|c| (set, c)));
             return;
         };
@@ -1073,6 +1103,9 @@ impl Coats {
             self.all.remove(&set);
             return;
         };
+        if came && c.whole {
+            c.caught(self.fell);
+        }
         let when = Instant::now();
         let away = now.saturating_sub(c.looked) > 1500 || (at[0] - c.at[0]).hypot(at[1] - c.at[1]) > 15.0;
         (c.at, c.looked) = ([at[0], at[1]], now);
@@ -1107,13 +1140,14 @@ impl Coats {
         if c.speed.is_none() && c.asks > 0 && fast > FROM {
             (c.left, c.drive.gone, c.drive.ground, c.asks) = (0.0, 1.0, 0.0, 0); // it came driving
         }
+        c.whole &= fast <= STANDS;
         if c.asks > 0 {
             // One that stands with nobody in it was there before the snow, and has all of it. Any
             // other has what fell since.
             c.asks -= 1;
             if fast > STANDS || !super::player::nobody(base, c.entity) {
                 c.asks = 0;
-                c.drive.caught(self.fell);
+                c.caught(self.fell);
             }
         }
         c.speed = Some(speed);
@@ -1457,7 +1491,7 @@ pub(super) mod tests {
     fn only_near_cars_that_lose_snow_shed() {
         let mut all = Coats::default();
         for (i, (x, speed, left, looked)) in [(10.0, 14.0, 1.0, 900), (5.0, 30.0, 0.5, 900), (8.0, 14.0, 0.0, 900), (9.0, 2.0, 1.0, 900), (70.0, 14.0, 1.0, 900), (7.0, 14.0, 1.0, 100)].into_iter().enumerate() {
-            all.all.insert(i, Coat { entity: i, id: i as u32, sides: [[0.0; 4]; 2], at: [x, 0.0], looked, speed: Some([speed, 0.0]), over: 0.0, left, asks: 0, far: 0.0, keeps: 0.0, drive: drive(), prints: Vec::new(), tile: Default::default() });
+            all.all.insert(i, Coat { entity: i, id: i as u32, sides: [[0.0; 4]; 2], at: [x, 0.0], looked, speed: Some([speed, 0.0]), over: 0.0, left, asks: 0, whole: false, far: 0.0, keeps: 0.0, drive: drive(), prints: Vec::new(), tile: Default::default() });
         }
         let shed = all.shedding([0.0; 3], 1000);
         assert_eq!(shed.iter().map(|l| l.entity).collect::<Vec<_>>(), [1, 0]);
@@ -1893,10 +1927,10 @@ pub(super) mod tests {
         let ([skids, _], [wheels, set], [boat, _]) = (there(1, true, rotor, stand(1)), there(2, true, rotor, stand(2)), there(3, false, [[-1.2, -3.5, -0.8, 0.0], [1.2, 3.5, 1.4, 0.0]], stand(1)));
         let mut all = Coats { lies: 1.0, ..Coats::default() };
         let found = [(skids, true), (wheels, true), (boat, false)];
-        all.look(0, set, true, 1000); // its wheels are found first
+        all.look(0, set, true, false, 1000); // its wheels are found first
         all.found(0, &found, 1000);
         all.found(0, &found, 3000);
-        all.look(0, set, true, 3000);
+        all.look(0, set, true, false, 3000);
         assert!(all.all.len() == 3 && all.all.contains_key(&skids) && all.all.contains_key(&set) && all.all.contains_key(&boat));
         // Without its rotor.
         assert_eq!([all.all[&skids].sides[0][0], all.all[&skids].sides[1][0], all.all[&set].sides[1][1]], [-1.6, 1.6, 5.5]);
@@ -1904,7 +1938,7 @@ pub(super) mod tests {
         let mut other = Coats { lies: 1.0, ..Coats::default() };
         other.found(0, &found, 1000);
         other.all.get_mut(&wheels).unwrap().drive.gone = 0.25;
-        other.look(0, set, true, 1100);
+        other.look(0, set, true, false, 1100);
         assert!(other.all.len() == 3 && other.all[&set].drive.gone == 0.25 && other.all[&set].far == FAR && !other.all.contains_key(&wheels));
         // All stand; nobody else looks at them. Then they are in the air, or gone.
         let looked = |all: &Coats| [skids, set, boat].map(|k| all.all.get(&k).map(|c| c.looked));
@@ -1949,6 +1983,39 @@ pub(super) mod tests {
         assert!(heli.speed.is_some_and(|v| v[0] > FROM) && heli.drive.gone == 1.0 && heli.left == 0.0);
         assert!(boat.speed.is_some_and(|v| v[0] > FROM) && boat.drive.gone == 0.0 && boat.left == 1.0);
         assert!([heli, boat].iter().all(|c| c.drive.then.unwrap()[3..5] == [0.0; 2]));
+    }
+
+    /// One that came over the snow to where it was first seen has no more snow than fell since, also if that is known a
+    /// moment later; one that stood there has all of it and keeps it, whatever is said of it once it drove. After a
+    /// sleep all that stand have all of it.
+    #[test]
+    fn what_came_over_the_snow_has_what_fell_since() {
+        let sides = [[-0.9, -2.3, -0.5, 0.0], [0.9, 2.3, 1.0, 0.0]];
+        let set = 0x7800_0000usize;
+        for (n, says, fell, left) in [(21, [true, true], 0.0, 0.0), (22, [false, true], 0.0, 0.0), (23, [false, false], 0.0, 1.0), (24, [true, true], 0.4, 0.4), (25, [true, true], 1.0, 1.0)] {
+            super::super::super::there(set + 8, there(n, false, sides, leans(0.0, 0.0, 0.0, [n as f32, 0.0, 4.0]))[0]);
+            let mut all = Coats { lies: 1.0, fell, ..Coats::default() };
+            for (i, came) in says.into_iter().enumerate() {
+                all.look(0, set, true, came, 1000 + i as u64 * 100);
+            }
+            assert_eq!(all.all[&set].left, left, "{n}");
+            // It fell on it once: what is said again takes nothing.
+            let c = all.all.get_mut(&set).unwrap();
+            (c.drive.gone, c.drive.new, c.left) = (0.0, 0.0, 1.0);
+            all.look(0, set, true, says[1], 1200);
+            assert_eq!(all.all[&set].left, 1.0);
+            all.all.get_mut(&set).unwrap().caught(0.0);
+            all.night();
+            assert!(all.all[&set].left == 1.0 && all.all[&set].drive.gone == 0.0);
+            all.look(0, set, true, says[1], 1300);
+            assert_eq!(all.all[&set].left, 1.0);
+        }
+        // Not on one that drives.
+        let mut all = Coats::default();
+        all.all.insert(1, Coat { speed: Some([9.0, 0.0]), ..stands(1, [2.3, 0.9], [0.0; 6]) });
+        all.all.get_mut(&1).unwrap().caught(0.2);
+        all.night();
+        assert_eq!(all.all[&1].left, 0.2);
     }
 
     /// One that drives asks for another picture once the game has moved it on, and not before: at few frames
@@ -2320,7 +2387,7 @@ pub(super) mod tests {
         let sides = [[-0.95, -2.3, -0.5, 0.0], [0.95, 2.3, 1.0, 0.0]];
         let start = Instant::now();
         let when = |ms: f32| start + Duration::from_micros((ms * 1000.0) as u64);
-        let mut c = Coat { entity: 0, id: 0x2_2345, sides, at: [at[0], at[1]], looked: 0, speed: None, over: 0.0, left: 1.0, asks: 0, far: 0.0, keeps: env("KEEPS", 1.0), drive: drive(), prints: Vec::new(), tile: Default::default() };
+        let mut c = Coat { entity: 0, id: 0x2_2345, sides, at: [at[0], at[1]], looked: 0, speed: None, over: 0.0, left: 1.0, asks: 0, whole: false, far: 0.0, keeps: env("KEEPS", 1.0), drive: drive(), prints: Vec::new(), tile: Default::default() };
         let mut frame = 0usize;
         let mut memory = ([[0.0f32; 4]; 2], at, [0.0f32; 3]);
         let (mut next_frame, mut next_look, mut last_dt) = (0.0f32, 3.0f32, 16.6f32);
@@ -2418,7 +2485,7 @@ pub(super) mod tests {
     /// A car that is known, so large, where it is and as it faces and leans.
     fn stands(entity: usize, half: [f32; 2], pose: Pose) -> Coat {
         let sides = [[-half[1], -half[0], -0.5, 0.0], [half[1], half[0], 1.0, 0.0]];
-        let mut c = Coat { entity, id: 0x2_0000 + entity as u32, sides, at: [pose[0], pose[1]], looked: 1000, speed: Some([0.0; 2]), over: 0.0, left: 1.0, asks: 0, far: 0.0, keeps: 0.0, drive: drive(), prints: Vec::new(), tile: Default::default() };
+        let mut c = Coat { entity, id: 0x2_0000 + entity as u32, sides, at: [pose[0], pose[1]], looked: 1000, speed: Some([0.0; 2]), over: 0.0, left: 1.0, asks: 0, whole: false, far: 0.0, keeps: 0.0, drive: drive(), prints: Vec::new(), tile: Default::default() };
         c.drive.seen(Instant::now(), pose, false);
         c
     }
@@ -2565,6 +2632,34 @@ pub(super) mod tests {
             assert!(all.takes(&foot(&p, [(i % 40) as f32 * 0.1 - 2.0, (i / 40) as f32 * 0.3 - 0.6, 0.6], 1000)));
         }
         assert_eq!(all.all[&1].prints.len(), PRINTS);
+    }
+
+    /// Where the ground under a tile is trodden and driven on, nothing of that is on the vehicle, be it one without a print
+    /// there; and it is all there again once the tile is taken out.
+    #[test]
+    fn the_ground_below_a_tile_is_not_on_the_roof() {
+        use super::super::{NEAR_SIDE, Sheet};
+        let mut s = Sheet::new([0.0; 2], NEAR_SIDE, 0.0, stays(), 2000);
+        let blocks = NEAR_SIDE / 4;
+        // All over both northern corners: wheels that press the snow and feet.
+        let top = SPAN * 0.5 - 0.5;
+        for n in 0..60 {
+            let y = top - n as f32 * 0.25;
+            for x in [0.5 - SPAN * 0.5, SPAN * 0.5 - 15.5] {
+                s.draw(&Line { a: [x, y], b: [x + 15.0, y], at: 1000, half: 0.1, z: [0; 2], whose: Whose::Others, pressed: true, pass: 0, tread: [0; 2] });
+            }
+        }
+        let was_fine = s.fine.clone();
+        let cars: Vec<Bared> = (0..TILES).map(|n| Bared { record: Record { tile: n as u8 + 1, apart: 7, ..Record::default() }, ..car([0.0; 2], 0.0, Record::default()) }).collect();
+        let mut was = Vec::new();
+        Coats { lies: 1.0, ..Coats::default() }.put_prints(&cars, 2000, &mut s.packed, blocks, &mut was);
+        let red = |s: &Sheet, i: usize| (0..16).map(|n| s.fine[(i / blocks * 4 + n / 4) * NEAR_SIDE + i % blocks * 4 + n % 4] >> 11).min().unwrap();
+        assert!(was.iter().filter(|w| red(&s, w.0) < 31).count() > was.len() / 2, "the ground there is trodden");
+        s.put(&was);
+        assert_eq!(was.iter().filter(|w| red(&s, w.0) < 31).count(), 0);
+        assert!(was.iter().all(|w| is_said(w.0, blocks)) && !is_said(CARS * BLOCKS, blocks) && !is_said(blocks * 5 + 60, blocks) && !is_said(blocks * 60, blocks));
+        s.take_out(was);
+        assert!(s.fine == was_fine);
     }
 
     /// Tiles lie farther out than the picture is ever used, also when it comes late, and clear of
@@ -2793,7 +2888,7 @@ pub(super) mod tests {
                 [right.map(|v| v / long), ahead]
             };
             let (now, place, turn) = (100_000, [1500.0f32, -900.0, 3.0], 0.6f32);
-            let mut c = Coat { entity: 7, id: 0x2_2345, sides, at: [place[0], place[1]], looked: now, speed: Some([0.0; 2]), over: 0.0, left: 1.0, asks: 0, far: 0.0, keeps: 0.0, drive: drive(), prints: Vec::new(), tile: Default::default() };
+            let mut c = Coat { entity: 7, id: 0x2_2345, sides, at: [place[0], place[1]], looked: now, speed: Some([0.0; 2]), over: 0.0, left: 1.0, asks: 0, whole: false, far: 0.0, keeps: 0.0, drive: drive(), prints: Vec::new(), tile: Default::default() };
             let stands = at(turn, pitch, roll);
             c.drive.seen(Instant::now(), pose_of(&sides, &stands, place), false);
             let mut all = Coats::default();

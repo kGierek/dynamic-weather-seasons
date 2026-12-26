@@ -19,6 +19,11 @@ const TRUNK: f32 = 0.2;
 const LEG: f32 = 0.09;
 const SEAT: f32 = 0.17;
 const UNDER: f32 = 0.1;
+/// One whose legs hang down from his hips, no farther to a side than this part of how far down, stands beside it, or
+/// hangs from it as he climbs: the vehicle's box is as wide as its mirrors, so who is close to a van has his hips in it.
+const UPRIGHT: f32 = 0.45;
+/// Who gets over it is still for a moment, too: he sits or lies there after so long (ms).
+const RESTS: u64 = 600;
 /// One that lies is drawn again once it moved so far (m).
 const MOVED: f32 = 0.15;
 
@@ -31,6 +36,8 @@ pub(super) struct Touch {
     hands: [Hand; 2],
     /// Where and when it last lay or sat.
     lay: Option<([f32; 2], u64)>,
+    /// Since when it looks like that.
+    rests: Option<u64>,
 }
 
 #[derive(Default)]
@@ -77,8 +84,11 @@ impl Touch {
             }
         }
         // One who fell lies as he is. Any other sits or lies if he does not move, nor stands there.
-        let stands = |h: Place| (0..2).filter_map(there).any(|f| h[2] - f[2] > SITS);
-        let lies = fell || body.is_some_and(|v| v < STILL) && there(4).is_some_and(|h| !stands(h));
+        let upright = |h: Place, f: Place| h[2] - f[2] > SITS && (h[0] - f[0]).hypot(h[1] - f[1]) < (h[2] - f[2]) * UPRIGHT;
+        let stands = |h: Place| (0..2).filter_map(there).any(|f| h[2] - f[2] > SITS) || (0..2).filter_map(is).any(|f| upright(h, f));
+        let rests = body.is_some_and(|v| v < STILL) && there(4).is_some_and(|h| !stands(h));
+        self.rests = rests.then(|| self.rests.unwrap_or(now));
+        let lies = fell || self.rests.is_some_and(|from| now.saturating_sub(from) >= RESTS);
         match there(4).or_else(|| there(5)).filter(|_| lies) {
             Some(mid) if again(self.lay, mid, MOVED, now, whose) => {
                 self.lay = Some(([mid[0], mid[1]], now));
@@ -140,6 +150,24 @@ mod tests {
             body([[at, y, 0.1], [at, y, 0.1]], [[at + swing, 0.9, 0.85], [at - swing, 1.5, 0.85]], [at, y, 0.95], [at, y, 1.5])
         };
         assert!(looks((0..90).map(walks), false).is_empty());
+    }
+
+    /// Who stands close beside a van does not lie on its roof, though its box, with its mirrors, has his hips and his neck.
+    /// Nor does who hangs from it, or is still for a moment as he gets over its edge.
+    #[test]
+    fn who_stands_beside_it_or_climbs_does_not_lie_there() {
+        let van = |p: Place| (0.0..5.8).contains(&p[0]) && (-1.25..1.25).contains(&p[1]) && (0.85..2.35).contains(&p[2]);
+        let looks = |of: &dyn Fn(usize) -> [Option<Place>; 6], n: usize| {
+            let mut t = Touch::default();
+            (0..n).flat_map(|i| t.look(&of(i), van, false, 0.04, 1000 + i as u64 * 40, Whose::Player)).collect::<Vec<_>>()
+        };
+        let beside = |lean: f32| body([[2.0, 1.2, 0.1], [2.3, 1.3, 0.1]], [[1.8, 1.4, 0.85], [2.5, 1.4, 0.85]], [2.15, 1.2 - lean, 1.0], [2.15, 1.15 - lean, 1.55]);
+        assert!(van([2.15, 1.2, 1.0]) && looks(&|_| beside(0.0), 100).is_empty() && looks(&|_| beside(0.2), 100).is_empty());
+        let hangs = body([[2.0, 1.2, 1.1], [2.3, 1.2, 1.0]], [[1.9, 0.9, 2.1], [2.4, 0.9, 2.1]], [2.15, 1.1, 1.95], [2.15, 0.8, 2.3]);
+        assert!(looks(&|_| hangs, 100).iter().all(|l| l.half < SEAT));
+        let over = body([[2.0, 1.6, 1.9], [2.3, 1.6, 1.9]], [[1.9, 0.3, 2.1], [2.4, 0.3, 2.1]], [2.15, 0.9, 2.1], [2.15, 0.4, 2.3]);
+        assert!(looks(&|i| if i < 10 { over } else { beside(0.0) }, 60).is_empty());
+        assert_eq!(looks(&|_| over, 60).iter().filter(|l| l.half == TRUNK).count(), 1);
     }
 
     /// Whoever sits on the hood or lies on the roof does, once, and again only once he moved.

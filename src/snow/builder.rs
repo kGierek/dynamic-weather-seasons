@@ -313,7 +313,7 @@ mod tests {
             }
             parts.sort();
             for (i, &(from, back)) in parts.iter().enumerate() {
-                let end = parts.get(i + 1).map_or(if p.hash == FLAKES.hash { KINDS } else { p.tail.len() }, |n| n.0);
+                let end = parts.get(i + 1).map_or(if p.hash == FLAKES.hash { KINDS } else if p.hash == SNOW_PASS.hash { SOLES } else { p.tail.len() }, |n| n.0);
                 let goes = |end: usize| to(p.code_size + end - 4, &p.tail[end - 4..]);
                 let on = BLOOD.iter().position(|b| p.hash == FLAKES.hash && goes(end) == Some(p.code_size + b));
                 assert_eq!(goes(on.map_or(end, |i| *BLOOD.get(i + 1).unwrap_or(&p.tail.len()))), Some(back));
@@ -321,6 +321,26 @@ mod tests {
                 assert!(p.edits.iter().any(|e| e.0 == moved.1 && e.1.len() >= moved.2 && e.0 + e.1.len() == back));
                 assert!(p.tail[moved.0..moved.0 + moved.2].iter().all(|b| *b == 0));
             }
+        }
+    }
+
+    /// Where the snow pass' tail reads the words of a print, once for each of the four that may lie on each other.
+    const SOLES: usize = 15216;
+
+    /// Each is led there and back behind what it was, and all four are the same but for their registers: none.
+    #[test]
+    fn a_prints_words_are_rounded() {
+        let to = |at: usize| {
+            let w = u32::from_le_bytes(SNOW_PASS.tail[at..at + 4].try_into().unwrap());
+            (w >> 16 == 0xBF82).then(|| (at as i64 + 4 + i64::from(w as u16 as i16) * 4) as usize)
+        };
+        let long = (SNOW_PASS.tail.len() - SOLES) / 4;
+        for part in (0..4).map(|n| SOLES + n * long) {
+            let from: Vec<usize> = (0..SOLES).step_by(4).filter(|&at| to(at) == Some(part)).collect();
+            assert_eq!((from.len(), to(part + long - 4)), (1, Some(from[0] + 48)));
+            assert_eq!(SNOW_PASS.tail[part..part + long - 4], SNOW_PASS.tail[SOLES..SOLES + long - 4]);
+            // Six colours: v_rndne_f32.
+            assert_eq!(SNOW_PASS.tail[part..part + long].chunks_exact(4).filter(|w| w[3] == 0x7E && w[1] & 0xFE == 0x46).count(), 6);
         }
     }
 
@@ -357,6 +377,18 @@ mod tests {
         assert_eq!((&much[8..16], &much[16..20]), (&[0x56, 0, 0x4B, 0xD5, 0x54, 0xFF, 0xC9, 0x03][..], &(-0.4f32).to_le_bytes()[..]));
         assert_eq!((&much[20..24], much.len()), (&[0xF2, 0xA8, 0xA8, 0x08][..], 28));
         assert_eq!((&left[..12], left.len()), (&[0x56, 0x13, 0x12, 0x10, 0x54, 0x0F, 0x0E, 0x10, 0x54, 0x11, 0x10, 0x10][..], 16));
+    }
+
+    /// The outline of a sole lies 7 mm to its inner side, as the soles' own tests have it, for each of the four prints
+    /// that may lie on each other (v_add_f32 v48, -0.007, v48). It was 40.5 m from 0.9.0 to 0.9.2: no print was drawn.
+    #[test]
+    fn a_sole_is_where_its_print_is() {
+        const ADD: [u8; 4] = [0xFF, 0x60, 0x60, 0x06];
+        let by: Vec<f32> = SNOW_PASS.tail.chunks_exact(4).zip(SNOW_PASS.tail[4..].chunks_exact(4))
+            .filter(|(op, _)| *op == ADD)
+            .map(|(_, by)| f32::from_le_bytes(by.try_into().unwrap()))
+            .collect();
+        assert_eq!(by, [3.0, -0.007, -0.007, -0.007, -0.007]);
     }
 
     /// With a container of the game's in DWS_SHADER: rebuilds it, into DWS_SHADER_OUT.

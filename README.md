@@ -48,7 +48,11 @@ PlayStation controllers may not open the menu on every setup. The keyboard alway
 
 With VISE, use version 0.9.9 or newer. Older ones keep frame generation off while this mod is installed.
 
-To remove it, delete `DynamicWeatherSeasons.asi`, `.ini`, `.season` and `.log`. It does not write to your saves.
+**Darner:** with snow on, start the game twice after you install this mod or Darner makes its shaders anew. Darner reads its
+shaders only as it starts, so the first start prepares those of the snow and the second one has all of it. The mod adds
+them to Darner's own `render.pack`; none of Darner's are changed.
+
+To remove it, delete `DynamicWeatherSeasons.asi`, `.ini`, `.season`, `.beds`, `.parked` and `.log`. It does not write to your saves.
 
 ## Settings
 
@@ -98,6 +102,7 @@ The mod does not start? Wait a minute, then look for the log next to `DynamicWea
 - **Enlil** and **KetcappDev**: Rain Fix
 - **VODKA** project: the table of game addresses in `src/hooks.rs`
 - **ViceHook** and **MinHook** authors
+- **Darner** project: its shader converter, which makes the snow's shaders for Darner (in `vendor`; its own credits are in `vendor/darner-shader/NOTICE.md`)
 - **RMK**, author of [Weather Probability Rebalance](https://www.nexusmods.com/cyberpunk2077/mods/3196) for Cyberpunk 2077: thank you for the inspiration and your great mods!
 
 This is a modified version of [larp-weather-fix](https://github.com/sov87/larp-weather-fix) by sov87 (GPL-3.0-or-later),
@@ -107,6 +112,6 @@ a built-in Rain Fix and an in-game menu in 16 languages.
 
 GPL-3.0-or-later, see `LICENSE`. Other licences: `THIRD-PARTY.txt`.
 
-Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `0.9.2`) holds the exact code that release was built from.
+Source code: https://github.com/kGierek/dynamic-weather-seasons. Each release's tag (for example `v0.9.3`) holds the exact code that release was built from.
 
 LibertyCity: https://libertycity.net/user/lagman-kgierek/

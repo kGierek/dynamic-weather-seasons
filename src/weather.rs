@@ -2231,6 +2231,9 @@ extern "system" fn hook_update_dynamic() {
             }
             let loading = loaded.is_some_and(|at| now.saturating_duration_since(at) < LOAD_TAKES);
             let slept = !loading && last.is_some_and(|l| slept_through_night(l, now_sec));
+            if slept || loading {
+                crate::snow::native::stands_anew(slept);
+            }
             if slept {
                 tracing::info!(
                     "weather: slept through the night: the clock jumped {:+} min to {:02}:{:02}",

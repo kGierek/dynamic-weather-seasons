@@ -1,0 +1,10 @@
+# Darner's crate `darner-tracy` (release 2026.12.24.04), unchanged but for this file: here it does nothing.
+[package]
+name = "darner-tracy"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+tracy = []

@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-weather-seasons"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -10,6 +10,8 @@ name = "DynamicWeatherSeasons"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+blake3 = "1.8"
+darner-shader = { path = "vendor/darner-shader" }
 minhook = "0.9"
 miniz_oxide = "0.8"
 tracing = { version = "0.1", features = ["release_max_level_info"] }

@@ -104,6 +104,7 @@ fn start(api: &vh::Api) {
         }
         settings::load(dir.join(format!("{NAME}.ini")));
         weather::keep_season_in(dir.join(format!("{NAME}.season")));
+        snow::native::keep_beds_in(dir.join(format!("{NAME}.beds")));
     }
     let v = api.hook_version();
     let vise = match api.vise {
@@ -154,6 +155,9 @@ unsafe extern "C" fn script() {
             snow::native::shed::frame(api);
             snow::native::flakes::frame();
             snow::native::dry_him(api);
+            if snow::native::pack::news() {
+                api.notify("Dynamic Weather & Seasons: restart the game once, and Darner draws all of the snow");
+            }
             update::frame(api);
         }
         api.wait();
