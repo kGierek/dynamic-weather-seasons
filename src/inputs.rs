@@ -7,7 +7,7 @@ use crate::pad::*;
 
 /// Offered by the menu; one only the file has is kept beside them.
 const KEYS: [&str; 5] = ["F12", "F3", "Home", "End", "Page Down"];
-const PADS: [&str; 5] = ["R1 + Left", "R1 + Right", "R1 + Down", "L1 + Left", "off"];
+const PADS: [&str; 5] = ["R1 + Right", "R1 + Left", "R1 + Down", "L1 + Left", "off"];
 
 const KEY_NAMES: &[(&str, u32)] = &[
     ("off", 0), ("Backspace", 0x08), ("Tab", 0x09), ("Enter", 0x0D), ("Pause", 0x13), ("Caps Lock", 0x14), ("Space", 0x20),
@@ -17,6 +17,10 @@ const KEY_NAMES: &[(&str, u32)] = &[
 ];
 /// The keys that work the menu: they cannot open it too.
 const TAKEN: [u32; 6] = [0x08, 0x0D, 0x25, 0x26, 0x27, 0x28];
+/// Delete, E and Q work it too. A file that has one of them already keeps it.
+const ALSO: [u32; 3] = [0x2E, 0x45, 0x51];
+/// Shift, Ctrl, Alt and the Windows keys: held together with others, by the game and by Windows.
+const HELD_ONES: [u32; 11] = [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
 
 /// Pad buttons, each with its Xbox name.
 const BUTTONS: &[(&str, u32)] = &[
@@ -25,6 +29,10 @@ const BUTTONS: &[(&str, u32)] = &[
     ("R2", R2), ("RT", R2), ("L3", L3), ("LS", L3), ("R3", R3), ("RS", R3), ("Create", SHARE), ("Share", SHARE), ("View", SHARE),
     ("Options", OPTIONS), ("Menu", OPTIONS), ("Touchpad", TOUCH),
 ];
+
+/// The buttons that cannot open the menu alone: the menu itself uses them, so each step in it would close it. L1 and R1
+/// can, though it uses them too: the one that opens it then only closes it.
+const NOT_ALONE: u32 = UP | DOWN | LEFT | RIGHT | A | B | X;
 
 /// `Page Down`, `pagedown` and `PAGE_DOWN` are one name.
 fn plain(name: &str) -> String {
@@ -61,8 +69,44 @@ fn combo(name: &str) -> Option<(u32, u32)> {
     }
     let press = bits.pop()?;
     let hold = bits.iter().fold(0, |all, b| all | b);
-    // One button alone that the menu itself uses would close it at every step.
-    (hold & press == 0 && bits.len() <= 2 && (hold != 0 || press & NAV == 0)).then_some((hold, press))
+    (hold & press == 0 && bits.len() <= 2 && (hold != 0 || press & NOT_ALONE == 0)).then_some((hold, press))
+}
+
+/// Why a key or a combination pressed in the menu is not taken.
+pub(crate) const REFUSED: [&str; 5] = [
+    "The menu itself uses this key. Press another one, or Esc.",
+    "Shift, Ctrl, Alt and Windows cannot open the menu. Press another key, or Esc.",
+    "This key cannot open the menu. Press another one, or Esc.",
+    "The menu itself uses this button. Hold another one with it, such as R1.",
+    "Three buttons at most. Try again, or press Esc.",
+];
+
+/// The name of a key that was pressed, as [`set_key`] takes it, or why it cannot open the menu.
+pub(crate) fn name_of_key(code: u32) -> Result<String, &'static str> {
+    if TAKEN.contains(&code) || ALSO.contains(&code) {
+        return Err(REFUSED[0]);
+    }
+    if HELD_ONES.contains(&code) {
+        return Err(REFUSED[1]);
+    }
+    let name = match code {
+        _ if code != 0 && KEY_NAMES.iter().any(|k| k.1 == code) => KEY_NAMES.iter().find(|k| k.1 == code).map(|k| k.0.to_owned()).unwrap_or_default(),
+        0x70..=0x87 => format!("F{}", code - 0x6F),
+        0x60..=0x69 => format!("Num {}", code - 0x60),
+        0x30..=0x39 | 0x41..=0x5A => char::from(code as u8).to_string(),
+        _ => format!("0x{code:02X}"),
+    };
+    if key_code(&name) == Some(code) { Ok(name) } else { Err(REFUSED[2]) }
+}
+
+/// The name of the combination of `buttons`, held in this order, as [`set_pad`] takes it, or why it cannot open the menu.
+pub(crate) fn name_of_pad(buttons: &[u32]) -> Result<String, &'static str> {
+    if buttons.len() > 3 {
+        return Err(REFUSED[4]);
+    }
+    let name = |bit: &u32| BUTTONS.iter().find(|b| b.1 == *bit).map_or("", |b| b.0);
+    let name = buttons.iter().map(name).collect::<Vec<_>>().join(" + ");
+    if combo(&name).is_some() { Ok(name) } else { Err(REFUSED[3]) }
 }
 
 struct Inputs {
@@ -79,7 +123,7 @@ static INPUTS: Mutex<Inputs> = Mutex::new(Inputs {
     key: String::new(),
     code: 0x7B,
     pad: String::new(),
-    combo: (R1, LEFT),
+    combo: (R1, RIGHT),
     own_key: None,
     own_pad: None,
 });
@@ -155,6 +199,27 @@ pub(crate) fn defaults() -> (&'static str, &'static str) {
 mod tests {
     use super::*;
 
+    /// Every key that is taken has a name that the ini reads as the same key.
+    #[test]
+    fn pressed_ones_get_the_names_of_the_ini() {
+        let of = |code| name_of_key(code).unwrap();
+        assert_eq!([0x7B, 0x77, 0x22, 0x4B, 0x35, 0x65, 0x6B, 0xDC].map(of), ["F12", "F8", "Page Down", "K", "5", "Num 5", "Num +", "0xDC"]);
+        for code in 0..0x200 {
+            match name_of_key(code) {
+                Ok(name) => assert_eq!(key_code(&name), Some(code)),
+                Err(why) => assert!(REFUSED.contains(&why)),
+            }
+        }
+        for code in TAKEN.into_iter().chain(ALSO) {
+            assert_eq!(name_of_key(code), Err(REFUSED[0]));
+        }
+        assert_eq!((name_of_key(0x10), name_of_key(0), name_of_key(1)), (Err(REFUSED[1]), Err(REFUSED[2]), Err(REFUSED[2])));
+        assert_eq!(name_of_pad(&[R1, LEFT]).unwrap(), "R1 + Left");
+        assert_eq!(name_of_pad(&[L1, R1, X]).unwrap(), "L1 + R1 + Square");
+        assert_eq!([TOUCH, L1, R1].map(|b| name_of_pad(&[b]).unwrap()), ["Touchpad", "L1", "R1"]);
+        assert_eq!((name_of_pad(&[LEFT]), name_of_pad(&[L1, R1, L2, X])), (Err(REFUSED[3]), Err(REFUSED[4])));
+    }
+
     #[test]
     fn names_are_read_as_people_write_them() {
         assert_eq!(key_code("F12"), Some(0x7B));
@@ -170,6 +235,7 @@ mod tests {
         assert_eq!(combo("L1 + R1 + Square"), Some((L1 | R1, X)));
         assert_eq!(combo("Touchpad"), Some((0, TOUCH)));
         assert_eq!(combo("L3 + R3"), Some((L3, R3)), "the file takes it, the menu does not offer it");
+        assert_eq!([combo("L1"), combo("rb")], [Some((0, L1)), Some((0, R1))], "alone, though the menu uses them");
         for bad in ["", "R1 +", "Left", "Cross", "R1 + R1", "R1 + Nose", "L1+R1+L2+R2"] {
             assert_eq!(combo(bad), None, "{bad}");
         }

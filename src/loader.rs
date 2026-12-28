@@ -11,13 +11,16 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Whether `len` bytes at `addr` can be read (they lie in one region).
 pub(crate) fn readable(addr: usize, len: usize) -> bool {
+    region(addr).is_some_and(|(_, end)| addr.checked_add(len).is_some_and(|to| to <= end))
+}
+
+/// From where to where the memory about `addr` is alike, if it can be read.
+pub(crate) fn region(addr: usize) -> Option<(usize, usize)> {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: plain query.
     let got = unsafe { VirtualQuery(addr as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    got != 0
-        && info.State == MEM_COMMIT
-        && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
-        && addr.checked_add(len).is_some_and(|end| end <= info.BaseAddress as usize + info.RegionSize)
+    let from = info.BaseAddress as usize;
+    (got != 0 && info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0).then(|| (from, from + info.RegionSize))
 }
 
 /// The size of the mapped image at `base`, from its header (0: none).

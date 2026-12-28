@@ -296,7 +296,8 @@ mod tests {
     /// Every jump goes to a part of the tail and every part back behind its jump, with what
     /// the jump moved aside. None is among the exports, where the program's last part begins:
     /// the driver writes them anew for the targets' formats, over a jump as well. Two of the flakes'
-    /// go on further behind, and back from there.
+    /// go on further behind, and back from there. And two of the snow pass' are no jumps: it reads all of the
+    /// ground's colour along with the material's number, which it alone had read, and has that from elsewhere then.
     #[test]
     fn the_jumps_meet() {
         let far = [(&FAR_GRASS, 0x670), (&FAR_FIELDS, 0x1088), (&FAR_FIELDS_BURN, 0x10FC)];
@@ -307,8 +308,10 @@ mod tests {
                 (w >> 16 == 0xBF82).then(|| (at as i64 + 4 + i64::from(w as u16 as i16) * 4) as usize)
             };
             let mut parts: Vec<(usize, usize)> = Vec::new();
-            for &(at, b) in p.edits {
-                parts.push((to(at, b).expect("a jump") - p.code_size, at + b.len()));
+            let others: Vec<usize> = p.edits.iter().filter(|e| to(e.0, e.1).is_none()).map(|e| e.0).collect();
+            assert_eq!(others, if p.hash == SNOW_PASS.hash { vec![0xA4, 0x12C] } else { vec![] });
+            for &(at, b) in p.edits.iter().filter(|e| !others.contains(&e.0)) {
+                parts.push((to(at, b).unwrap() - p.code_size, at + b.len()));
                 assert!(b[4..].chunks(4).all(|w| w == [0, 0, 0x80, 0xBF]));
             }
             parts.sort();
@@ -324,8 +327,25 @@ mod tests {
         }
     }
 
-    /// Where the snow pass' tail reads the words of a print, once for each of the four that may lie on each other.
-    const SOLES: usize = 15216;
+    /// Where the snow pass' tail reads the words of a print, once for each of the four that may lie on each other, and where
+    /// it works out what of a car's snow goes first.
+    const SOLES: usize = 23132;
+    const TOPS: usize = 23628;
+
+    /// The numbers of a tyre's tread and of a groove are 64 times the blue (of 31) and the green (of 63). Each of the two is
+    /// rounded by itself, in each of the four points about a pixel, before it is multiplied: 1984 times the blue would not be.
+    #[test]
+    fn the_numbers_of_tracks_are_rounded() {
+        let words: Vec<u32> = SNOW_PASS.tail.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert!(!words.contains(&1984f32.to_bits()));
+        // v_mul_f32 v, 31.0, v; v_rndne_f32 v, v; v_mul_f32 v, 64.0, v
+        let one = |w: &[u32]| {
+            let v = w[0] >> 17 & 255;
+            let by = |of: f32| [8 << 25 | v << 17 | v << 9 | 255, of.to_bits()];
+            w[..2] == by(31.0) && w[2] == 0x7E00_4700 | v << 17 | v | 256 && w[3..5] == by(64.0)
+        };
+        assert_eq!(words.windows(5).filter(|w| one(w)).count(), 8);
+    }
 
     /// Each is led there and back behind what it was, and all four are the same but for their registers: none.
     #[test]
@@ -334,7 +354,7 @@ mod tests {
             let w = u32::from_le_bytes(SNOW_PASS.tail[at..at + 4].try_into().unwrap());
             (w >> 16 == 0xBF82).then(|| (at as i64 + 4 + i64::from(w as u16 as i16) * 4) as usize)
         };
-        let long = (SNOW_PASS.tail.len() - SOLES) / 4;
+        let long = (TOPS - SOLES) / 4;
         for part in (0..4).map(|n| SOLES + n * long) {
             let from: Vec<usize> = (0..SOLES).step_by(4).filter(|&at| to(at) == Some(part)).collect();
             assert_eq!((from.len(), to(part + long - 4)), (1, Some(from[0] + 48)));
@@ -342,6 +362,21 @@ mod tests {
             // Six colours: v_rndne_f32.
             assert_eq!(SNOW_PASS.tail[part..part + long].chunks_exact(4).filter(|w| w[3] == 0x7E && w[1] & 0xFE == 0x46).count(), 6);
         }
+    }
+
+    /// The part for what goes first is led to where the rule was before, and back behind that. What it takes of a record are
+    /// the words behind the 16 others, and a record begins nine blocks after the one before it.
+    #[test]
+    fn what_goes_first_has_its_own_part() {
+        let tail = SNOW_PASS.tail;
+        let to = |at: usize| (at as i64 + 4 + i64::from(i16::from_le_bytes([tail[at], tail[at + 1]])) * 4) as usize;
+        let from: Vec<usize> = (0..TOPS).step_by(4).filter(|&at| tail[at + 2..at + 4] == [0x82, 0xBF] && to(at) == TOPS).collect();
+        assert_eq!((from.len(), to(tail.len() - 4)), (1, from[0] + 36));
+        assert!(tail[from[0] + 4..from[0] + 36].chunks(4).all(|w| w == [0, 0, 0x80, 0xBF]));
+        // v_add_nc_u32 v45, 29 (32, 33), v44: from the record's first point, four to a block; v_mul_u32_u24 v44, 36, v39.
+        let adds: Vec<u8> = tail[TOPS..].chunks_exact(4).filter(|w| w[1..] == [0x58, 0x5A, 0x4A]).map(|w| w[0] - 0x80).collect();
+        assert_eq!(adds, [29, 32, 33]);
+        assert_eq!(tail.chunks_exact(4).filter(|w| *w == [0x80 + 36, 0x4E, 0x58, 0x16]).count(), 1);
     }
 
     /// Where the flakes' tail says for which kinds it is: two instructions of its first part lead there.
@@ -389,6 +424,17 @@ mod tests {
             .map(|(_, by)| f32::from_le_bytes(by.try_into().unwrap()))
             .collect();
         assert_eq!(by, [3.0, -0.007, -0.007, -0.007, -0.007]);
+    }
+
+    /// How much a wheel dug out is read as the points say it: the first of 16 steps is 5 more than the block's height, the
+    /// last one 20 (each point's v_fma_f32 v, v, 4.0, -2.25 clamp of a part of 64, half of that more). Of the four about
+    /// a pixel.
+    #[test]
+    fn what_a_wheel_dug_is_read_as_it_is_told() {
+        let of = |n: f32| ((n / 64.0 + 0.5) * 4.0 - 2.25).clamp(0.0, 1.0);
+        assert_eq!([0.0, 4.0, 5.0, 12.0, 20.0, 31.0].map(of), [0.0, 0.0, 0.0625, 0.5, 1.0, 1.0]);
+        let there = SNOW_PASS.tail.windows(12).step_by(4).filter(|w| w[1..4] == [0x80, 0x4B, 0xD5] && w[5..8] == [0xED, 0xFD, 0x03] && w[8..] == (-2.25f32).to_le_bytes());
+        assert_eq!(there.count(), 4);
     }
 
     /// With a container of the game's in DWS_SHADER: rebuilds it, into DWS_SHADER_OUT.

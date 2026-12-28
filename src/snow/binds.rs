@@ -44,8 +44,13 @@ fn entries(native: &NativeProgram, slot: u8) -> impl Iterator<Item = u32> + '_ {
     views.map(|u| u.table_offset_dwords / RECORD)
 }
 
-/// The binding data of `s`, made from `native`. An error where the renderer has nothing for what the program reads.
-pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure]) -> Result<Vec<u8>, String> {
+/// So many views can be in one table where all of them are (Tequila's `compact_bundle`).
+const IN_ONE: std::ops::RangeInclusive<usize> = 3..=48;
+
+/// The binding data of `s`, made from `native`. An error where the renderer has nothing for what the program reads. `one_table`: all views
+/// that are read through tables of descriptors are in one, as far as their registers follow each other. (The program is the same: only the
+/// root signature the renderer makes from this is another.)
+pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure], one_table: bool) -> Result<Vec<u8>, String> {
     let stage = match s.stage {
         HwStage::Vs => 4,
         HwStage::Ps => 5,
@@ -141,7 +146,10 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
         rows.iter().map(|&(register, slot, entry, kind)| [u32::from(register), u32::from(slot), entry, u32::from(kind)]).collect()
     };
     out.rows(&four(&s.tables.views));
-    out.word(u32::from(s.tables.shared));
+    let views = &s.tables.views;
+    let follow = views.windows(2).all(|v| u16::from(v[0].0) + 1 == u16::from(v[1].0));
+    let shared = if one_table && follow && IN_ONE.contains(&views.len()) { views.len() as u32 } else { u32::from(s.tables.shared) };
+    out.word(shared);
     out.rows(&four(&s.tables.samplers));
     out.rows(&four(&s.tables.unordered));
     out.word(u32::from(s.tables.packed));
@@ -149,4 +157,55 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
     // (A digest with the key of the tool that made the first pack, which nobody checks.)
     out.0.extend([0; 32]);
     Ok(out.0)
+}
+
+/// Binding data with the registers of its root views in rising order: the renderer takes each of these three lists as a set, and one
+/// converter writes them as the program comes to them, another one by their numbers. As it is where it cannot be read.
+pub fn in_order(data: &[u8]) -> Vec<u8> {
+    let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let sorted = || {
+        let mut out = data.to_vec();
+        // The tag and the stage; the code; then three lists of rows, so many bytes each.
+        let mut at = 8;
+        for size in [1, 16, 16, 40] {
+            at = word(at)?.checked_mul(size)?.checked_add(at + 4)?;
+        }
+        for _ in 0..3 {
+            let end = word(at)?.checked_add(at + 4)?;
+            out.get_mut(at + 4..end)?.sort_unstable();
+            at = end;
+        }
+        Some(out)
+    };
+    sorted().unwrap_or_else(|| data.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_order;
+
+    #[test]
+    fn the_order_of_root_views_says_nothing() {
+        let of = |views: [&[u8]; 3], last: u8| {
+            let mut out = Vec::from(*b"VSH5");
+            // The stage, no code, one word of 16 bytes, no console samplers, one sampler of 40.
+            [5u32, 0, 1].iter().for_each(|w| out.extend(w.to_le_bytes()));
+            out.extend([9; 16]);
+            [0u32, 1].iter().for_each(|w| out.extend(w.to_le_bytes()));
+            out.extend([7; 40]);
+            for v in views {
+                out.extend((v.len() as u32).to_le_bytes());
+                out.extend(v);
+            }
+            out.push(last);
+            out
+        };
+        let (one, other) = (of([&[131, 130, 128], &[], &[2, 1]], 3), of([&[128, 130, 131], &[], &[1, 2]], 3));
+        assert_eq!((in_order(&one), in_order(&other)), (other.clone(), other.clone()));
+        assert_ne!(in_order(&of([&[128, 130, 131], &[], &[1, 2]], 4)), other);
+        // What ends too early, or says so, stays as it is.
+        for n in 0..one.len() - 1 {
+            assert_eq!(in_order(&one[..n]), one[..n]);
+        }
+    }
 }

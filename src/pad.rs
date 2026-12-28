@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::w;
 
+use crate::device;
 use crate::vh::Pad;
 
 pub(crate) const UP: u32 = 1;
@@ -42,7 +43,9 @@ pub(crate) const SHARE: u32 = 1 << 14;
 pub(crate) const OPTIONS: u32 = 1 << 15;
 pub(crate) const TOUCH: u32 = 1 << 16;
 /// The buttons the menu uses.
-pub(crate) const NAV: u32 = UP | DOWN | LEFT | RIGHT | A | B | X;
+pub(crate) const NAV: u32 = UP | DOWN | LEFT | RIGHT | A | B | X | L1 | R1;
+/// Those of them that ViceHook can keep from the game only since 0.31.0.
+const EXTRA: u32 = X | L1 | R1;
 /// The combination that opens and closes the menu, as one press.
 pub(crate) const TOGGLE: u32 = 1 << 31;
 
@@ -101,12 +104,19 @@ fn combo() -> (u32, u32) {
     ((both >> 32) as u32, both as u32)
 }
 
+/// XInput's buttons: its bit and ours.
+const XINPUT: [(u32, u32); 14] = [
+    (1, UP), (2, DOWN), (4, LEFT), (8, RIGHT), (0x1000, A), (0x2000, B), (0x4000, X), (0x8000, Y), (0x100, L1), (0x200, R1),
+    (0x40, L3), (0x80, R3), (0x20, SHARE), (0x10, OPTIONS),
+];
+
+/// These buttons in XInput's bits.
+fn xinput_of(buttons: u32) -> u32 {
+    XINPUT.iter().filter(|&&(_, ours)| buttons & ours != 0).fold(0, |all, &(bit, _)| all | bit)
+}
+
 /// The buttons held on ViceHook's pad; a trigger from a quarter of its way on.
 fn buttons_of(pad: &Pad) -> u32 {
-    const XINPUT: [(u32, u32); 14] = [
-        (1, UP), (2, DOWN), (4, LEFT), (8, RIGHT), (0x1000, A), (0x2000, B), (0x4000, X), (0x8000, Y), (0x100, L1), (0x200, R1),
-        (0x40, L3), (0x80, R3), (0x20, SHARE), (0x10, OPTIONS),
-    ];
     let x = u32::from(pad.buttons);
     let now = XINPUT.iter().filter(|&&(bit, _)| x & bit != 0).fold(0, |all, &(_, to)| all | to);
     pad.triggers.into_iter().zip([L2, R2]).filter(|&(pulled, _)| pulled > PULLED).fold(now, |all, (_, bit)| all | bit)
@@ -171,6 +181,11 @@ struct Others {
     strange: u8,
     /// Another pad is played with beside that one: asked every frame until then (ms).
     until: u64,
+    /// ViceHook can keep [`EXTRA`] from the game; and those of them that it is to keep in this frame.
+    holds: bool,
+    keep: u32,
+    /// Something was pressed on its pad in this frame, whether the menu gets it or not.
+    fresh: bool,
 }
 
 impl Others {
@@ -186,6 +201,9 @@ impl Others {
             used: 0,
             strange: 0,
             until: 0,
+            holds: false,
+            keep: 0,
+            fresh: false,
         }
     }
 
@@ -218,7 +236,9 @@ impl Others {
         // Only asked: what it presses counts once it is certain that it is that pad's.
         let idle = own.is_some() && !self.none && ms.saturating_sub(self.used) >= IDLE;
         let look = if own.is_some() && self.none { LOOK_BESIDE } else { LOOK };
-        let mut told = (0, 0, false);
+        self.fresh = false;
+        // The third: the buttons to be kept from the game.
+        let mut told = (0, 0, 0);
         if every || idle || self.looking || self.strange > 0 || ms.saturating_sub(self.at) >= look {
             if !self.looking {
                 (self.looking, self.at) = (true, ms);
@@ -234,8 +254,10 @@ impl Others {
                     }
                     let (new, hold_back) = self.edges.step(now, open, combo);
                     if every {
-                        // ViceHook cannot keep X from the game, so on those pads it is not the menu's.
-                        told = (new & !X, now, hold_back != 0);
+                        // On pads where ViceHook cannot keep these from the game, they are not the open menu's.
+                        let lost = if self.holds { 0 } else if open { EXTRA } else { X };
+                        told = (new & !lost, now, hold_back);
+                        self.fresh = new != 0;
                     }
                     self.strange = if own.is_some() && now != 0 { (self.strange + 1).min(SURE) } else { 0 };
                     // Asked every frame already, quick taps are enough to go on.
@@ -245,7 +267,7 @@ impl Others {
                 }
                 None if ms.saturating_sub(self.at) < PATIENCE => {
                     if every && self.known {
-                        told = (0, self.edges.last, self.edges.hold_back != 0);
+                        told = (0, self.edges.last, self.edges.hold_back);
                     }
                 }
                 None => (self.looking, self.at, self.none, self.known, self.strange) = (false, ms, true, false, 0),
@@ -254,13 +276,15 @@ impl Others {
             self.known = false;
         }
         // Where the layer has that pad through SDL, nothing can be taken out of its reads.
-        told.2 |= !self.none && own.is_some_and(|own| own.kept != 0);
-        told
+        told.2 |= own.filter(|_| !self.none).map_or(0, |own| own.kept);
+        self.keep = if open { EXTRA } else { told.2 & EXTRA };
+        // L1 and R1, which are part of most combinations, do not keep the d-pad, A and B back as well.
+        (told.0, told.1, told.2 & !(L1 | R1) != 0)
     }
 }
 
-/// The presses since the last call and the buttons held now, all pads together.
-/// Script thread only.
+/// The presses since the last call and the buttons held now, all pads together. While the menu is open, X, L1 and
+/// R1 are among the presses only where they can be kept from the game. Script thread only.
 pub(crate) fn poll(api: &crate::vh::Api) -> (u32, u32) {
     // Not thread-local: the script is a fiber and can move between threads.
     static OTHERS: std::sync::Mutex<Others> = std::sync::Mutex::new(Others::new());
@@ -270,14 +294,22 @@ pub(crate) fn poll(api: &crate::vh::Api) -> (u32, u32) {
         // The triggers always: ViceHook calls them held from another point on than the pad does.
         Own { held: HELD.load(Relaxed), kept: KEPT.load(Relaxed), shown: shown | L2 | R2 }
     });
-    let (pressed, held, block) =
-        OTHERS.lock().unwrap_or_else(|e| e.into_inner()).frame(ms, own, OPEN.load(Relaxed), combo(), || api.pad());
+    let mut others = OTHERS.lock().unwrap_or_else(|e| e.into_inner());
+    others.holds = api.holds_pad();
+    let (told, held, block) = others.frame(ms, own, OPEN.load(Relaxed), combo(), || api.pad());
     // While the menu is open all the time where only ViceHook has the pad: what is kept back once it was seen
     // pressed can have reached the game by then.
     if block || own.is_none() && OPEN.load(Relaxed) {
         api.block_pad();
     }
-    (pressed | PRESSED.swap(0, Relaxed), held | own.map_or(0, |own| own.held))
+    if others.keep != 0 {
+        api.hold_pad(xinput_of(others.keep));
+    }
+    let pressed = PRESSED.swap(0, Relaxed);
+    if pressed != 0 || others.fresh {
+        device::pad(api, pressed != 0);
+    }
+    (told | pressed, held | own.map_or(0, |own| own.held))
 }
 
 // ---- PlayStation pads ------------------------------------------------------
@@ -428,9 +460,9 @@ unsafe fn ended(done: i32, handle: HANDLE, overlapped: *const OVERLAPPED, got: *
 pub(crate) fn install() -> bool {
     static DONE: OnceLock<bool> = OnceLock::new();
     *DONE.get_or_init(|| {
-        // The layer is the running program, but Darner's native build is a library beside the game's own.
+        // The layer is the running program, but where the game is one itself it is a library beside that.
         // SAFETY: plain lookups.
-        let layers = unsafe { [GetModuleHandleW(std::ptr::null()), GetModuleHandleW(w!("darner_native.dll"))] };
+        let layers = unsafe { [GetModuleHandleW(std::ptr::null()), GetModuleHandleW(w!("darner_native.dll")), GetModuleHandleW(w!("tequila_native.dll"))] };
         // SAFETY: modules that stay loaded; each stand-in has its function's signature
         // and this module stays loaded.
         unsafe {
@@ -504,6 +536,8 @@ unsafe fn redirect(slot: usize, to: usize, original: &AtomicUsize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::Device;
+    use crate::vh::fake;
 
     const C: (u32, u32) = (R1, LEFT);
 
@@ -514,7 +548,7 @@ mod tests {
         assert_eq!(e.step(LEFT | R1, false, C), (R1, 0), "left first, then R1: not the combination");
         e.step(R1, false, C);
         assert_eq!(e.step(R1 | LEFT, false, C), (TOGGLE, LEFT));
-        assert_eq!(e.step(R1 | LEFT, true, C), (0, LEFT), "held: once");
+        assert_eq!(e.step(R1 | LEFT, true, C), (0, R1 | LEFT), "held: once");
         assert_eq!(e.step(0, true, C), (0, 0));
         assert_eq!(e.step(B, true, C), (B, B));
         assert_eq!(e.step(B, false, C), (0, B), "closed with B still down: B stays back");
@@ -526,22 +560,39 @@ mod tests {
     }
 
     #[test]
+    fn the_shoulders_work_the_menu_and_still_close_it() {
+        let mut e = Edges::default();
+        e.step(R1, false, C);
+        assert_eq!(e.step(R1 | LEFT, false, C), (TOGGLE, LEFT));
+        assert_eq!(e.step(R1, true, C), (0, R1), "still held from the combination: no press");
+        assert_eq!(e.step(0, true, C), (0, 0));
+        assert_eq!(e.step(L1, true, C), (L1, L1));
+        assert_eq!(e.step(R1, true, C), (R1, R1));
+        assert_eq!(e.step(R1 | LEFT, true, C), (TOGGLE, R1 | LEFT));
+        assert_eq!(e.step(R1, false, C), (0, R1), "closed with R1 still down: R1 stays back");
+        assert_eq!(e.step(0, false, C), (0, 0));
+        assert_eq!(e.step(R1, false, C), (R1, 0), "then it is the game's again");
+        assert_eq!(e.step(R1 | L1, false, (0, L1)), (TOGGLE, L1), "one alone");
+    }
+
+    #[test]
     fn dualsense_reports_are_read_and_cleaned() {
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
         set(true, C);
         for (id, len, at) in [(0x01u8, 64usize, 8usize), (0x31, 78, 9)] {
             let mut r = vec![0xAAu8; len];
             r[0] = id;
             r[at] = 0x20 | 0x80 | 3; // cross, triangle, right and down
-            r[at + 1] = 0x02; // R1
+            r[at + 1] = 0x02 | 0x40; // R1, L3
             r[at + 2] = 0;
             let before = r.clone();
-            assert_eq!(read_buttons(&r[at..]), A | Y | RIGHT | DOWN | R1);
+            assert_eq!(read_buttons(&r[at..]), A | Y | RIGHT | DOWN | R1 | L3);
             SHOWN.store(L1, Relaxed);
             on_report(0x0DF2, &mut r, &mut Edges::default());
-            assert_eq!(KEPT.load(Relaxed), A | RIGHT | DOWN);
-            assert_eq!(SHOWN.load(Relaxed), L1 | A | Y | RIGHT | DOWN | R1, "all since the last look");
-            assert_eq!((r[at], r[at + 1]), (0x80 | 8, 0x02), "only the menu's buttons go");
-            assert!(r.iter().zip(&before).enumerate().all(|(i, (a, b))| i == at || a == b));
+            assert_eq!(KEPT.load(Relaxed), A | RIGHT | DOWN | R1);
+            assert_eq!(SHOWN.load(Relaxed), L1 | A | Y | RIGHT | DOWN | R1 | L3, "all since the last look");
+            assert_eq!((r[at], r[at + 1]), (0x80 | 8, 0x40), "only the menu's buttons go");
+            assert!(r.iter().zip(&before).enumerate().all(|(i, (a, b))| i == at || i == at + 1 || a == b));
         }
         set(false, C);
         let mut r = vec![0u8; 64];
@@ -734,6 +785,72 @@ mod tests {
         // What the menu keeps from the game on it is kept from ViceHook's reads too.
         let own = Some(Own { held: B, kept: B, shown: B });
         assert!(h.o.frame(h.ms + 16, own, true, C, || xbox(0x2000)).2);
+    }
+
+    /// An older ViceHook cannot keep X, L1 and R1 of its pads from the game: there the open menu does not get them.
+    #[test]
+    fn x_and_the_shoulders_are_the_menus_where_they_can_be_held() {
+        const XX: u16 = 0x4000;
+        for holds in [false, true] {
+            let (mut o, mut ms) = (Others { holds, ..Others::new() }, 1_000_000);
+            let mut frame = |open, buttons| {
+                ms += 16;
+                (o.frame(ms, None, open, C, || xbox(buttons)), o.keep, o.fresh)
+            };
+            let given = |press| if holds { press } else { 0 };
+            frame(false, 0);
+            assert_eq!(frame(false, XR1), ((R1, R1, false), 0, true));
+            assert_eq!(frame(false, XR1 | XLEFT), ((TOGGLE, R1 | LEFT, true), 0, true), "opens");
+            assert_eq!(frame(true, XR1), ((0, R1, false), EXTRA, false), "held on: no press");
+            assert_eq!(frame(true, 0), ((0, 0, false), EXTRA, false), "all the time while it is open");
+            assert_eq!(frame(true, XX), ((given(X), X, true), EXTRA, true));
+            assert_eq!(frame(true, XR1), ((given(R1), R1, false), EXTRA, true));
+            assert_eq!(frame(true, XR1), ((0, R1, false), EXTRA, false), "held as long as it is down");
+            assert_eq!(frame(true, XR1 | XLEFT), ((TOGGLE, R1 | LEFT, true), EXTRA, true), "closes");
+            assert_eq!(frame(false, XR1 | XLEFT), ((0, R1 | LEFT, true), R1, false));
+            assert_eq!(frame(false, XR1 | XA), ((A, R1 | A, false), R1, true), "only R1 stays back until it is let go");
+            assert_eq!(frame(false, 0), ((0, 0, false), 0, false));
+            assert_eq!(frame(false, XR1), ((R1, R1, false), 0, true));
+        }
+        // What the menu keeps on a PlayStation pad's reports, where ViceHook sees that pad too.
+        let mut h = Hook::new();
+        h.frame(16, Some(0), xbox(0));
+        let own = Some(Own { held: R1, kept: R1, shown: R1 });
+        assert_eq!((h.o.frame(h.ms + 16, own, false, C, || xbox(XR1)), h.o.keep), ((0, 0, false), R1));
+        assert_eq!((xinput_of(EXTRA), xinput_of(R1)), (0x4300, 0x200));
+    }
+
+    /// [`poll`] itself, with a ViceHook that can hold buttons.
+    #[test]
+    fn poll_holds_the_buttons_and_notes_the_device() {
+        static HAS: AtomicU32 = AtomicU32::new(XR1 as u32);
+        unsafe extern "C" fn state(pad: *mut Pad) -> i32 {
+            unsafe { *pad = xbox(HAS.load(Relaxed) as u16).unwrap() };
+            1
+        }
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let api = fake::newer::<1>(fake::with_pad(state), true);
+        SEEN.store(0, Relaxed);
+        let frame = |open, buttons: u16| {
+            set(open, C);
+            HAS.store(buttons.into(), Relaxed);
+            (poll(&api), std::mem::take(&mut *fake::HOLDS.lock().unwrap()))
+        };
+        // Another test may have found none just before: then it is looked for a second later.
+        while poll(&api).1 != R1 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        device::key();
+        assert_eq!((frame(false, XR1), device::last()), (((0, R1), vec![]), Device::Keyboard), "held on: not used now");
+        assert_eq!((frame(true, 0), device::last()), (((0, 0), vec![0x4300]), Device::Keyboard));
+        assert_eq!((frame(true, 0x4000), device::last(), device::more_buttons()), (((X, X), vec![0x4300]), Device::Xbox, true));
+        assert_eq!(frame(false, 0x4000), ((0, X), vec![0x4000]));
+        assert_eq!(frame(false, 0), ((0, 0), vec![]));
+        let mut r = vec![0u8; 64];
+        (r[0], r[8], r[9]) = (1, 8, 0x02);
+        on_report(0x0CE6, &mut r, &mut Edges::default());
+        assert_eq!((frame(false, 0).0, device::last(), device::more_buttons()), ((R1, R1), Device::PlayStation, true));
+        SEEN.store(0, Relaxed);
     }
 
     #[test]

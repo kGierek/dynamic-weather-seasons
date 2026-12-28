@@ -37,9 +37,15 @@ pub(crate) struct Api {
     block_input: unsafe extern "C" fn(u32),
     block_key: Option<unsafe extern "C" fn(i32)>,
     pad_state: unsafe extern "C" fn(*mut Pad) -> i32,
+    /// The kind of the pad used last, and what keeps single buttons of the pads from the game: newer ones only.
+    pad_kind: Option<unsafe extern "C" fn() -> i32>,
+    hold_pad: Option<unsafe extern "C" fn(HMODULE, *const c_char, u32) -> i32>,
     draw_rect: unsafe extern "C" fn(f32, f32, f32, f32, u32),
     draw_text: unsafe extern "C" fn(*const c_char, f32, f32, f32, u32, i32),
     notify: unsafe extern "C" fn(*const c_char),
+    /// Pictures: a file's number, and one drawn with its corner, size and opacity.
+    create_texture: Option<unsafe extern "C" fn(*const c_char) -> i32>,
+    draw_image: Option<unsafe extern "C" fn(i32, f32, f32, f32, f32, f32)>,
     /// Whether the game's window is seen, and how wide a text gets (part of the screen's width): newer ones only.
     in_view: Option<unsafe extern "C" fn() -> i32>,
     text_width: Option<unsafe extern "C" fn(*const c_char, f32) -> f32>,
@@ -136,9 +142,17 @@ fn exports(module: HMODULE) -> Option<Api> {
             block_key: GetProcAddress(module, c"blockGameKey".as_ptr().cast())
                 .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(i32)>(f)),
             pad_state: get!("getPadState"),
+            pad_kind: GetProcAddress(module, c"getPadKind".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(f)),
+            hold_pad: GetProcAddress(module, c"holdGamePad".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(HMODULE, *const c_char, u32) -> i32>(f)),
             draw_rect: get!("drawRect"),
             draw_text: get!("drawText"),
             notify: get!("showNotification"),
+            create_texture: GetProcAddress(module, c"createTexture".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*const c_char) -> i32>(f)),
+            draw_image: GetProcAddress(module, c"drawImage".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(i32, f32, f32, f32, f32, f32)>(f)),
             in_view: GetProcAddress(module, c"gameInView".as_ptr().cast())
                 .map(|f| std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(f)),
             text_width: GetProcAddress(module, c"getTextWidth".as_ptr().cast())
@@ -155,9 +169,11 @@ fn exports(module: HMODULE) -> Option<Api> {
 
 /// The version a loaded file gives itself, four numbers of 16 bits; 0 if it gives none.
 fn file_version(module: HMODULE) -> u64 {
-    // SAFETY: the resource (1, of the kind RT_VERSION) is part of the loaded file.
+    // SAFETY: the resource (of the kind RT_VERSION) is part of the loaded file.
     let resource = unsafe {
-        let found = FindResourceW(module, 1 as *const u16, 16 as *const u16);
+        // Its number is 1, but a file made without the number's definition has the word itself for a name.
+        let find = |name| FindResourceW(module, name, 16 as *const u16);
+        let found = Some(find(1 as *const u16)).filter(|f| !f.is_null()).unwrap_or_else(|| find(w!("VS_VERSION_INFO")));
         let data = if found.is_null() { std::ptr::null_mut() } else { LoadResource(module, found) };
         if data.is_null() {
             return 0;
@@ -199,6 +215,19 @@ impl Api {
     pub fn text(&self, text: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32) {
         unsafe { (self.draw_text)(c(text).as_ptr(), x, y, size, rgba, align) }
     }
+    /// Whether it can draw pictures.
+    pub fn has_images(&self) -> bool {
+        self.create_texture.is_some() && self.draw_image.is_some()
+    }
+    /// The number of the picture in the file at `path`; below 0 if there is none.
+    pub fn texture(&self, path: &str) -> i32 {
+        self.create_texture.map_or(-1, |f| unsafe { f(c(path).as_ptr()) })
+    }
+    pub fn image(&self, texture: i32, x: f32, y: f32, w: f32, h: f32) {
+        if let Some(f) = self.draw_image {
+            unsafe { f(texture, x, y, w, h, 1.0) }
+        }
+    }
     pub fn notify(&self, text: &str) {
         unsafe { (self.notify)(c(text).as_ptr()) }
     }
@@ -218,6 +247,11 @@ impl Api {
         let mut pad = Pad::default();
         (unsafe { (self.pad_state)(&mut pad) } != 0).then_some(pad)
     }
+    /// The kind of the pad used last: 1 Xbox, 2 PlayStation, 3 another one. 0: none yet, or ViceHook does not tell it
+    /// (before 0.12.0).
+    pub fn pad_kind(&self) -> i32 {
+        self.pad_kind.map_or(0, |f| unsafe { f() })
+    }
     /// Keeps the menu's keys and pad buttons from the game this frame.
     pub fn block(&self, keys: &[i32]) {
         unsafe {
@@ -233,6 +267,16 @@ impl Api {
     /// Keeps the pad's d-pad, A and B from the game this frame.
     pub fn block_pad(&self) {
         unsafe { (self.block_input)(BLOCK_PAD_NAV) }
+    }
+    /// Whether it can keep single buttons of the pads from the game (since 0.31.0).
+    pub fn holds_pad(&self) -> bool {
+        self.hold_pad.is_some()
+    }
+    /// Keeps these buttons (XInput's bits) of the pads from the game this frame, where it can.
+    pub fn hold_pad(&self, buttons: u32) {
+        if let Some(f) = self.hold_pad {
+            unsafe { f(crate::MODULE.load(Relaxed) as HMODULE, c"Dynamic Weather & Seasons".as_ptr(), buttons) };
+        }
     }
     /// Calls a native of the game's; each value is 8 bytes, as its answer. 0 where that cannot be.
     pub fn native(&self, id: u64, cells: &[u64]) -> u64 {
@@ -275,7 +319,7 @@ pub(crate) mod fake {
     use super::*;
     use std::sync::Mutex;
 
-    /// What was drawn: `R x y w h rgba` and `T x y size rgba align text`.
+    /// What was drawn: `R x y w h rgba`, `T x y size rgba align text` and `I x y w h opacity file`.
     pub(crate) static DRAWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     unsafe extern "C" fn rect(x: f32, y: f32, w: f32, h: f32, c: u32) {
@@ -284,6 +328,20 @@ pub(crate) mod fake {
     unsafe extern "C" fn text(t: *const c_char, x: f32, y: f32, s: f32, c: u32, a: i32) {
         let t = unsafe { std::ffi::CStr::from_ptr(t) }.to_str().unwrap();
         DRAWN.lock().unwrap().push(format!("T 0 {x} {y} {s} {c:08x} {a} {t}"));
+    }
+    /// The files given to it, by their number.
+    pub(crate) static FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn texture(path: *const c_char) -> i32 {
+        let path = unsafe { std::ffi::CStr::from_ptr(path) }.to_str().unwrap().to_owned();
+        assert!(std::path::Path::new(&path).exists(), "{path}");
+        let mut files = FILES.lock().unwrap();
+        files.push(path);
+        files.len() as i32 - 1
+    }
+    unsafe extern "C" fn image(n: i32, x: f32, y: f32, w: f32, h: f32, o: f32) {
+        let file = FILES.lock().unwrap()[n as usize].clone();
+        DRAWN.lock().unwrap().push(format!("I 0 {x} {y} {w} {h} {o} {file}"));
     }
     unsafe extern "C" fn no_pad(_: *mut Pad) -> i32 {
         0
@@ -300,6 +358,25 @@ pub(crate) mod fake {
         std::ptr::null_mut()
     }
 
+    pub(crate) fn with_pad(pad_state: unsafe extern "C" fn(*mut Pad) -> i32) -> Api {
+        Api { pad_state, ..api() }
+    }
+
+    /// The buttons to be kept from the game, call by call.
+    pub(crate) static HOLDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn kind<const K: i32>() -> i32 {
+        K
+    }
+    unsafe extern "C" fn hold(_: HMODULE, _: *const c_char, buttons: u32) -> i32 {
+        HOLDS.lock().unwrap().push(buttons);
+        1
+    }
+    /// The same as a newer one: it tells that its pad is of the kind `K`, and it can hold single buttons of it or not.
+    pub(crate) fn newer<const K: i32>(api: Api, holds: bool) -> Api {
+        Api { pad_kind: Some(kind::<K>), hold_pad: if holds { Some(hold) } else { None }, ..api }
+    }
+
     pub(crate) fn api() -> Api {
         Api {
             module: std::ptr::null_mut(),
@@ -311,9 +388,13 @@ pub(crate) mod fake {
             block_input: u,
             block_key: None,
             pad_state: no_pad,
+            pad_kind: None,
+            hold_pad: None,
             draw_rect: rect,
             draw_text: text,
             notify: t,
+            create_texture: Some(texture),
+            draw_image: Some(image),
             in_view: None,
             text_width: None,
             log_line: t,
@@ -323,6 +404,11 @@ pub(crate) mod fake {
             native: None,
             vise: None,
         }
+    }
+
+    /// An older one, which draws no pictures.
+    pub(crate) fn without_pictures() -> Api {
+        Api { create_texture: None, draw_image: None, ..api() }
     }
 }
 
@@ -358,10 +444,6 @@ mod tests {
         };
         let read = |version| version_in(&resource(version));
         assert_eq!(read([1, 2, 3, 4]), Some(0x0001_0002_0003_0004));
-        // Which VISE draws the menu in any case.
-        for (minor, draws) in [([9, 8], false), ([9, 9], true), ([9, 10], true), ([10, 0], true)] {
-            assert_eq!(read([0, minor[0], minor[1], 0]).unwrap() >= crate::VISE_DRAWS, draws, "{minor:?}");
-        }
         assert_eq!(version_in(&resource([1, 2, 3, 4])[..50]), None);
         assert_eq!(version_in(&[]), None);
     }

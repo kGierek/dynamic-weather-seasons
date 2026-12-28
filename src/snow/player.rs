@@ -3,8 +3,10 @@
 //! his last vehicle, a vehicle's driver and its trailer), but only by reading its memory. What
 //! cannot be read is nobody's: then all tracks are others'.
 
-use super::super::rd;
-use super::feet::{IN_VEHICLE, PERSON, RVA_POOLS, RVA_SLOTS as RVA_PEOPLE, RVA_SLOTS_PER as RVA_PARTS, SLOT_STATE};
+use std::collections::HashMap;
+
+use super::super::{rd, rd_all};
+use super::feet::{IN_VEHICLE, PERSON, RVA_POOLS, RVA_ROWS, RVA_SLOTS as RVA_PEOPLE, RVA_SLOTS_PER as RVA_PARTS, SLOT_BODY, SLOT_STATE, one_of};
 use super::{RVA_SLOTS, RVA_SLOTS_PER, RVA_WHEELS, WHEEL_SLOT, Whose};
 
 const RVA_PLAYER: usize = 0xAB5_6E38; // -> who the player is now
@@ -30,6 +32,14 @@ const HOOK: usize = 0x88;
 const PULLED: usize = 0x108;
 /// Looked at this often (ms).
 const LOOK: u64 = 50;
+/// No more people than this are looked at, this often (ms), or so soon where a vehicle is first seen.
+const MOST_PEOPLE: usize = 4096;
+const PEOPLE_LOOK: u64 = 500;
+const PEOPLE_SOON: u64 = 100;
+/// So far within a vehicle's box (m) somebody sits in it: who stands at its door is not.
+const INSIDE: f32 = 0.2;
+/// What somebody has so long (ms) after he was first seen he had from the first: the game makes him before it puts him in.
+const AT_FIRST: u64 = 1500;
 
 /// Reads a number of 1, 2, 4 or 8 bytes.
 type Read<'a> = &'a dyn Fn(usize, usize) -> Option<usize>;
@@ -86,6 +96,200 @@ fn last_of(base: usize, read: Read, ped: usize, n: usize) -> Option<usize> {
     ptr(read, state + STATE_VEHICLE).filter(|&v| which(read, v, VEHICLE).is_some())
 }
 
+/// Somebody who is about, and the vehicle he is in or was in last: where it is in memory, its number, and whether he is in it.
+struct Driver {
+    id: u32,
+    first: u64,
+    look: u32,
+    vehicle: Option<(usize, u32, bool)>,
+    /// Where he was then.
+    at: Option<[f32; 3]>,
+    /// He had it as he was first seen, or sat where it is before the game said so.
+    had: bool,
+}
+
+/// How people about know a vehicle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Used {
+    /// Somebody had it as he was first seen, and is in it (`true`) or was in it last: he came in it.
+    Came(bool),
+    /// Somebody who had been about without it got in: it stood there.
+    Taken,
+}
+
+/// All people about, the player apart, and the vehicles they have; also what those pull.
+#[derive(Default)]
+pub(super) struct Drivers {
+    people: HashMap<usize, Driver>,
+    used: HashMap<(usize, u32), Used>,
+    next: u64,
+    soon: u64,
+    /// So often they were looked at.
+    pub(super) looks: u32,
+}
+
+impl Drivers {
+    /// All are new to us: a game was loaded, or he slept.
+    pub(super) fn clear(&mut self) {
+        *self = Drivers { looks: self.looks, ..Drivers::default() };
+    }
+
+    /// Looks at them now and then; `soon`: a vehicle is there that was not before, maybe with somebody in it.
+    pub(super) fn look(&mut self, base: usize, now: u64, soon: bool) {
+        if now < if soon { self.soon } else { self.next } {
+            return;
+        }
+        (self.next, self.soon, self.looks) = (now + PEOPLE_LOOK, now + PEOPLE_SOON, self.looks.wrapping_add(1));
+        if self.all(base, now).is_none() {
+            (self.people, self.used) = Default::default();
+        }
+    }
+
+    /// Looks at them once more, if that was not done at this very time: somebody is in a vehicle whom the last look did not find there.
+    pub(super) fn look_again(&mut self, base: usize, now: u64) {
+        if self.next != now + PEOPLE_LOOK {
+            self.soon = 0;
+            self.look(base, now, true);
+        }
+    }
+
+    pub(super) fn used(&self, vehicle: usize, id: u32) -> Option<Used> {
+        self.used.get(&(vehicle, id)).copied()
+    }
+
+    /// The same by its wheels' set: whether somebody got in who had been about without it.
+    pub(super) fn took(&self, set: usize) -> bool {
+        let is = || {
+            let vehicle = ptr(&number, set + 8)? & !0xF;
+            self.used(vehicle, rd::<u32>(vehicle + 0x9C)?)
+        };
+        is() == Some(Used::Taken)
+    }
+
+    /// How many there are, and how many vehicles they have.
+    pub(super) fn many(&self) -> [usize; 2] {
+        [self.people.len(), self.used.len()]
+    }
+
+    /// Which part is whose is read at once, and of each no more than is needed, as there are many of them.
+    fn all(&mut self, base: usize, now: u64) -> Option<()> {
+        let [rows, per] = [RVA_ROWS, RVA_PARTS].map(|at| get::<u32>(base + at).map_or(0, |n| n as usize));
+        if !(1..=MOST_PEOPLE).contains(&rows) || !(SLOT_STATE + 1..=4096).contains(&per) {
+            return None;
+        }
+        let mut parts = vec![0xFFFFu16; rows * per];
+        if !get_all(some(base + RVA_PEOPLE)?, &mut parts) {
+            return None;
+        }
+        let pools = some(base + RVA_POOLS)?;
+        let pool = [SLOT_BODY, SLOT_STATE].map(|slot| get::<[usize; 2]>(pools + slot * 0x10).unwrap_or_default());
+        let he = some(base + RVA_PLAYER);
+        for n in 0..rows {
+            let [body, state] = [0, 1].map(|i| one_of(pool[i], parts[n * per + [SLOT_BODY, SLOT_STATE][i]]));
+            // Whose it is, and what he does.
+            let Some([ped, does]) = state.or(body).and_then(|part| get::<[usize; 2]>(part + 8)) else { continue };
+            let ped = ped & !0xF;
+            if ped <= 0x10000 || Some(ped) == he {
+                continue;
+            }
+            // His place and his number are close together.
+            let both = get::<[u32; 12]>(ped + 0x70);
+            let Some(id) = both.map(|v| v[11]).or_else(|| get(ped + 0x9C)).filter(|id| is_the(*id, PERSON.into(), n)) else { continue };
+            let at = both.map(|v| super::feet::place([0, 1, 2, 3].map(|i| f32::from_bits(v[i]))));
+            let vehicle = state.and_then(|state| {
+                let vehicle = some(state + STATE_VEHICLE)?;
+                let id = get::<u32>(vehicle + 0x9C).filter(|id| is_the(*id, VEHICLE, *id as usize & NOBODY))?;
+                Some((vehicle, id, does as u32 & IN_VEHICLE != 0))
+            });
+            let is = |v: &Option<(usize, u32, bool)>| v.map(|v| (v.0, v.1));
+            let p = self.people.entry(n).or_insert(Driver { id, first: now, look: 0, vehicle, at, had: true });
+            if p.id != id {
+                *p = Driver { id, first: now, look: 0, vehicle, at, had: true };
+            } else if is(&p.vehicle) != is(&vehicle) {
+                p.had = now.saturating_sub(p.first) < AT_FIRST || p.at.zip(vehicle).is_some_and(|(at, v)| sat(base, v.0, at));
+            }
+            (p.look, p.vehicle, p.at) = (self.looks, vehicle, at);
+        }
+        self.people.retain(|_, p| p.look == self.looks);
+        self.used.clear();
+        let trailers = Trailers::of(base);
+        for p in self.people.values() {
+            let Some((mut vehicle, mut id, inside)) = p.vehicle else { continue };
+            let is = if p.had { Used::Came(inside) } else { Used::Taken };
+            // And what it pulls, and what that does.
+            for _ in 0..3 {
+                let was = self.used.entry((vehicle, id)).or_insert(is);
+                // Whoever came in it says more than who got in later.
+                if matches!((is, *was), (Used::Came(_), Used::Taken) | (Used::Came(true), Used::Came(false))) {
+                    *was = is;
+                }
+                let Some(next) = trailers.as_ref().and_then(|t| t.behind(id)) else { break };
+                (vehicle, id) = next;
+            }
+        }
+        Some(())
+    }
+}
+
+/// Whether a place is within a vehicle: who gets in was beside it a moment before, not where its seats are.
+fn sat(base: usize, vehicle: usize, at: [f32; 3]) -> bool {
+    let is = || {
+        let ([lo, hi], [right, ahead, _, mid]) = (super::marks::box_of(base, vehicle)?, get::<[[f32; 4]; 4]>(vehicle + 0x40)?);
+        let mid = super::feet::place(mid);
+        let along = |way: [f32; 4]| (0..3).map(|i| (at[i] - mid[i]) * way[i]).sum::<f32>();
+        Some([(0, along(right)), (1, along(ahead))].into_iter().all(|(i, v)| (lo[i] + INSIDE..hi[i] - INSIDE).contains(&v)))
+    };
+    is().unwrap_or(false)
+}
+
+/// Whether a number is that of the `n`th of a kind.
+fn is_the(id: u32, kind: usize, n: usize) -> bool {
+    id as usize >> 17 & 31 == kind && id as usize & NOBODY == n && n != NOBODY
+}
+
+/// Where the hooks of vehicles are.
+struct Trailers {
+    per: usize,
+    numbers: usize,
+    pool: [usize; 2],
+}
+
+impl Trailers {
+    fn of(base: usize) -> Option<Trailers> {
+        let per = get::<u32>(base + RVA_SLOTS_PER).map(|n| n as usize).filter(|per| (SLOT_HOOK + 1..=4096).contains(per))?;
+        Some(Trailers { per, numbers: some(base + RVA_SLOTS)?, pool: get(some(base + RVA_WHEELS)? + SLOT_HOOK * 0x10)? })
+    }
+
+    /// What the vehicle with this number pulls, and the number of that.
+    fn behind(&self, id: u32) -> Option<(usize, u32)> {
+        let part = one_of(self.pool, get::<u16>(self.numbers + ((id as usize & NOBODY) * self.per + SLOT_HOOK) * 2)?)?;
+        let pulled = some(some(part + HOOK)? + PULLED)?;
+        Some((pulled, get::<u32>(pulled + 0x9C).filter(|id| is_the(*id, VEHICLE, *id as usize & NOBODY))?))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the game's memory was read for them.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn get<T: Copy>(at: usize) -> Option<T> {
+    #[cfg(test)]
+    READS.set(READS.get() + 1);
+    rd(at)
+}
+
+fn get_all<T: Copy>(at: usize, v: &mut [T]) -> bool {
+    #[cfg(test)]
+    READS.set(READS.get() + 1);
+    rd_all(at, v)
+}
+
+fn some(at: usize) -> Option<usize> {
+    get::<usize>(at).filter(|&p| p > 0x10000)
+}
+
 /// The set of wheels of a vehicle, as [`super`] knows vehicles by.
 fn wheels(base: usize, read: Read, vehicle: usize) -> Option<usize> {
     part(read, VEHICLES.map(|at| base + at), which(read, vehicle, VEHICLE)?, WHEEL_SLOT).filter(|&set| of(read, set, vehicle))
@@ -107,7 +311,13 @@ pub(super) fn pulls(base: usize, set: usize) -> Option<usize> {
 fn driver(base: usize, read: Read, vehicle: usize) -> Option<usize> {
     let table = base + RVA_KIND;
     let slot = read(table + KIND_SEATS, 1).filter(|&s| s != 0xFF)?;
-    let seats = part(read, KIND_TABLES.map(|at| table + at), which(read, vehicle, VEHICLE)?, slot)?;
+    let ([per, numbers, pools], n) = (KIND_TABLES.map(|at| table + at), which(read, vehicle, VEHICLE)?);
+    // A trailer has no seats at all.
+    let per_one = read(per, 4).filter(|per| (slot + 1..=4096).contains(per))?;
+    if read(ptr(read, numbers)? + (n * per_one + slot) * 2, 2) == Some(0xFFFF) {
+        return Some(NOBODY);
+    }
+    let seats = part(read, [per, numbers, pools], n, slot)?;
     let drives = read(seats + SEAT_DRIVES, 1)?;
     if drives >= MOST_SEATS { Some(NOBODY) } else { Some(read(seats + SEATS + drives * 4, 4)? & NOBODY) }
 }
@@ -117,7 +327,12 @@ pub(super) fn empty(base: usize, set: usize) -> bool {
     ptr(&number, set + 8).is_some_and(|v| nobody(base, v & !0xF))
 }
 
-/// The same by the vehicle itself.
+/// Whether somebody is there for sure. Of one the game is just making that may not be known yet: then neither is so.
+pub(super) fn sits(base: usize, set: usize) -> bool {
+    ptr(&number, set + 8).and_then(|v| driver(base, &number, v & !0xF)).is_some_and(|n| n != NOBODY)
+}
+
+/// Whether nobody is there, by the vehicle itself.
 pub(super) fn nobody(base: usize, vehicle: usize) -> bool {
     driver(base, &number, vehicle) == Some(NOBODY)
 }
@@ -281,6 +496,111 @@ mod tests {
         m.put(0x7200_0000 + PULLED, 8, 0);
         m.see(&mut p);
         assert_eq!((p.whose(car), p.whose(other)), (Whose::Others, Whose::Player));
+    }
+
+    impl Memory {
+        /// Somebody else is there, on foot or with a vehicle he is in, or was in last.
+        fn somebody(&self, n: usize, rides: Option<(usize, bool)>) {
+            let ped = 0x5200_0000 + n * 0x1000;
+            self.entity(ped, 3, n);
+            (0x70..0x9C).step_by(4).for_each(|at| self.put(ped + at, 4, 0));
+            self.put(self.part(STATE, n, SLOT_BODY, ped) + 0x10, 8, 0);
+            let state = self.part(STATE, n, SLOT_STATE, ped);
+            if let Some((vehicle, inside)) = rides {
+                (self.put(state + 0x10, 8, if inside { 0x8020 } else { 0x8000 }), self.put(state + STATE_VEHICLE, 8, vehicle));
+            } else {
+                self.put(STATE + (n * 100 + SLOT_STATE) * 2, 2, 0xFFFF);
+            }
+        }
+        /// What the first one pulls (0: nothing).
+        fn pulls(&self, n: usize, vehicle: usize, pulled: usize) {
+            let hook = 0x7F00_0000 + n * 0x1000;
+            self.put(self.part(0x6000_0000, n, SLOT_HOOK, vehicle) + HOOK, 8, hook);
+            self.put(hook + PULLED, 8, pulled);
+        }
+        /// All of it where the game's memory is read from, with so many people at most.
+        fn there(&self, rows: usize) {
+            use super::super::super::there;
+            self.put(BASE + RVA_ROWS, 4, rows);
+            (0..rows * 100).for_each(|i| there(STATE + i * 2, 0xFFFFu16));
+            (0..200 * 100).for_each(|i| there(0x6000_0000 + i * 2, 0xFFFFu16));
+            for (&at, &(bytes, v)) in self.0.borrow().iter() {
+                (0..bytes).for_each(|i| there(at + i, (v >> (i * 8)) as u8));
+            }
+        }
+    }
+
+    /// Whoever had a vehicle as he was first seen came in it, whether he sits in it or got out, and so did what it pulls.
+    /// Who had been about without it and gets in took one that stood there; the game may take a moment to put somebody in.
+    /// The player is not asked.
+    #[test]
+    fn who_came_in_a_vehicle_and_who_got_into_one_is_known() {
+        const CARS: [usize; 4] = [0x7000_0000, 0x7100_0000, 0x7200_0000, 0x7300_0000];
+        let (m, mut d) = (Memory::world(), Drivers::default());
+        (0..4).for_each(|i| _ = m.vehicle(CARS[i], 3 + i));
+        m.pulls(3, CARS[0], CARS[3]);
+        m.get_in(CARS[2]);
+        let mut look = |now: u64, people: &[(usize, Option<(usize, bool)>)]| {
+            people.iter().for_each(|p| m.somebody(p.0, p.1));
+            m.there(40);
+            d.look(BASE, now, false);
+            [0, 1, 2, 3].map(|i| d.used(CARS[i], (7 << 22 | 2 << 17 | (3 + i)) as u32))
+        };
+        use Used::{Came, Taken};
+        assert_eq!(look(1000, &[(14, Some((CARS[0], true))), (15, None)]), [Some(Came(true)), None, None, Some(Came(true))]);
+        // He gets out; the other one is put into the second a moment after he was made.
+        assert_eq!(look(1500, &[(14, Some((CARS[0], false)))]), [Some(Came(false)), None, None, Some(Came(false))]);
+        assert_eq!(look(2400, &[(15, Some((CARS[1], true)))]), [Some(Came(false)), Some(Came(true)), None, Some(Came(false))]);
+        // Later the first goes over to the third, which nobody had; what he came in has nobody now.
+        assert_eq!(look(9000, &[(14, Some((CARS[2], true)))]), [None, Some(Came(true)), Some(Taken), None]);
+        // Both have it now: one came in it.
+        assert_eq!(look(9500, &[(15, Some((CARS[2], true))), (16, Some((CARS[2], false)))]), [None, None, Some(Came(false)), None]);
+        // Another vehicle in its place in memory is not that one.
+        assert_eq!(d.used(CARS[2], 8 << 22 | 2 << 17 | 5), None);
+        // Not at once again, but for what is first seen; after a load all are new.
+        let was = d.looks;
+        d.look(BASE, 9650, false);
+        assert_eq!(d.looks, was);
+        d.look(BASE, 9650, true);
+        d.look(BASE, 9700, true);
+        assert_eq!((d.looks, d.many()), (was + 1, [3, 1]));
+        d.clear();
+        d.look(BASE, 9700, false);
+        assert_eq!(d.used(CARS[2], 7 << 22 | 2 << 17 | 5), Some(Came(true)));
+        // Without the game's memory nobody came.
+        d.look(BASE + 8, 20_000, false);
+        assert_eq!(d.many(), [0, 0]);
+    }
+
+    /// All people of a busy place are looked at twice a second, on the snow's thread: that is few reads.
+    #[test]
+    fn all_people_are_few_reads() {
+        let (m, mut d) = (Memory::world(), Drivers::default());
+        let car = |n: usize| 0x7000_0000 + n * 0x10_0000;
+        (0..60).for_each(|n| _ = m.vehicle(car(n), n));
+        (0..5).for_each(|n| m.pulls(n, car(n), car(55 + n)));
+        // Two in some, one in most, and as many on foot.
+        (0..150).filter(|n| *n != 12).for_each(|n| m.somebody(n, (n < 75).then_some((car(n % 55), n % 3 != 0))));
+        m.there(200);
+        READS.set(0);
+        d.look(BASE, 1000, false);
+        println!("{} reads for {:?}", READS.get(), d.many());
+        assert_eq!(d.many(), [149, 60]);
+        assert!(READS.get() <= 600, "{}", READS.get());
+    }
+
+    /// A vehicle without any seats, as a trailer, has nobody at its wheel. One whose seats cannot be read is not known to
+    /// have nobody.
+    #[test]
+    fn a_trailer_has_nobody_at_its_wheel() {
+        let m = Memory::world();
+        m.vehicle(0x7000_0000, 3);
+        let of = || driver(BASE, &|at, bytes| m.0.borrow().get(&at).filter(|v| v.0 == bytes).map(|v| v.1), 0x7000_0000);
+        assert_eq!(of(), Some(NOBODY));
+        m.put(0x6000_0000 + (3 * 100 + 40) * 2, 2, 90);
+        assert_eq!(of(), None);
+        m.put(0x6000_0000 + (3 * 100 + 40) * 2, 2, 0xFFFF);
+        assert_eq!(of(), Some(NOBODY));
     }
 
     /// A car he left is his until another drives it, or it is not there any more.

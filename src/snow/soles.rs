@@ -3,6 +3,8 @@
 //! one say which of those on their patch of ground it is, and where that lies and how it is turned is in the
 //! picture's last rows, farther off than it is used. All that is put in for a picture that is handed over, and
 //! taken out again: kept is only the dent, as it is seen from farther off.
+//!
+//! On a vehicle the points of its tile name those there, hands as well, and say their places on it ([`Mark`]).
 
 use super::{Line, PRESS, STEP, coats};
 
@@ -11,6 +13,10 @@ use super::{Line, PRESS, STEP, coats};
 pub(super) const SOLE: u16 = 4;
 pub(super) const RIGHT: u16 = 1;
 pub(super) const LARGE: u16 = 2;
+/// A hand's on a vehicle has this instead, with RIGHT for the right one.
+pub(super) const HAND: u16 = 8;
+/// A paw's or a hoof's has this instead, and its size in the two lowest bits ([`paw_of`]).
+pub(super) const PAW: u16 = 16;
 /// A small shoe and a large one are so long (m).
 pub(super) const LONG: [f32; 2] = [0.255, 0.295];
 /// So far from the camera they are said (m), and looked at again once it went on by the second or after the
@@ -41,6 +47,23 @@ const ABOUT: [f32; 2] = [0.142, 0.175];
 const PLAIN: [f32; 2] = [7.0, 11.0];
 /// How far the farthest points about its middle are that name it (m).
 const REACHES: f32 = LONG[1] * 0.5 + ABOUT[1];
+/// A hand as the pass draws it, from the middle of its length and with the thumb to the right (m). Its palm: where
+/// its middle is, half a box in it along and across, and how far it goes round that. Its fingers: how far they are
+/// apart, how much more for each m on, how long the longest is, the others' loss with the square of how far they are
+/// from there (in fingers, and where that is), and half their width. Its thumb goes off by 45 degrees: from where,
+/// how far each way, and half its width.
+const PALM: [f32; 4] = [-0.046, 0.026, 0.0245, 0.022];
+const FINGERS: [f32; 6] = [0.0228, 2.6, 0.085, 0.0075, 0.4, 0.011];
+const THUMB: [f32; 4] = [-0.056, 0.03, 0.049, 0.0122];
+/// A paw is round, half as wide as the first of these, and for each size so much more than the last (m). The hips of
+/// an animal with the next one's are so high at least (m).
+#[cfg(test)]
+const PAWS: [f32; 2] = [0.02, 0.017];
+const TALL: [f32; 3] = [0.35, 0.9, 1.15];
+/// Once new snow has filled so much of one it is gone, as it is too small to say how full it is.
+const PAW_GONE: f32 = 0.6;
+/// How new snow fills a print on a vehicle has so many steps.
+const FILLED: f32 = 31.0;
 
 /// A print as it is said: its middle in points from the origin of the world (east, north), which way it points,
 /// whether it is of a large shoe and of a right one, how much new snow is in it (up to [`FULL`]), and how far its
@@ -52,7 +75,13 @@ pub(super) struct Sole {
     large: bool,
     right: bool,
     full: u16,
+    paw: bool,
     dent: [f32; 2],
+}
+
+/// The kind of an animal's print, by how high its hips are over its feet (m).
+pub(super) fn paw_of(hips: f32) -> u16 {
+    PAW | TALL.iter().filter(|t| hips >= **t).count() as u16
 }
 
 impl Sole {
@@ -60,13 +89,16 @@ impl Sole {
     pub(super) fn of(l: &Line, full: f32) -> Option<Sole> {
         let d = [l.b[0] - l.a[0], l.b[1] - l.a[1]];
         let long = d[0].hypot(d[1]);
-        (l.is_sole() && long > 0.0).then(|| Sole {
+        let paw = l.is_paw();
+        // Full is what no shoe's print is that is still said: that stands for a paw. It has no dent.
+        (l.is_sole() && long > 0.0 && !(paw && full >= PAW_GONE)).then(|| Sole {
             mid: [0, 1].map(|i| (f64::from(l.a[i]) + f64::from(l.b[i])) * 0.5 / f64::from(STEP)),
             ahead: d.map(|v| v / long),
             large: l.tread[0] & LARGE != 0,
             right: l.tread[0] & RIGHT != 0,
-            full: (full.clamp(0.0, 1.0) * FULL).round() as u16,
-            dent: [l.half + PRESS * 0.5, long * 0.5],
+            full: if paw { FULL as u16 } else { (full.clamp(0.0, 1.0) * FULL).round() as u16 },
+            paw,
+            dent: if paw { [0.0; 2] } else { [l.half + PRESS * 0.5, long * 0.5] },
         })
     }
 
@@ -145,7 +177,7 @@ fn said(from: [f32; 2], side: usize, cam: [f32; 2], all: &[Sole]) -> Said {
     };
     for (n, s) in all.iter().enumerate().take(usize::from(u16::MAX)) {
         let plain = ((s.off(cam) - PLAIN[0]) / (PLAIN[1] - PLAIN[0])).clamp(0.0, 1.0);
-        let (names, half) = (ABOUT[0] + (ABOUT[1] - ABOUT[0]) * plain, LONG[usize::from(s.large)] * 0.5 - HULL);
+        let (names, half) = (ABOUT[0] + (ABOUT[1] - ABOUT[0]) * plain, if s.paw { 0.0 } else { LONG[usize::from(s.large)] * 0.5 - HULL });
         about(s, REACHES.max(s.dent[0] + s.dent[1]), &mut |x, y, ahead, aside| {
             let off = (ahead.abs() - half).max(0.0).hypot(aside) - HULL;
             if off < names || s.dents(ahead, aside) {
@@ -153,7 +185,8 @@ fn said(from: [f32; 2], side: usize, cam: [f32; 2], all: &[Sole]) -> Said {
             }
             let first = if (x + y) % 2 == i64::from(s.right) { ABOUT[0] } else { 0.0 };
             let near = (((first - off.max(0.0)) * 10_000.0) as i16, n as u16);
-            if off < names && near.0 > nearest[at(x, y)].0 {
+            // One that is full has nothing left to be seen.
+            if off < names && (s.paw || s.full < FULL as u16) && near.0 > nearest[at(x, y)].0 {
                 nearest[at(x, y)] = near;
             }
         });
@@ -194,7 +227,7 @@ fn said(from: [f32; 2], side: usize, cam: [f32; 2], all: &[Sole]) -> Said {
                 })
             });
             if let Some(name) = name {
-                print.names.push((i, colour(31, name as u16, coats::EVEN), ahead.abs() < LONG[0] * 0.5 && aside.abs() < HULL));
+                print.names.push((i, colour(31, name as u16, coats::EVEN), ahead.abs() < if s.paw { HULL } else { LONG[0] * 0.5 } && aside.abs() < HULL));
             }
         });
         out.prints.extend(Some(print).filter(|p| !p.names.is_empty()));
@@ -247,9 +280,80 @@ impl Soles {
     }
 }
 
+/// How far in from the edge of a left sole a place is, so far ahead of its middle and to its left (m; less than 0:
+/// beyond it).
+fn in_sole(ahead: f32, left: f32, large: bool) -> f32 {
+    let long = 0.3 / LONG[usize::from(large)];
+    let (s, u) = (ahead * long, ahead * long + 0.03);
+    let t = left * long + 0.75 * u * u - 0.007;
+    let (a, b) = (0.0225 - s * s, 0.046 + 10.2 * u * u);
+    (a * b - t * t) / ((a * 20.4 * u - 2.0 * s * b).powi(2) + 4.0 * t * t + 1e-9).sqrt()
+}
+
+/// The same for a left hand.
+fn in_hand(ahead: f32, left: f32) -> f32 {
+    let off = |v: f32, by: f32| v - v.clamp(-by, by);
+    let palm = PALM[3] - off(ahead - PALM[0], PALM[1]).hypot(off(left, PALM[2]));
+    // Side by side they are all one, the index the first from the right.
+    let [apart, spread, long, less, longest, half] = FINGERS;
+    let across = -left * (1.0 - spread * ahead);
+    let n = ((across / apart).floor() + 0.5).clamp(-1.5, 1.5);
+    let finger = half - (ahead - ahead.clamp(0.0, long - less * (n - longest).powi(2))).hypot(across - n * apart);
+    let [x, y] = [ahead - THUMB[0], -left - THUMB[1]];
+    let on = ((x + y) * 0.5).clamp(0.0, THUMB[2]);
+    palm.max(finger).max(THUMB[3] - (x - on).hypot(y - on))
+}
+
+/// A shoe's print or a hand's on a vehicle: its middle, so far ahead of the vehicle's and to its left (m), its turn
+/// from the way that faces, whose it is ([`RIGHT`], [`LARGE`] and [`HAND`]), and how much new snow is in it (0 to 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Mark {
+    pub(super) mid: [f32; 2],
+    turn: f32,
+    kind: u16,
+    pub(super) full: f32,
+}
+
+impl Mark {
+    /// Of a line on a vehicle, if it is one's; `full`: how much new snow is in it.
+    pub(super) fn of(l: &Line, full: f32) -> Option<Mark> {
+        let mid = [0, 1].map(|i| (l.a[i] + l.b[i]) * 0.5);
+        (l.tread[0] >= SOLE && !l.is_paw() && l.a != l.b).then(|| Mark { mid, turn: (l.b[1] - l.a[1]).atan2(l.b[0] - l.a[0]), kind: l.tread[0], full })
+    }
+
+    /// How far in from its edge a place on the vehicle is (m; less than 0: beyond it).
+    pub(super) fn inside(&self, p: [f32; 2]) -> f32 {
+        let ((sin, cos), [x, y]) = (self.turn.sin_cos(), [p[0] - self.mid[0], p[1] - self.mid[1]]);
+        let (ahead, left) = (x * cos + y * sin, y * cos - x * sin);
+        let left = if self.kind & RIGHT != 0 { -left } else { left };
+        if self.kind & HAND != 0 { in_hand(ahead, left) } else { in_sole(ahead, left, self.kind & LARGE != 0) }
+    }
+
+    /// Its words, on one whose tile is so long and so wide (m). Red and blue are its place, along the vehicle in the
+    /// first and across it in the second, with a lowest bit that says of the first whether it is a large shoe's and
+    /// of the second whether it is a right one's. The first's green is its turn, the other's how full it is, and 32
+    /// more for a hand's.
+    pub(super) fn words(&self, tile: [f32; 2]) -> [u16; WORDS] {
+        let is = |kind: u16| u16::from(self.kind & kind != 0);
+        let place = |i: usize, low: u16| (((self.mid[i] / tile[i] + 0.5) * 512.0 - f32::from(low) * 0.5).round().clamp(0.0, 511.0) as u16) << 1 | low;
+        let turn = (self.turn / std::f32::consts::TAU * 64.0).round().rem_euclid(64.0) as u16;
+        let [along, across] = [place(0, is(LARGE)), place(1, is(RIGHT))];
+        [colour(along >> 5, turn, along & 31), colour(across >> 5, is(HAND) << 5 | (self.full.clamp(0.0, 1.0) * FILLED).round() as u16, across & 31)]
+    }
+
+    /// As the pass reads them.
+    #[cfg(test)]
+    pub(super) fn read(words: [u16; WORDS], tile: [f32; 2]) -> Mark {
+        let place = |i: usize| (f32::from(words[i] >> 11 << 5 | words[i] & 31) / 1024.0 - 0.5) * tile[i];
+        let [turn, other] = words.map(|w| w >> 5 & 63);
+        let kind = if other > 31 { HAND } else { SOLE } | (words[0] & 1) * LARGE | (words[1] & 1) * RIGHT;
+        Mark { mid: [place(0), place(1)], turn: f32::from(turn) / 64.0 * std::f32::consts::TAU, kind, full: f32::from(other % 32) / FILLED }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::feet::{print_at, sole_at};
+    use super::super::feet::{paw_at, print_at, sole_at};
     use super::super::wind::Gust;
     use super::super::{BLEW, HALF, HIS, LAIN, Line, NEAR_SIDE, Sheet, Stay, Store, Way, Whose, high, stays};
     use super::*;
@@ -339,6 +443,42 @@ mod tests {
         (0..1600).map(move |i| [m[0] + (i % 40) as f32 * 0.01 - 0.195, m[1] + (i / 40) as f32 * 0.01 - 0.195])
     }
 
+    /// On a vehicle a sole is the one on the ground. A hand there is 19 cm long and points along its line, with four
+    /// fingers and the thumb towards the other hand; the right one is the left one in a mirror.
+    #[test]
+    fn on_a_vehicle_they_have_the_shape_of_soles_and_hands() {
+        for (i, l) in walk(12, [3.0, -2.0], 0.7, 1000).iter().enumerate() {
+            let m = Mark::of(l, 0.0).unwrap();
+            assert!(about(l).all(|p| (m.inside(p) - inside(l, p)).abs() < 1e-3), "{i}");
+        }
+        let hand = |kind: u16| Mark { mid: [0.0; 2], turn: 0.0, kind: HAND | kind, full: 0.0 };
+        let (left, right) = (hand(0), hand(RIGHT));
+        let all: Vec<[f32; 2]> = (0..90_000).map(|i| [(i % 300) as f32 * 0.001 - 0.1495, (i / 300) as f32 * 0.001 - 0.1495]).collect();
+        let on: Vec<[f32; 2]> = all.iter().copied().filter(|p| left.inside(*p) > 0.0).collect();
+        let far = |i: usize, by: f32| on.iter().map(|p| p[i] * by).fold(f32::MIN, f32::max);
+        assert!((far(0, 1.0) + far(0, -1.0) - 0.19).abs() < 0.01 && far(0, 1.0) > 0.09 && far(0, -1.0) > 0.09, "{} {}", far(0, 1.0), far(0, -1.0));
+        assert!((0.05..0.055).contains(&far(1, 1.0)) && (0.085..0.095).contains(&far(1, -1.0)), "{} {}", far(1, 1.0), far(1, -1.0));
+        assert!(all.iter().all(|&[x, y]| left.inside([x, y]) == right.inside([x, -y])));
+        // Across the fingers there is snow between them, across the palm there is none.
+        let parts = |x: f32| (0..160).map(|i| left.inside([x, i as f32 * 0.001 - 0.08]) > 0.0).collect::<Vec<_>>().windows(2).filter(|w| w[0] != w[1]).count() / 2;
+        assert_eq!([-0.07, -0.05, 0.05, 0.06].map(parts), [1, 1, 4, 4]);
+    }
+
+    /// The pass has the same numbers for them: a hand's for both prints a point of a vehicle's tile can name, a
+    /// sole's for those and the four on the ground.
+    #[test]
+    fn the_pass_has_the_same_shapes() {
+        let tail = crate::snow::patch::SNOW_PASS.tail.chunks_exact(4).map(|w| f32::from_le_bytes(w.try_into().unwrap()));
+        let words: Vec<f32> = tail.collect();
+        let times = |v: f32| words.iter().filter(|w| (*w - v).abs() <= v.abs() * 1e-6).count();
+        let ([_, long, wide, round], [apart, spread, most, less, longest, half], [back, aside, on, thick]) = (PALM, FINGERS, THUMB);
+        let hand = [long, -long, wide, -wide, round, apart, -1.0 / apart, -spread, most, -less, -longest, half, -back, -aside, on, thick];
+        assert!(hand.iter().all(|v| times(*v) == 2), "{:?}", hand.map(times));
+        // The palm's middle is by chance as far from the hand's as a sole is wide where it is thinnest, in these
+        // numbers.
+        assert_eq!([0.0225, 10.2, 20.4, -PALM[0]].map(times), [6, 6, 6, 8]);
+    }
+
     /// At each place on a sole and close about it one of the points names it, and says where it is, how it is turned,
     /// which kind it is of and how full of snow; wherever the picture and the ground lie.
     #[test]
@@ -399,6 +539,28 @@ mod tests {
         assert!(at.windows(2).all(|w| w[0] < w[1]) && at[0] >= NEAR_SIDE * 992 && *at.last().unwrap() < NEAR_SIDE * NEAR_SIDE);
         s.unsay(&all, was);
         assert!(s.fine == plain.fine);
+    }
+
+    /// A paw is no wider than the animal's foot: it has no dent, is only said, by the kind that no shoe has, and is gone
+    /// once much new snow is in it. The pass has the same size for it.
+    #[test]
+    fn a_paw_is_said_as_small_as_it_is() {
+        let paw = |x: f32, hips: f32| paw_at([x, 0.4, 0.0], [0.6, 0.8], hips, 0.0, 1000, Others);
+        let lines = [paw(-1.5, 0.24), paw(-0.5, 0.6), paw(0.5, 1.0), paw(1.5, 1.3)];
+        assert_eq!(lines.map(|l| l.tread[0] - PAW), [0, RIGHT, LARGE, LARGE | RIGHT]);
+        let mut s = sheet([0.0; 2], &lines, 1000);
+        assert!(s.fine.iter().all(|c| c >> 11 == 31) && lines.iter().all(|l| Mark::of(l, 0.0).is_none()));
+        let all = said(s.from, NEAR_SIDE, [0.0; 2], &soles(&lines, 1000));
+        s.say(&all);
+        for (kind, l) in lines.iter().enumerate() {
+            let found = read(&s.fine, s.from, mid(l));
+            assert!(found.len() == 1 && found[0].2 == FULL as u16 && usize::from(found[0].3) * 2 + usize::from(found[0].4) == kind, "{found:?}");
+        }
+        assert!(soles(&lines, 59_000).is_empty());
+        // By the number the pass has: full and the kind are so many of 64, and the first kind is 60 of them.
+        let half = |kind: f32| (60.0 + kind) / 64.0 * (PAWS[1] * 64.0) - 1.0;
+        let times = crate::snow::patch::SNOW_PASS.tail.chunks_exact(4).filter(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]) == PAWS[1] * 64.0).count();
+        assert!(times == 4 && (half(0.0) - PAWS[0]).abs() < 1e-5 && (half(3.0) - 0.071).abs() < 1e-5, "{times}");
     }
 
     /// Where so many lie on each other that they share the points, hardly anything of them is missing.
@@ -621,6 +783,28 @@ mod tests {
         let mut names = HashMap::new();
         s.words.iter().for_each(|w| *names.entry(w.0 % NEAR_SIDE / (NAMES * WORDS) + w.0 / NEAR_SIDE * 8).or_insert(0) += 1);
         assert!(names.len() > 8 && names.values().all(|n| *n < NAMES * WORDS), "{:?}", names.values());
+    }
+
+    /// A picture of large and small prints, each fuller of new snow than the one before it, from none to nearly all, and
+    /// between them paws of each size; to be run through the pass' program.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn prints_that_fill_up_to_look_at() {
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        let (now, stay) = (1_000_000, stays().of(Others));
+        let lines: Vec<Line> = (0..16u64).map(|i| {
+            let (n, small) = (i % 8, i / 8);
+            let at = [n as f32 * 0.42 - 1.47, 0.35 - small as f32 * 0.7, 0.0];
+            let l = sole_at(at, [1.3f32.cos(), 1.3f32.sin()], n as u16 % 2 | if small == 0 { LARGE } else { 0 }, 0.0, now, Others);
+            // New snow is in it from the half of its time on.
+            Line { at: now - stay / 2 - stay * n / 15, ..l }
+        }).chain([0.2, 0.6, 1.0, 1.3].into_iter().zip(0u8..).map(|(hips, n)| paw_at([f32::from(n) * 0.42 - 0.63, 0.0, 0.0], [0.0, 1.0], hips, 0.0, now, Others))).collect();
+        let mut s = sheet([0.0; 2], &lines, now);
+        let all: Vec<Sole> = lines.iter().filter_map(|l| Sole::of(l, l.filled(now, Stay::from(stay)))).collect();
+        println!("{:?}", all.iter().map(|s| s.full).collect::<Vec<_>>());
+        s.say(&said(s.from, NEAR_SIDE, [0.0; 2], &all));
+        std::fs::write(format!("{dir}/fills.565"), s.fine.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        std::fs::write(format!("{dir}/fills.txt"), super::super::tile_words(s.from, 0.0).iter().map(u32::to_string).collect::<Vec<_>>().join(" ")).unwrap();
     }
 
     /// What people leave, for the pass, as seen from places about (CAMERAS: "x,y x,y"), and with the dents alone: a

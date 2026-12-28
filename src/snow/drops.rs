@@ -73,6 +73,19 @@ fn flake(at: usize, glow: f32, blood: bool) -> u32 {
     }
 }
 
+/// A flake that glows so much, made of the hail as the game has it: it is gone where it lands. None: that is not as
+/// known.
+pub(super) fn flake_of(is: &Record, glow: f32) -> Option<Record> {
+    let mut to = *is;
+    [COLOUR, COLOUR + 4, COLOUR + 8, DOES, COMES].iter().for_each(|at| to[at / 4] = flake(*at, glow, false));
+    hail(is).then_some(to)
+}
+
+/// Whether only the glow goes by what is there.
+pub(super) fn glows_by(at: usize) -> bool {
+    (COLOUR..COLOUR + 12).contains(&at)
+}
+
 /// How high the sun is, from 1 straight above to -1. None: that is not known yet.
 fn sun(base: usize, m: &Mem) -> Option<f32> {
     let [x, y, z] = [0, 4, 8].map(|i| m.float(base + RVA_SUN + i).unwrap_or(0.0));
@@ -167,6 +180,11 @@ impl Drops {
             Some(_) => {}
             None => self.fails("written to"),
         }
+    }
+
+    /// Whether nothing of ours is there.
+    pub(super) fn rests(&self) -> bool {
+        self.own.is_empty()
     }
 
     /// Tried again at every look, said once a minute.

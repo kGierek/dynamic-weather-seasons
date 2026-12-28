@@ -10,6 +10,7 @@ use crate::names::Group;
 pub(crate) struct Choice {
     pub key: &'static str,
     pub label: &'static str,
+    /// Empty where it goes by what is chosen ([`BY_VALUE`]).
     pub help: &'static str,
     pub choices: &'static [&'static str],
     pub default: u8,
@@ -45,7 +46,7 @@ pub(crate) const SIZE: usize = 11;
 pub(crate) const PLACE: usize = 12;
 pub(crate) const OPACITY: usize = 13;
 
-pub(crate) const COLOURS: usize = 14;
+pub(crate) const PICTURE: usize = 14;
 
 pub(crate) const RAIN: usize = 15;
 pub(crate) const STORMS: usize = 16;
@@ -140,111 +141,140 @@ const ROADS_DRIES: [u16; 10] = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180];
 /// Whether that also goes by how hard it rains, and by the sky after it.
 pub(crate) const WET_BY_WEATHER: usize = 63;
 pub(crate) const DRY_BY_WEATHER: usize = 64;
+/// How fast the game goes on while the menu is open ([`crate::slow`]).
+pub(crate) const MENU_SLOW: usize = 65;
 
-pub(crate) const CHOICES: [Choice; 65] = [
+pub(crate) const CHOICES: [Choice; 66] = [
     choice("season_mode", "Season mode", &["vanilla seasons", "florida overhaul", "random seasons"], 1,
-        "Vanilla: as the game. Florida: one after another, any weather, rain rarer in winter. Random: any season."),
+        ""),
     choice("season_length", "Season length", &["1 day", "2 days", "3 days", "5 days", "7 days"], 1,
-        "In-game days each season lasts. Drawn at 06:00."),
+        "In-game days until a new season. It is picked at 06:00 and comes at night, in a sleep or on a load."),
     choice("rain_chance", "Rainy season chance",
         &["default", "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 0,
-        "The chance that a new season is Summer 2 or Autumn 1."),
-    choice("rain_length", "Rain length", &["x1", "x1.5", "x2", "x3"], 0, "Once rain comes, it lasts this many times longer."),
+        "How likely the next season is one of the two rainy ones: Summer 2 or Autumn 1."),
+    choice("rain_length", "Rain length", &["x1", "x1.5", "x2", "x3"], 0, "Makes every rain last this many times longer."),
     choice("hurricanes", "Hurricanes", &["off", "rare", "10%", "25%", "50%", "75%", "100%"], 1,
-        "Rare: now and then, most in Autumn 1. %: chance a day. In which season: see Weathers of each season."),
-    choice("fog", "Fog", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
-    choice("clouds", "Cloudy", SHARE_LESS, 0, "Default: not changed. Over 100% in total is shared out."),
+        "Rare: now and then, most in Autumn 1. %: the chance each day. Per season: see Weathers of each season."),
+    choice("fog", "Fog", SHARE_LESS, 0, "How much of the time is foggy. Default: unchanged. Less: about half. Over 100% in all, each gets less."),
+    choice("clouds", "Cloudy", SHARE_LESS, 0, "How much of the time is cloudy. Default: unchanged. Less: about half. Over 100% in all, each gets less."),
     choice("rain_where", "Rain % applies in", &["all seasons", "rainy seasons only"], 0,
-        "Rainy: Summer 2, Autumn 1. The others keep their rain."),
-    choice("day_length", "Day length", TIMES, 2, "How long 06:00 to 20:00 lasts. 50%: twice as fast."),
-    choice("night_length", "Night length", TIMES, 2, "How long 20:00 to 06:00 lasts. 50%: twice as fast."),
-    choice("rain_fix", "Rain fix", SWITCH, 1, "Improved: wet weather really rains, in waves. Turn your launcher's Rain Fix off: this one is newer."),
+        "Where the Rain % above counts. Rainy seasons: Summer 2 and Autumn 1. The others keep their own rain."),
+    choice("day_length", "Day length", TIMES, 2, "How long the day (06:00 to 20:00) lasts. 50%: half as long. 200%: twice as long."),
+    choice("night_length", "Night length", TIMES, 2, "How long the night (20:00 to 06:00) lasts. 50%: half as long. 200%: twice as long."),
+    choice("rain_fix", "Rain fix", SWITCH, 1, "Rain falls in every wet weather, and gets stronger and weaker. Turn your launcher's Rain Fix off."),
     choice("menu_size", "Size", &["70%", "80%", "90%", "100%", "110%", "120%", "130%"], 3, "How big this menu is."),
     choice("menu_place", "Place", &["top left", "bottom left", "middle", "top right", "bottom right"], 4, "Where this menu is on the screen."),
     choice("menu_opacity", "Background", &["40%", "60%", "75%", "90%", "100%"], 3, "How solid the menu's background is."),
-    choice("menu_colours", "Colours", &["vice city", "sunset", "ocean", "palm", "plain"], 0, "The menu's colours."),
-    choice("rain", "Rain", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
-    choice("storms", "Thunderstorms", SHARE, 0, "Default: not changed. Over 100% in total is shared out."),
-    choice("menu_language", "Language", crate::lang::CODES, 0, "The menu's language. Auto: as Windows."),
-    choice("new_season_after", "New season after", &["restart", "every load", "its days only"], 2, "Its days only: the season lasts through restarts and loads."),
-    choice("menu_clock", "Clock", &["off", "game", "real life", "both"], 1, "Time under the menu's title: in game, on your PC, or both."),
+    choice("menu_picture", "Picture", SWITCH, 1, "The picture at the left of this menu. It shows the weather."),
+    choice("rain", "Rain", SHARE, 0, "How much of the time it rains. Default: unchanged. Over 100% in all, each gets less."),
+    choice("storms", "Thunderstorms", SHARE, 0, "How much of the time there are storms. Default: unchanged. Over 100% in all, each gets less."),
+    choice("menu_language", "Language", crate::lang::CODES, 0, "The menu's language. Auto: the language of Windows."),
+    choice("new_season_after", "New season after", &["restart", "every load", "its days only"], 2, ""),
+    choice("menu_clock", "Clock", &["off", "game", "real life", "both"], 1, "The clock at the top of this menu: the game's time, your PC's, or both."),
     choice("dry_season_rain", "Dry season rain", &["0%", "50%", "100%", "150%", "200%", "300%"], 2,
-        "Florida overhaul: rain outside the rainy seasons. 100%: winter 5%, spring 7-10%, summer 15% of the time."),
-    choice("falling_snow", "Falling snow", &["off", "winter only", "every season"], 0,
-        "The game's white flakes. Winter: Winter 1 and 2."),
+        "Rain outside the two rainy seasons. 100%: winter 5%, spring 7-10%, Summer 1 15% of the time."),
+    choice("falling_snow", "Snow", &["off", "winter only", "every season"], 0,
+        "When snow can fall. Winter only: in Winter 1 and Winter 2."),
     choice("snow_in_dry_weather", "Snow in dry weather", SNOW_SHARE, 0, "How often a dry or cloudy weather brings snow. 0%: never."),
     choice("snow_instead_of_rain", "Snow instead of rain", SNOW_SHARE, 8,
         "How often a rain is snow instead: no rain falls or sounds, only drops stay on the ground."),
-    choice("white_christmas", "White Christmas", SWITCH, 0, "The real 24 to 26 December (your PC's date): snow all day."),
-    choice("snow_in_missions", "Snow in missions", SWITCH, 0, "Off: missions and cutscenes keep their own weather."),
+    choice("white_christmas", "White Christmas", SWITCH, 0, "Snow on 24, 25 and 26 December by your PC's date, also with Snow off."),
+    choice("snow_in_missions", "Snow in missions", SWITCH, 0, "On: missions and cutscenes with a weather of their own get snow too. Off: they stay as they are."),
     choice("weathers_from", "Weathers from", &["their season", "every season"], 0,
-        "Their season: only those the game has then. Every season: all that are on below, storms and hurricanes in winter too."),
-    choice("mission_weathers", "Mission weathers", SWITCH, 0, "On: the missions' own weathers come in free roam too. Pick them below."),
+        "Their season: each season has the weathers the game gives it. Every season: storms in winter too."),
+    choice("mission_weathers", "Mission weathers", SWITCH, 0, "On: weathers made for missions come in free roam too. Switch each one on or off below."),
     choice("snow_on_the_ground", "Snow on the ground", SWITCH, 1,
-        "White ground all the snow season, rain or not. It shows after about half a minute."),
+        "White ground for the whole snow season, not only in snowfall. It shows after about half a minute."),
     choice("tire_tracks", "Tire tracks", &["off", "low", "normal", "high", "ultra"], 2,
-        "Wheels clear the snow. How far you see it: about 100, 150, 200 or 300 m. Takes about 30, 50, 80 or 160 MB of memory."),
+        "Wheels leave tracks in snow. You see them about 100, 150, 200 or 300 m far. Memory: 40, 65, 100 or 200 MB."),
     choice("tire_tracks_stay", "Others' tracks stay", &["15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes"], 0,
-        "How long everyone else's tracks stay before the snow covers them again. Shorter is lighter for slower PCs."),
+        "How long the tracks of others stay until snow covers them. Shorter is lighter for slow PCs."),
     choice("tire_tracks_bubble", "Cars leave tracks", &["100 m", "200 m", "300 m", "500 m", "700 m"], 1,
-        "Cars this close around you leave tracks. Smaller is lighter for slower PCs."),
+        "Cars this close to you leave tracks. Less is lighter for slow PCs."),
     choice("tire_tracks_snowing", "Others' tracks, snowing", &["5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes"], 1,
-        "How long everyone else's tracks stay while snow falls."),
-    choice("footprints", "Footprints", SWITCH, 1, "You, people and animals near you leave footprints, and marks where they lie. Only with tire tracks on."),
-    choice("other_marks", "Other marks", SWITCH, 1, "No snow where cars were parked or slid on their roof and where it burned. Only with tire tracks on."),
-    choice("snow_on_cars", "Snow on cars", SWITCH, 1, "Parked cars are white as the ground is, others get snow while it falls. Driving blows it off. Only with tire tracks on."),
-    choice("helicopter_wind", "Helicopter wind", SWITCH, 1, "Low helicopters blow the snow away. Only with tire tracks on."),
+        "How long the tracks of others stay while snow falls."),
+    choice("footprints", "Footprints", SWITCH, 1, "You, people and animals leave footprints, and marks where they lie."),
+    choice("other_marks", "Other marks", SWITCH, 1, "Bare ground where cars were parked or slid on their roof, and where it burned."),
+    choice("snow_on_cars", "Snow on cars", SWITCH, 1, "Parked cars are as white as the ground, others get snow as it falls. Driving blows it off."),
+    choice("helicopter_wind", "Helicopter wind", SWITCH, 1, "Low helicopters blow the snow away."),
     choice("helicopter_height", "Wind height", &["6 m", "9 m", "12 m", "15 m", "20 m", "30 m"], 2,
-        "How low a helicopter has to be to blow snow away. It gets stronger the lower it is."),
+        "How low a helicopter must be to blow snow away. The lower it is, the stronger it blows."),
     choice("your_tracks_stay", "Your tracks stay", &["as others", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 0,
-        "How long your own tracks stay, on foot and in a vehicle."),
+        "How long your own tracks stay, on foot and in a vehicle. As others: see Others' tracks stay."),
     choice("your_tracks_snowing", "Your tracks, snowing",
         &["as others", "5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 0,
-        "How long your own tracks stay while snow falls."),
+        "How long your own tracks stay while snow falls. As others: see Others' tracks, snowing."),
     choice("snowfall_distance", "Snowfall distance", &["27 m", "43 m", "54 m", "68 m", "86 m", "108 m"], 4,
-        "How far around you flakes fall. Less is lighter for slower PCs. More than at the start may need a restart."),
-    choice("snow_strength", "Snow strength", &["25%", "50%", "75%", "100%", "125%", "150%", "200%", "300%"], 3,
+        "How far around you snow is seen to fall. Less is lighter for slow PCs. More may need a restart."),
+    choice("snow_strength", "Snow strength", &["25%", "50%", "75%", "100%", "125%", "150%", "200%", "300%"], 2,
         "How much snow lies on trees, roofs and slopes, and how white the ground gets."),
     choice("snowfall_amount", "Snowfall amount", &["less", "normal", "more", "most"], 1,
-        "How many flakes fall. Fewer is lighter for slower PCs. More may reach less far until a restart."),
-    choice("snow_off_cars", "Snow blown off cars", &["off", "5%", "10%", "15%", "20%"], 0,
-        "How thick the snow is that flies off driving cars, as long as there is some on them."),
+        "How many flakes fall. Fewer is lighter for slow PCs. More may reach less far until a restart."),
+    choice("snow_off_cars", "Snow blown off cars", &["off", "2%", "3%", "5%", "10%", "15%", "20%"], 3,
+        "How much snow flies off cars as they drive. The less snow is left on them, the less flies off."),
     choice("snowfall_type", "Snowfall type", &["auto", "light snow", "heavy snow", "blizzard", "blizzard 2", "ground blizzard", "sleet"], 0,
-        "Auto goes with the weather: drizzle light snow, rain heavy snow, storms a blizzard, hurricanes blizzard 2."),
+        "Auto: by the weather. Drizzle: light snow. Rain: heavy snow. Storm: blizzard. Hurricane: blizzard 2."),
     choice("check_updates", "Check for updates", &["off", "on"], 1,
         "Asks GitHub once at each start if a newer version is out. Nothing is downloaded."),
     choice("bare_ground_stays", "Bare ground stays", &["30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes"], 1,
-        "How long until snow covers again what a helicopter, a fire or an explosion cleared."),
+        "How long ground stays bare that a helicopter, a fire or an explosion cleared of snow."),
     choice("blood", "Blood", &["off", "snowfall", "rain", "snowfall and rain"], 0,
-        "Falling snow or rain turns blood red, with rain the puddles too. The snow that lies stays white."),
-    choice("tracks_bubble", "Bubble", SWITCH, 1, "Tracks, footprints and bare ground near you stay longer than elsewhere."),
-    choice("bubble_radius", "Radius", RADII, 1, "How far around you, while no snow falls."),
-    choice("bubble_stay", "Tracks stay", &["5 min", "10 min", "20 min", "30 min", "until you leave"], 4, "How long they stay in the bubble while no snow falls."),
-    choice("bubble_radius_snowing", "Radius in snowfall", RADII, 1, "How far around you, while snow falls."),
-    choice("bubble_stay_snowing", "Tracks stay in snowfall", &["1 min", "2 min", "5 min", "10 min", "until you leave"], 2, "How long they stay in the bubble while snow falls."),
+        "Falling snow or rain turns blood red, with rain the puddles too. Snow on the ground stays white."),
+    choice("tracks_bubble", "Bubble", SWITCH, 1, "Tracks, footprints and bare ground close to you stay longer than elsewhere."),
+    choice("bubble_radius", "Radius", RADII, 1, "How far around you tracks stay longer, while no snow falls."),
+    choice("bubble_stay", "Tracks stay", &["5 min", "10 min", "20 min", "30 min", "until you leave"], 4, "How long tracks close to you stay, while no snow falls."),
+    choice("bubble_radius_snowing", "Radius in snowfall", RADII, 1, "How far around you tracks stay longer, while snow falls."),
+    choice("bubble_stay_snowing", "Tracks stay in snowfall", &["1 min", "2 min", "5 min", "10 min", "until you leave"], 2, "How long tracks close to you stay, while snow falls."),
     choice("rain_distance", "Rain distance", &["20 m", "40 m", "60 m", "90 m"], 2,
         "How far around you rain falls."),
     choice("weather_flow", "Weather flow", &["off", "natural", "eventful"], 2,
-        "Season mode picks the season, this sets how its weather changes. Natural: builds up as in Florida. Eventful: something between any two clear skies."),
-    choice("weather_flow_override", "Override Weather flow", SWITCH, 0,
-        "On: the chances below change Weather flow too. Off: it goes by its own."),
-    choice("no_snow_under_sea", "No snow under the sea", SWITCH, 0, "On: no snow on the bottom of the sea near you. Only with tire tracks on."),
-    choice("tracks_never_bare", "Tracks stay snowy", SWITCH, 1, "On: tires only press the snow, however often they pass. Only burnouts clear it."),
+        ""),
+    choice("weather_flow_override", "Your own chances", SWITCH, 0,
+        "On: you set how much rain, storms, fog and clouds there are. Off: Weather flow does."),
+    choice("no_snow_under_sea", "No snow under the sea", SWITCH, 0, "On: no snow on the bottom of the sea near you."),
+    choice("tracks_never_bare", "Tracks stay snowy", SWITCH, 1, "On: tires only press the snow, however often they pass. Off: passing more than once clears it."),
     choice("rain_visibility", "Rain visibility", &["low", "normal", "high", "ultra"], 1,
         "How well you see the rain, near and far. Low: as the game has it."),
     choice("rain_speed", "Rain speed", &["50%", "60%", "70%", "80%", "90%", "100%", "110%", "120%", "135%", "150%"], 1,
-        "How fast the rain falls, near and far. 100%: near you as the game has it."),
+        "How fast the rain falls. 100%: near you as fast as in the game."),
     choice("snowfall_speed", "Snowfall speed", &["10%", "15%", "20%", "25%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 6,
         "How fast the snow falls and how fast the wind carries it. 100%: about as the game has it."),
     choice("roads_wet_in", "Roads get wet in", &["1 min", "2 min", "3 min", "5 min", "10 min", "15 min", "20 min", "30 min", "45 min", "1 hour"], 3,
-        "In-game time: how long it rains until roads are all wet. Puddles take 2.5 times as long to fill."),
+        "In-game time until a rain has made the roads all wet. Puddles take 2.5 times as long to fill."),
     choice("roads_dry_in", "Roads dry in", &["5 min", "10 min", "15 min", "20 min", "30 min", "45 min", "1 hour", "1.5 hours", "2 hours", "3 hours"], 4,
-        "In-game time after the rain, also when you sleep or skip time. Puddles take 2.5 times as long."),
+        "In-game time until roads are dry after rain, also in a sleep. Puddles take 2.5 times as long."),
     choice("wetting_by_weather", "Wetting by weather", SWITCH, 1,
         "On: the time above is for ordinary rain. Heavy rain and storms are faster, showers and drizzle slower."),
     choice("drying_by_weather", "Drying by weather", SWITCH, 1,
-        "On: the time above is for Sunny. Clear and High pressure x1.25, Scattered clouds and Clouds x1.5, all other weather and night x2."),
+        "On: the time above is for sunny weather. Clouds take up to 1.5 times as long, the rest and night twice."),
+    choice("menu_slow_motion", "Slow motion", &["off", "75% speed", "50% speed", "25% speed", "10% speed"], 4,
+        "How fast the game goes on while this menu is open. Weather previews always run at normal speed."),
 ];
+
+/// The help of those that say what the one chosen now does.
+const BY_VALUE: [(usize, [&str; 3]); 3] = [
+    (MODE, [
+        "The story changes the season, as in the game. The weather still changes by itself.",
+        "This mod brings a new season every few days, mostly a neighbouring one. It can rain in all of them.",
+        "This mod brings a new season every few days, any of the eight.",
+    ]),
+    (FLOW, [
+        "The weather follows the game's own schedule. Weather chances can change it.",
+        "Weather as in Florida: calm winters, and showers that grow into storms on rainy season afternoons.",
+        "Something happens between any two clear skies: rain, a storm, fog or wind.",
+    ]),
+    (AFTER, [
+        "Each start of the game brings a new season, and so does the end of its days.",
+        "Each load of a save brings a new season, and so does the end of its days.",
+        "A season lasts all its days, also when you restart the game or load a save.",
+    ]),
+];
+
+/// The help of choice `i` as it is set now.
+pub(crate) fn help(i: usize) -> &'static str {
+    let by_value = BY_VALUE.iter().find(|b| b.0 == i).and_then(|b| b.1.get(usize::from(value(i))));
+    by_value.copied().unwrap_or(CHOICES[i].help)
+}
 
 static VALUES: [AtomicU8; CHOICES.len()] = {
     let mut v = [const { AtomicU8::new(0) }; CHOICES.len()];
@@ -269,7 +299,7 @@ pub(crate) enum Mark {
 /// What each release added or changed against the one before (0.9.0 against
 /// 0.8.3), oldest first. An ini written by an older version than the release
 /// shows the mark; a first start shows none.
-const RELEASES: [(usize, Mark, &str); 39] = [
+const RELEASES: [(usize, Mark, &str); 43] = [
     (FLOW, Mark::New, "0.9.0"),
     (FLOW_OVERRIDE, Mark::New, "0.9.0"),
     (RAIN_FAR, Mark::New, "0.9.0"),
@@ -309,6 +339,10 @@ const RELEASES: [(usize, Mark, &str); 39] = [
     (WET_BY_WEATHER, Mark::New, "0.9.2"),
     (DRY_BY_WEATHER, Mark::New, "0.9.2"),
     (TRACKS, Mark::Changed, "0.9.2"),
+    (POWDER, Mark::Changed, "0.9.5"),
+    (SNOW_STRENGTH, Mark::Changed, "0.9.5"),
+    (MENU_SLOW, Mark::New, "0.9.5"),
+    (PICTURE, Mark::New, "0.9.5"),
 ];
 
 const SEEN: u8 = 0;
@@ -409,6 +443,9 @@ static NEXT_SEASON: AtomicI8 = AtomicI8::new(-1);
 static PREVIEW: AtomicU64 = AtomicU64::new(0);
 static KINDS: Mutex<Vec<(u32, Option<&'static str>)>> = Mutex::new(Vec::new());
 static WORLD: Mutex<String> = Mutex::new(String::new());
+/// The menu was never opened since the mod was installed: no settings yet at this start, or [`NEVER_OPENED`] in them.
+static FIRST: AtomicBool = AtomicBool::new(false);
+const NEVER_OPENED: &str = "menu_opened = no";
 /// The mission weathers switched off (their own name hashes), kept in the ini.
 static MISSIONS_OFF: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// The kinds of weather that never bring snow (their hashes), kept in the ini.
@@ -474,6 +511,11 @@ pub(crate) fn menu_size() -> f32 {
 /// The menu background's alpha, 0 to 255.
 pub(crate) fn menu_alpha() -> u32 {
     [102, 153, 191, 230, 255][usize::from(value(OPACITY)).min(4)]
+}
+
+/// Chooses one of its choices by its place.
+pub(crate) fn choose(i: usize, to: u8) {
+    VALUES[i].store(to.min(CHOICES[i].choices.len() as u8 - 1), Relaxed);
 }
 
 pub(crate) fn step(i: usize, by: i32) {
@@ -727,6 +769,7 @@ pub(crate) fn tick_to_default(t: Ticks, hash: u32) -> bool {
 }
 
 /// How many of list `t` are switched off.
+#[cfg(test)]
 pub(crate) fn off_count(t: Ticks) -> usize {
     lock(list(t)).len()
 }
@@ -892,6 +935,26 @@ pub(crate) fn world_line() -> String {
     WORLD.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The season it is now, by rank; none while no world is loaded.
+pub(crate) fn season_now() -> Option<usize> {
+    let line = world_line();
+    let season = line.split(['\n']).flat_map(|l| l.split("   ")).find_map(|p| p.strip_prefix("Season: "))?;
+    crate::sky::SEASONS.iter().position(|&s| s == season)
+}
+
+/// Whether the player has not yet been told, nor found out, what opens the menu.
+pub(crate) fn first_start() -> bool {
+    FIRST.load(Relaxed)
+}
+
+fn never_opened(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == NEVER_OPENED)
+}
+
+pub(crate) fn not_first() {
+    FIRST.store(false, Relaxed);
+}
+
 /// The season drawn that is still waiting for its moment.
 pub(crate) fn set_next_season(rank: Option<i32>) {
     NEXT_SEASON.store(rank.and_then(|r| i8::try_from(r).ok()).unwrap_or(-1), Relaxed);
@@ -911,14 +974,15 @@ const HEAD: &str = "\
 ;
 ; menu_key: F1 to F24, A to Z, 0 to 9, Num 0 to Num 9, Home, End, Insert, Delete,
 ;   Page Up, Page Down, Tab, Space, Pause..., a key code such as 0xDC, or off.
+;   In the menu: Settings, Menu key, Enter, then the key.
 ;   Your launcher may use some: often F5 to F11, VIctory F1 to F3 and F7 to F9, darner F1.
 ; menu_pad: buttons joined with +; hold the first ones, press the last one. Or off.
 ;   Up Down Left Right, Cross Circle Square Triangle, L1 R1 L2 R2 L3 R3,
 ;   Create Options Touchpad. Xbox: A B X Y, LB RB LT RT LS RS, View Menu.
-;   Examples: R1 + Left, L2 + Square, Touchpad
-; menu_language: auto (as Windows), en, fr, de, es, pt-BR, it, pl, cs, hu, uk, ru, tr, ar, zh-CN, ja, ko.
+;   Examples: R1 + Right, L2 + Square, Touchpad
+; menu_language: kept for a later version. In this one the menu is in English.
 ; check_updates: on asks GitHub once at each start if a newer version is out (nothing is downloaded), off never asks.
-; mission_weathers_off: the mission weathers switched off in the menu (Weather types), by their hash.
+; mission_weathers_off: the mission weathers switched off in the menu (Off by default), by their hash.
 ; winter_weathers_off, winter_weathers_on and the same for spring, summer and autumn: what was switched off or on for
 ;   that season in the menu (Weathers of each season), by its hash.
 ; snow_weathers_off, snow_mission_weathers_off: the weathers with no snow (Snow), by their hash.
@@ -928,6 +992,9 @@ const HEAD: &str = "\
 /// The text of the file for what is chosen now.
 fn text() -> String {
     let mut out = HEAD.replace('\n', "\r\n");
+    if first_start() {
+        out.push_str(&format!("{NEVER_OPENED}\r\n"));
+    }
     out.push_str(&format!("menu_key = {}\r\nmenu_pad = {}\r\n\r\n", crate::inputs::key().0, crate::inputs::pad().0));
     for (i, c) in CHOICES.iter().enumerate() {
         out.push_str(&format!("{} = {}\r\n", c.key, c.choices[usize::from(value(i))]));
@@ -1068,11 +1135,15 @@ pub(crate) fn load(path: PathBuf) {
             let text = String::from_utf8_lossy(&bytes);
             read(&text);
             pending(Some(&wrote(&text)));
+            FIRST.store(never_opened(&text), Relaxed);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => tracing::warn!("settings: {} not read: {e}", path.display()),
     }
     let first = !path.exists();
+    if first {
+        FIRST.store(!old.exists(), Relaxed);
+    }
     let _ = FILE.set(path);
     if first {
         // There from the start, for whoever wants another key.
@@ -1084,7 +1155,10 @@ pub(crate) fn load(path: PathBuf) {
 pub(crate) fn save() {
     let Some(path) = FILE.get() else { return };
     let tmp = path.with_extension("ini.tmp");
-    if let Err(e) = std::fs::write(&tmp, text()).and_then(|()| std::fs::rename(&tmp, path)) {
+    // The `debug_` lines are no setting of the menu: they are kept as the file has them.
+    let is = std::fs::read(path).unwrap_or_default();
+    let tests: String = String::from_utf8_lossy(&is).lines().filter(|l| l.starts_with("debug_")).map(|l| format!("{l}\r\n")).collect();
+    if let Err(e) = std::fs::write(&tmp, text() + &tests).and_then(|()| std::fs::rename(&tmp, path)) {
         tracing::warn!("settings: not saved: {e}");
     }
 }
@@ -1110,6 +1184,36 @@ pub(crate) mod tests {
     pub(crate) fn ini() -> String {
         text()
     }
+    /// As a start without an ini.
+    pub(crate) fn first() {
+        FIRST.store(true, Relaxed);
+    }
+
+    /// The first page and the hint what opens the menu come till it was opened once, through restarts too.
+    #[test]
+    fn a_menu_never_opened_is_known_after_a_restart() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        first();
+        assert!(never_opened(&text()));
+        super::not_first();
+        assert!(!never_opened(&text()) && !never_opened("menu_key = F12\r\n"));
+    }
+
+    #[test]
+    fn the_season_now_is_read_from_the_line() {
+        let _one = lock(&ONE);
+        for (line, rank) in [("Weather: Rain   Season: Spring 1   Time: 10:30\nMore", Some(2)), ("Weather: Rain   Season: Winter 1\nMore", Some(0)), ("Weather: waiting for the world (load a save)", None)] {
+            set_world_line(line.into());
+            assert_eq!(season_now(), rank, "{line}");
+        }
+        set_world_line(String::new());
+    }
+
+    #[test]
+    fn every_choice_has_a_help() {
+        assert!(CHOICES.iter().enumerate().all(|(i, c)| c.help.is_empty() == BY_VALUE.iter().any(|b| b.0 == i)));
+        assert!(BY_VALUE.iter().all(|b| CHOICES[b.0].choices.len() == b.1.len()));
+    }
 
     #[test]
     fn versions_are_read() {
@@ -1131,7 +1235,7 @@ pub(crate) mod tests {
         let mut all: Vec<_> = RELEASES.iter().map(|m| m.0).collect();
         all.sort();
         all.dedup();
-        assert_eq!((shown(), all.len()), (all.clone(), 36));
+        assert_eq!((shown(), all.len()), (all.clone(), 38));
         assert!(all.iter().all(|&i| mark(i) == Some(Mark::New)), "all is new to it, what changed since too");
         // Seen ones do not come back, the others stay. One looked at but still
         // selected is marked in the menu, but not after the next start.
@@ -1151,16 +1255,16 @@ pub(crate) mod tests {
             Wrote { version: None, unseen: vec![(FOG, Mark::New), (TRACKS, Mark::New), (RAIN_FAR, Mark::Changed)] });
         // And what is newer. That it changed is said also of one that was new there and not seen yet.
         start_with(Some("version = 0.9.0\r\nunseen = fog, tire_tracks, rain_distance\r\n"));
-        assert_eq!(shown(), [WEATHERS_FROM, TRACKS, SNOW_FAR, RAIN_FAR, RAIN_SEEN, RAIN_QUICK, SNOW_QUICK, ROADS_WET, ROADS_DRY, WET_BY_WEATHER, DRY_BY_WEATHER]);
+        assert_eq!(shown(), [PICTURE, WEATHERS_FROM, TRACKS, SNOW_FAR, SNOW_STRENGTH, POWDER, RAIN_FAR, RAIN_SEEN, RAIN_QUICK, SNOW_QUICK, ROADS_WET, ROADS_DRY, WET_BY_WEATHER, DRY_BY_WEATHER, MENU_SLOW]);
         let as_changed = || shown().into_iter().filter(|&i| mark(i) == Some(Mark::Changed)).collect::<Vec<_>>();
-        assert_eq!(as_changed(), [TRACKS, SNOW_FAR, RAIN_FAR]);
+        assert_eq!(as_changed(), [TRACKS, SNOW_FAR, SNOW_STRENGTH, POWDER, RAIN_FAR]);
         // It is still known after the next start, and once it is seen.
-        assert!(text().contains("\r\nunseen = weathers_from, tire_tracks*, snowfall_distance*, rain_distance*, rain_visibility, rain_speed, snowfall_speed, roads_wet_in, roads_dry_in, wetting_by_weather, drying_by_weather\r\n"), "{}", text());
+        assert!(text().contains("\r\nunseen = menu_picture, weathers_from, tire_tracks*, snowfall_distance*, snow_strength*, snow_off_cars*, rain_distance*, rain_visibility, rain_speed, snowfall_speed, roads_wet_in, roads_dry_in, wetting_by_weather, drying_by_weather, menu_slow_motion\r\n"), "{}", text());
         start_with(Some(&text()));
-        assert_eq!((shown().len(), as_changed()), (11, vec![TRACKS, SNOW_FAR, RAIN_FAR]));
+        assert_eq!((shown().len(), as_changed()), (15, vec![TRACKS, SNOW_FAR, SNOW_STRENGTH, POWDER, RAIN_FAR]));
         assert!(see(RAIN_FAR) && mark(RAIN_FAR).is_none() && marked(RAIN_FAR) == Some(Mark::Changed) && marked(FOG).is_none());
         start_with(Some("version = 0.9.1\r\nunseen = fog, tire_tracks\r\n"));
-        assert_eq!((shown(), as_changed()), (vec![WEATHERS_FROM, TRACKS, SNOW_QUICK, ROADS_WET, ROADS_DRY, WET_BY_WEATHER, DRY_BY_WEATHER], vec![TRACKS]));
+        assert_eq!((shown(), as_changed()), (vec![PICTURE, WEATHERS_FROM, TRACKS, SNOW_STRENGTH, POWDER, SNOW_QUICK, ROADS_WET, ROADS_DRY, WET_BY_WEATHER, DRY_BY_WEATHER, MENU_SLOW], vec![TRACKS, SNOW_STRENGTH, POWDER]));
         start_with(Some("version = 1.0\r\n"));
         assert!(shown().is_empty());
         start_with(None);

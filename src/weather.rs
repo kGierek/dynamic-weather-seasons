@@ -2646,6 +2646,13 @@ pub(crate) enum Problem {
     Failed,
 }
 
+/// The file whose code has changed the functions, where [`Problem::Taken`] is the answer and that is known.
+static TAKEN_BY: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn taken_by() -> Option<String> {
+    TAKEN_BY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
 const JUMP_LEN: usize = JUMP.len() + 8;
@@ -2655,6 +2662,9 @@ const UPDATE: usize = 6;
 /// A function that the launchers' own loader has hooked. It begins with a jump to a relay nearby, which jumps on
 /// to the hook. Right behind the relay lie the function's first instructions and a jump back to the rest of it:
 /// what the hook calls as the original. They stay there for good.
+///
+/// A launcher that runs the game as a finished program of its own has all of that built into it: the relay jumps by a
+/// cell of the program's imports, and the first instructions lie elsewhere in the relay's section.
 struct Hooked {
     hook: usize,
     first: usize,
@@ -2671,22 +2681,57 @@ impl Hooked {
             return None;
         }
         let relay = (at + 5).wrapping_add_signed(unsafe { get::<i32>(at + 1) } as isize);
-        let first = relay.wrapping_add(JUMP_LEN);
+        // The same instructions at `first`, but a displacement reaches from there what it reached from here.
+        let is_first = |first: usize| {
+            let mut entry = f.entry.to_vec();
+            for field in f.rip_relative.iter().map(|&d| d..d + 4) {
+                let here = i32::from_le_bytes(entry[field.clone()].try_into().unwrap_or_default());
+                entry[field].copy_from_slice(&here.wrapping_add(at.wrapping_sub(first) as i32).to_le_bytes());
+            }
+            bytes(first, entry.len()) == entry
+        };
+        let (first, rest) = (relay.wrapping_add(JUMP_LEN), at + f.entry.len());
         let back = first.wrapping_add(f.entry.len());
-        if !crate::loader::readable(relay, 2 * JUMP_LEN + f.entry.len()) {
+        if crate::loader::readable(relay, 2 * JUMP_LEN + f.entry.len()) && bytes(relay, JUMP.len()) == JUMP {
+            let same = is_first(first) && bytes(back, JUMP.len()) == JUMP;
+            // SAFETY: read above.
+            return unsafe { (same && get::<usize>(back + JUMP.len()) == rest).then(|| Self { hook: get(relay + JUMP.len()), first }) };
+        }
+        // Built in.
+        if !crate::loader::readable(relay, JUMP.len()) || *bytes(relay, 2) != JUMP[..2] {
             return None;
         }
-        // The same instructions, but a displacement reaches from there what it reached from here.
-        let mut entry = f.entry.to_vec();
-        for field in f.rip_relative.iter().map(|&d| d..d + 4) {
-            let here = i32::from_le_bytes(entry[field.clone()].try_into().ok()?);
-            entry[field].copy_from_slice(&here.wrapping_add(at.wrapping_sub(first) as i32).to_le_bytes());
-        }
-        let same = bytes(relay, JUMP.len()) == JUMP && bytes(first, entry.len()) == entry && bytes(back, JUMP.len()) == JUMP;
-        // SAFETY: read above.
-        unsafe { (same && get::<usize>(back + JUMP.len()) == at + entry.len()).then(|| Self { hook: get(relay + JUMP.len()), first }) }
+        let cell = (relay + JUMP.len()).wrapping_add_signed(unsafe { get::<i32>(relay + 2) } as isize);
+        let (from, to) = crate::loader::region(relay)?;
+        // What lies there, and a jump behind it to the rest of the function.
+        let leads_back = |back: usize| bytes(back, 1) == [0xE9] && (back + 5).wrapping_add_signed(unsafe { get::<i32>(back + 1) } as isize) == rest;
+        let first = (from..to.checked_sub(f.entry.len() + 5)?).find(|&first| leads_back(first + f.entry.len()) && is_first(first))?;
+        // SAFETY: checked.
+        crate::loader::readable(cell, 8).then(|| Self { hook: unsafe { get(cell) }, first })
     }
 }
+
+/// Where a launcher's finished program has the overtime patch: in place of the instruction there is nothing, and what the call
+/// behind it leads to sets the register, by whether the launcher's fix is on, before it goes on to where the title calls.
+/// The place of the byte that says how far to jump if it is off.
+///
+/// # Safety
+/// `site` is the patch's place in the mapped title, whose first bytes can be read.
+unsafe fn built_in(site: usize) -> Option<usize> {
+    /// pushfq; cmp byte ptr [rip + it is on], 0; mov r8b, 1; je past the next; mov r8b, bl; popfq; jmp
+    const SETS: [Option<u8>; 18] = [
+        Some(0x9C), Some(0x80), Some(0x3D), None, None, None, None, Some(0), Some(0x41), Some(0xB0), Some(1), Some(0x74), None, Some(0x41), Some(0x88), Some(0xD8),
+        Some(0x9D), Some(0xE9),
+    ];
+    let bytes = |a: usize, n: usize| unsafe { core::slice::from_raw_parts(a as *const u8, n) };
+    if !crate::loader::readable(site, 8) || bytes(site, 4) != [0x90, 0x90, 0x90, 0xE8] {
+        return None;
+    }
+    let sets = (site + 8).wrapping_add_signed(unsafe { get::<i32>(site + 4) } as isize);
+    let same = crate::loader::readable(sets, SETS.len()) && SETS.iter().zip(bytes(sets, SETS.len())).all(|(is, b)| is.is_none_or(|is| is == *b));
+    (same && [0, 3].contains(&bytes(sets, SETS.len())[JUMP_IF_OFF])).then_some(sets + JUMP_IF_OFF)
+}
+const JUMP_IF_OFF: usize = 12;
 
 /// Whose hook a function is, by where the jumps lead that it begins with.
 ///
@@ -2713,6 +2758,12 @@ unsafe fn leads_to(mut at: usize) -> usize {
     at
 }
 
+/// Whether code in `file` is the launcher's: in its program, or in a library, where those that run the game as a finished
+/// program have theirs. Plugins are `.asi` files.
+fn is_launchers(file: &str, launcher: Option<&str>) -> bool {
+    launcher.is_some_and(|program| file.eq_ignore_ascii_case(program) || file.to_ascii_lowercase().ends_with(".dll"))
+}
+
 /// Installs the weather and season code in the running title at `base`: every
 /// site is checked first, then all are switched on at once with the title's
 /// other threads stopped, so it is never half in.
@@ -2729,7 +2780,7 @@ unsafe fn leads_to(mut at: usize) -> usize {
 /// after us, as it does when the weather fix is built in.
 ///
 /// `file_of` gives the file name of the module that the code at an address is
-/// in; `launcher` is that of the program itself, where a launcher has its hooks.
+/// in; `launcher` is that of the program itself ([`is_launchers`]).
 /// Any other hook is another mod's, but for that of a rain fix alone.
 ///
 /// # Safety
@@ -2751,7 +2802,7 @@ pub(crate) unsafe fn install(w: &Weather, base: usize, launcher: Option<&str>, f
     let places = detours.map(|(_, f, ..)| base + f.rva);
     // The first instructions of those that the launcher has hooked.
     let mut firsts = [None; 10];
-    let (mut taken, mut other, mut elsewhere) = (0, 0, false);
+    let (mut taken, mut other, mut elsewhere, mut whose) = (0, 0, false, None);
     for (i, (((name, f, ..), &at), first)) in detours.iter().zip(&places).zip(&mut firsts).enumerate() {
         if !crate::loader::readable(at, f.entry.len()) {
             return Err(Problem::OtherBuild);
@@ -2761,29 +2812,49 @@ pub(crate) unsafe fn install(w: &Weather, base: usize, launcher: Option<&str>, f
             continue;
         }
         // A rain fix alone is one to work beside, wherever its hook is.
-        let (found, launchers) = (unsafe { Hooked::find(at, f) }, |h: &Hooked| file_of(h.hook).is_some_and(|file| launcher == Some(&file)));
-        elsewhere |= i == UPDATE && found.as_ref().is_some_and(|h| !launchers(h));
+        let (found, launchers) = (unsafe { Hooked::find(at, f) }, |h: &Hooked| file_of(h.hook).is_some_and(|file| is_launchers(&file, launcher)));
+        if let Some(h) = found.as_ref().filter(|h| i == UPDATE && !launchers(h)) {
+            elsewhere = true;
+            whose = whose.or_else(|| file_of(h.hook));
+        }
         *first = found.filter(|h| i == UPDATE || launchers(h)).map(|h| h.first);
         if first.is_none() {
             let by = (now[0] == 0xE9).then(|| file_of(unsafe { leads_to(at) }));
             if by.is_some() { taken += 1 } else { other += 1 }
-            let is = by.map_or("other code".to_owned(), |file| format!("hooked already, by {}", file.as_deref().unwrap_or("code of no file")));
+            let is = by.as_ref().map_or("other code".to_owned(), |file| format!("hooked already, by {}", file.as_deref().unwrap_or("code of no file")));
             tracing::warn!("install: {name} at title+{:#x} is {is}", f.rva);
+            whose = whose.or(by.flatten());
         }
     }
     let site = base + patch.rva;
     let now = crate::loader::readable(site, patch.old.len())
         .then(|| unsafe { core::slice::from_raw_parts(site as *const u8, patch.old.len()) });
-    // The launcher's is the same as ours.
-    let patched = now == Some(patch.new);
-    if !patched && now != Some(patch.old) {
+    // The launcher's is the same as ours. If it is built in, it is on with the launcher's fix only: from now on it always is.
+    let built_in = unsafe { built_in(site) };
+    let patched = now == Some(patch.new) || built_in.is_some();
+    let patch = built_in.map(|at| (at, &[3][..], &[0][..])).or((now == Some(patch.old)).then_some((site, patch.old, patch.new)));
+    if !patched && patch.is_none() {
+        tracing::warn!("install: other code at the overtime patch, title+{:#x}: {now:02x?}", site - base);
         other += 1;
     }
     if other > 0 {
         return Err(Problem::OtherBuild);
     }
+    let patch = patch.filter(|(at, old, _)| unsafe { get::<u8>(*at) } == old[0]);
     let beside = !patched && firsts.iter().enumerate().all(|(i, first)| first.is_some() == (i == UPDATE));
     if taken > 0 || elsewhere && !beside {
+        // What such a hook looks like: needed to work beside it.
+        for ((name, f, ..), &at) in detours.iter().zip(&places) {
+            let hex = |at: usize, len: usize| match crate::loader::readable(at, len) {
+                true => unsafe { core::slice::from_raw_parts(at as *const u8, len) }.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                false => "not readable".to_owned(),
+            };
+            let start = hex(at, f.entry.len().max(16));
+            let to = start.starts_with("e9").then(|| unsafe { leads_to(at) });
+            tracing::info!("install: {name}: {start}{}", to.map_or(String::new(), |to| format!(", leads to {}: {}", file_of(to).unwrap_or_else(|| "code of no file".to_owned()), hex(to, 64))));
+        }
+        tracing::info!("install: overtime patch already there: {patched}");
+        *TAKEN_BY.lock().unwrap_or_else(|e| e.into_inner()) = whose;
         return Err(Problem::Taken);
     }
     let over = !beside && firsts.iter().any(Option::is_some);
@@ -2808,7 +2879,7 @@ pub(crate) unsafe fn install(w: &Weather, base: usize, launcher: Option<&str>, f
             }
         }
     }
-    if !patched && let Err(e) = unsafe { crate::loader::patch(site, patch.old, patch.new) } {
+    if let Some((at, old, new)) = patch && let Err(e) = unsafe { crate::loader::patch(at, old, new) } {
         tracing::error!("install: overtime patch: {e}; nothing was changed");
         unsafe { crate::loader::remove(&made) };
         return Err(Problem::Failed);
@@ -2816,8 +2887,8 @@ pub(crate) unsafe fn install(w: &Weather, base: usize, launcher: Option<&str>, f
     if let Err(e) = unsafe { crate::loader::enable(&made) } {
         tracing::error!("install: switching on: {e}; undone");
         // The hooks stay made (a thread may be in one) but off.
-        if !patched {
-            let _ = unsafe { crate::loader::patch(site, patch.new, patch.old) };
+        if let Some((at, old, new)) = patch {
+            let _ = unsafe { crate::loader::patch(at, new, old) };
         }
         return Err(Problem::Failed);
     }
@@ -3476,6 +3547,35 @@ mod tests {
             title.put(patch.rva, patch.new);
             Self(page)
         }
+        /// Where the one below has how far to jump if the launcher's fix is off, and whether that is on.
+        const IF_OFF: usize = 0xF00 + super::JUMP_IF_OFF;
+        const IS_ON: usize = 0xFF0;
+
+        /// All ten as a finished program has them built in, and the overtime patch, with the fix on or not.
+        fn built_in(title: &Title, on: bool) -> Self {
+            let it = Self::new(title, &[]);
+            let page = it.0;
+            let far = |to: usize, from: usize| i32::try_from(to as i64 - from as i64).unwrap().to_le_bytes();
+            let put = |at: usize, code: &[u8]| unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+            for (i, f) in ten().iter().enumerate() {
+                let (at, cell, relay, first, hook) = (title.0 + f.rva, page + 0x40 + i * 8, page + 0x100 + i * 16, page + 0x300 + i * 24, page + Self::HOOKS + i * 32);
+                put(hook, &[&[0xF0, 0x48, 0xFF, 0x05], &far(title.0 + Self::CALLS + i * 8, hook + 8)[..], &super::JUMP, &first.to_le_bytes()].concat());
+                put(cell, &hook.to_le_bytes());
+                put(relay, &[&[0xFF, 0x25], &far(cell, relay + 6)[..]].concat());
+                let mut entry = f.entry.to_vec();
+                for &d in f.rip_relative {
+                    let aimed = (at + d + 4).wrapping_add_signed(i32::from_le_bytes(entry[d..d + 4].try_into().unwrap()) as isize);
+                    entry[d..d + 4].copy_from_slice(&far(aimed, first + d + 4));
+                }
+                put(first, &[&entry[..], &[0xE9], &far(at + entry.len(), first + entry.len() + 5)].concat());
+                put(at, &[&[0xE9], &far(relay, at + 5)[..]].concat());
+            }
+            let (site, sets) = (title.0 + crate::hooks::WEATHER.overtime_persist_patch.rva, page + 0xF00);
+            put(page + Self::IS_ON, &[u8::from(on)]);
+            put(sets, &[&[0x9C, 0x80, 0x3D], &far(page + Self::IS_ON, sets + 8)[..], &[0, 0x41, 0xB0, 1, 0x74, 3, 0x41, 0x88, 0xD8, 0x9D, 0xE9], &far(site, sets + 22)].concat());
+            put(site, &[&[0x90, 0x90, 0x90, 0xE8], &far(sets, site + 8)[..]].concat());
+            it
+        }
         fn bytes(&self) -> Vec<u8> {
             unsafe { std::slice::from_raw_parts(self.0 as *const u8, 0x1000) }.to_vec()
         }
@@ -3519,12 +3619,17 @@ mod tests {
         assert_eq!(title.sites(), before);
     }
 
-    /// With the launcher's fix on, or one that has only some of its hooks.
-    fn takes_over(of: &[usize]) {
+    /// With the launcher's fix on, or one that has only some of its hooks, in this file; or with one that is built in, on or
+    /// not (`built_in`).
+    fn takes_over(of: &[usize], file: &str, built_in: Option<bool>) {
         let title = Title::new();
-        let launcher = Launcher::new(&title, of);
-        let page = launcher.bytes();
-        let done = title.while_it_runs(|| unsafe { super::install(&crate::hooks::WEATHER, title.0, LAUNCHER, &|at| launcher.file_of(at)) });
+        let launcher = built_in.map_or_else(|| Launcher::new(&title, of), |on| Launcher::built_in(&title, on));
+        let mut page = launcher.bytes();
+        if built_in.is_some() {
+            page[Launcher::IF_OFF] = 0;
+        }
+        let files = |at| launcher.file_of(at).map(|_| file.to_owned());
+        let done = title.while_it_runs(|| unsafe { super::install(&crate::hooks::WEATHER, title.0, LAUNCHER, &files) });
         assert_eq!(done, Ok(()));
         // Its hooks were called, and none is any more: each function leads to ours.
         let calls = launcher.calls(&title);
@@ -3567,13 +3672,31 @@ mod tests {
     #[test]
     #[ignore]
     fn takes_the_place_of_the_launchers_fix() {
-        takes_over(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        takes_over(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "launcher.exe", None);
+    }
+
+    #[test]
+    #[ignore]
+    fn takes_the_place_of_the_fix_in_the_launchers_library() {
+        takes_over(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "launcher_native.dll", None);
+    }
+
+    #[test]
+    #[ignore]
+    fn takes_the_place_of_a_fix_that_is_built_in() {
+        takes_over(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "launcher_runtime.dll", Some(true));
+    }
+
+    #[test]
+    #[ignore]
+    fn takes_the_place_of_a_fix_that_is_built_in_and_off() {
+        takes_over(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "launcher_runtime.dll", Some(false));
     }
 
     #[test]
     #[ignore]
     fn takes_the_place_of_a_smaller_one() {
-        takes_over(&[0, 5, 6]);
+        takes_over(&[0, 5, 6], "Launcher.exe", None);
     }
 
     /// The launcher's fix is on as before, whole, when ours cannot go in.
@@ -3619,7 +3742,9 @@ mod tests {
         let launcher = Launcher::new(&title, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         for one in [super::UPDATE, 9].map(|i| launcher.0 + Launcher::HOOKS + i * 32) {
             refused(&title, LAUNCHER, &|at| if at == one { Some("other.asi".to_owned()) } else { launcher.file_of(at) }, super::Problem::Taken);
+            assert_eq!(super::taken_by().as_deref(), Some("other.asi"));
             refused(&title, LAUNCHER, &|at| launcher.file_of(at).filter(|_| at != one), super::Problem::Taken);
+            assert_eq!(super::taken_by(), None);
         }
         refused(&title, None, &|at| launcher.file_of(at), super::Problem::Taken);
         // One byte of one of them is not as the loader has it: the way to the relay, the relay, an instruction, how far a
@@ -3631,6 +3756,20 @@ mod tests {
             refused(&title, LAUNCHER, &|at| launcher.file_of(at), super::Problem::Taken);
             flip();
         }
+        // Built in, but one byte is not as it should be: the relay, the first instructions, the way back, and what sets the
+        // register at the overtime patch.
+        let title = Title::new();
+        let launcher = Launcher::built_in(&title, true);
+        let first = launcher.0 + 0x300 + 5 * 24;
+        for (other, why) in [(launcher.0 + 0x100 + 5 * 16, super::Problem::Taken), (first + 1, super::Problem::Taken), (first + 6, super::Problem::Taken), (first + 9 + 1, super::Problem::Taken), (launcher.0 + 0xF00 + 9, super::Problem::OtherBuild), (title.0 + w.overtime_persist_patch.rva, super::Problem::OtherBuild)] {
+            let flip = || unsafe { *(other as *mut u8) ^= 1 };
+            flip();
+            refused(&title, LAUNCHER, &|at| launcher.file_of(at), why);
+            flip();
+        }
+        refused(&title, LAUNCHER, &|_| Some("other.asi".to_owned()), super::Problem::Taken);
+        let title = Title::new();
+        let _launcher = Launcher::new(&title, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         // Another mod has one of them, through MinHook as well.
         let at = title.0 + w.update_overtime.rva;
         title.put(w.update_overtime.rva, w.update_overtime.entry);

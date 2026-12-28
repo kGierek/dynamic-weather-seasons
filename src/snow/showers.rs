@@ -65,8 +65,8 @@ const DEEPEST: f32 = 30.0;
 /// In the table: how large drops are made, by how strong the rain is (across and along from, across and
 /// along to, in cm); how long one is there (from, to, in s); and whether splashes about the camera come with
 /// the kind (a byte).
-const SIZES: usize = 0x100;
-const LIVES: usize = 0xB8;
+pub(super) const SIZES: usize = 0x100;
+pub(super) const LIVES: usize = 0xB8;
 const SPLASHES: usize = 0x21C;
 /// In the shaders' copy: what a drop does (bit 0: it lies along its way), and by how much it is longer the
 /// faster it is. That is so many times at the most, from this speed on (m/s), and one over how much faster
@@ -78,8 +78,8 @@ const SEEN_AT: f32 = 0.75;
 
 /// A record of what falls: which kind, how much of what comes with it, and how hard. Bit 0 of its flags says
 /// that it is of splashes about the camera, and then there is the kind whose drops they come with.
-const PART: usize = 0x04;
-const HARD: usize = 0x08;
+pub(super) const PART: usize = 0x04;
+pub(super) const HARD: usize = 0x08;
 const COMES_WITH: usize = 0x10;
 const FLAGS: usize = 0x2C;
 const RECORD_LEN: usize = 0x38;
@@ -87,16 +87,16 @@ const RECORD_LEN: usize = 0x38;
 /// What a frame has of each kind, worked out anew from the table: where that is, and how long. Then where the
 /// middle of the kind's box is, how wide, deep and high it is, and how fast drops fall (from, to) with how
 /// far the wind takes them.
-const RVA_FRAME: usize = 0x9E6_FDB8;
-const FRAME_LEN: usize = 0x98;
-const MIDDLE: usize = 0x0C;
-const BOX: usize = 0x18;
-const FALLS: std::ops::Range<usize> = 0x24..0x30;
+pub(super) const RVA_FRAME: usize = 0x9E6_FDB8;
+pub(super) const FRAME_LEN: usize = 0x98;
+pub(super) const MIDDLE: usize = 0x0C;
+pub(super) const BOX: usize = 0x18;
+pub(super) const FALLS: std::ops::Range<usize> = 0x24..0x30;
 /// The records it goes by: where they are, and how many. Only what makes the drops reads this list.
-const RVA_LIST: usize = 0x9E6_FCB0;
-const RVA_LIST_COUNT: usize = 0x9E6_FDB0;
+pub(super) const RVA_LIST: usize = 0x9E6_FCB0;
+pub(super) const RVA_LIST_COUNT: usize = 0x9E6_FDB0;
 /// Where the camera's right, ahead and up are, in the order of the box's sides.
-const RVA_AXES: [usize; 3] = [0x9E6_FDD0, 0x9E6_FDF0, 0x9E6_FDE0];
+pub(super) const RVA_AXES: [usize; 3] = [0x9E6_FDD0, 0x9E6_FDF0, 0x9E6_FDE0];
 
 /// The game's function for how high the highest thing in an area is (x and y from, x and y to). It only reads,
 /// and the game asks it for the rain in each frame, too. This says that the map for it is there: a byte
@@ -312,6 +312,9 @@ fn put_in(base: usize, told: &Told, highest: Highest, m: &Mem) -> Option<()> {
     let (mut room, mut rain, mut life, mut ground, mut below) = (OWN_ROOM as f32, 0.0, 0.0, None, None);
     for (at, instead) in list.iter_mut().zip(&told.instead) {
         let record = *at;
+        if super::powder::is_its(record) {
+            continue; // what comes off a car is as much as it is
+        }
         let (part, hard) = (m.float(record + PART)?, m.float(record + HARD)?);
         let about = m.word(record + FLAGS)? & 1 != 0;
         let kind = m.word(record + if about { COMES_WITH } else { 0 }).filter(|kind| *kind < KINDS)? as usize;
@@ -448,7 +451,7 @@ struct Rain {
 pub(super) struct Showers {
     told: &'static Told,
     /// The program is the one known.
-    known: bool,
+    pub(super) known: bool,
     /// What is in: which kind of rain, how many boxes there are to be, how well it is seen, and which of the boxes
     /// there are.
     is: Option<(u32, usize, u8, [bool; FREE.len()])>,

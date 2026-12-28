@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 
 use super::super::{rd, rd_all};
+use super::bodies::{self, Body, JOINTS};
 use super::hands::Touch;
-use super::soles::{LARGE, LONG, RIGHT, SOLE};
-use super::{HALF_THIN, LAIN, Line, STEP as POINT, Whose, high, stay};
+use super::soles::{LARGE, LONG, RIGHT, SOLE, paw_of};
+use super::{HALF_THIN, LAIN, Line, Whose, high, stay};
 
-const RVA_ROWS: usize = 0xABB_EEC8; // how many people the slots are for
+pub(super) const RVA_ROWS: usize = 0xABB_EEC8; // how many people the slots are for
 const RVA_DEAD: usize = 0x7C3_31D8; // a byte for each: 5 and 6 dead
 pub(super) const RVA_SLOTS_PER: usize = 0xABB_EECC; // as for vehicles (see the wheels), of people
 pub(super) const RVA_SLOTS: usize = 0xABB_EED8;
@@ -17,7 +18,7 @@ const RVA_KINDS: usize = 0xABB_F3B0; // a table for each kind of entity
 const KIND_SIZE: usize = 0x238;
 pub(super) const PERSON: u8 = 3;
 /// The slots of a person's body and of its state.
-const SLOT_BODY: usize = 0x14;
+pub(super) const SLOT_BODY: usize = 0x14;
 pub(super) const SLOT_STATE: usize = 0x47;
 /// The slot only animals have, and that of the falling body, with its state (6: falls).
 const SLOT_ANIMAL: usize = 0x5;
@@ -30,14 +31,26 @@ pub(super) const IN_VEHICLE: u32 = 0x20;
 const BONES: [u32; 6] = [0x3EC3_BB37, 0xAFCE_3373, 0xA49B_BD43, 0xB35A_BA83, 0x8133_DE19, 0x216B_0232];
 /// `skel_l_toe0` and `skel_r_toe0`: a foot points from its own bone to these.
 const TOES: [u32; 2] = [0x7E92_B994, 0xC5AE_0503];
+/// Of who falls, too: `skel_head`, and the left and the right one of `skel_l_upperarm`, `skel_l_forearm`, `skel_l_thigh`
+/// and `skel_l_calf`. Each begins at its joint; with BONES before and TOES after them they are his [`JOINTS`].
+const LIMBS: [u32; 9] = [0x34C5_3E77, 0x3363_E579, 0x0295_D8F8, 0x052E_A8FA, 0xB409_B89D, 0x3314_F242, 0x364E_7F26, 0xAF6F_89C0, 0xD1BD_2D01];
+/// How long the game's last frame was by its own time (s). Where no frame is counted for so long (ms), or that says
+/// nothing, its time goes as ever.
+const RVA_STEP: usize = 0xABB_EF4C;
+const UNCOUNTED: u64 = 300;
+const LEAST_GOES: f64 = 0.02 / 1000.0;
+/// While the player is dead all goes slower for a while. If the frames then say no less than the first of these (of
+/// how fast it goes as ever) it is taken for the second.
+const DEAD_GOES: [f64; 2] = [0.6, 0.15];
 /// People this near the camera leave prints (m), looked for this often, and their feet
 /// looked at this often (ms).
 const NEAR: f32 = 40.0;
 const LOOK_FOR: u64 = 300;
 const LOOK: u64 = 40;
-/// A print from behind the ankle to before it (m), and how far a foot must have come.
+/// A print from behind the ankle to before it (m).
 const PRINT: [f32; 2] = [-0.03, 0.11];
-const PRINT_ANIMAL: [f32; 2] = [-0.02, 0.03];
+/// A paw's is about a place so far before its bone, and its line goes so far to each side of that (m).
+const PAW_AT: [f32; 2] = [0.015, 0.02];
 /// A shoe reaches this part of its length behind the ankle. It is a large one if it is farther than this (m) from
 /// there to the toes, and if that is not known, as the feet then point so far outwards (rad).
 const HEEL: f32 = 0.217;
@@ -45,12 +58,17 @@ const TO_TOES: f32 = 0.147;
 const OUTWARDS: f32 = 0.12;
 /// Half its width (m): a little less than any wheel's, as what is narrower keeps a steep edge.
 const PRINT_HALF: f32 = HALF_THIN - 0.001;
-/// An animal's hips are this high (m) at least to leave anything, and from the second on
-/// its paws are as wide as a print; smaller ones leave dots this wide (half, m), of their
-/// hind feet only, as these go where the front ones were.
+/// An animal's hips are this high (m) at least to leave anything, and from the second on all its feet do; smaller
+/// ones leave prints of their hind feet only, as these go where the front ones were.
 const HIPS: [f32; 2] = [0.1, 0.4];
-const DOT: f32 = 0.035;
-/// One lies when these are no more apart in height (m), and moved on when it came so far.
+/// Who fell is still down after that, while he lies, sits or gets up: until his hips are so high over his lower foot
+/// and his neck over his hips (m), an animal's hips by the last of these (of how high they are as it stands), or for so
+/// long (ms).
+const UPRIGHT: [f32; 3] = [0.6, 0.3, 0.7];
+const DOWN: u64 = 15_000;
+/// What was seen of those who fell is logged no more often than this (ms), but always of the player.
+const SAID: u64 = 5000;
+/// An animal lies when these are no more apart in height (m), and one who lay down moved on when he came so far.
 const FLAT: f32 = 0.35;
 const DRAGGED: f32 = 0.15;
 const STEP: f32 = 0.3;
@@ -117,10 +135,13 @@ struct Person {
     /// An animal's hips over its feet (m).
     hips: f32,
     fall: Option<usize>,
+    /// Since when it is down, until when it fell, and the state it had then.
+    down: Option<(u64, u64, u32)>,
     n: usize,
-    /// Where and when its lying body was last drawn.
-    lay: Option<([f32; 2], u64)>,
-    /// The same on a vehicle, and its hands there.
+    /// The rest of its joints ([`LIMBS`]), once they were looked for, and what is known of it as it falls.
+    more: Option<[Option<usize>; LIMBS.len()]>,
+    body: Body,
+    /// What it left on a vehicle, and its hands there.
     touch: Touch,
     /// The same of one who lay down by himself.
     rest: Rest,
@@ -146,6 +167,35 @@ pub(super) struct Feet {
     pub(super) touched: Vec<Line>,
     /// How often feet were set down in a square lately, and when last.
     worn: HashMap<[i32; 2], (f32, u64)>,
+    time: Time,
+    /// When what was seen of one who fell is logged next.
+    next_said: u64,
+}
+
+/// The time bodies fall by (s): the game's own, which goes several times as slowly as the player dies.
+#[derive(Default)]
+struct Time {
+    is: f64,
+    /// When it was looked at last (ms), which frame that was, and for how long there was none.
+    at: u64,
+    frame: usize,
+    none: u64,
+}
+
+impl Time {
+    /// What it is `now` (ms), at this frame. `dead`: the player is.
+    fn look(&mut self, base: usize, now: u64, frame: usize, dead: bool) -> f64 {
+        let step = rd::<f32>(base + RVA_STEP).filter(|s| (0.0..0.25).contains(s)).map_or(0.0, f64::from);
+        let made = frame.wrapping_sub(std::mem::replace(&mut self.frame, frame)).min(1000) as f64 * step;
+        let passed = now.saturating_sub(std::mem::replace(&mut self.at, now)).min(1000);
+        // A step far too short for any slow motion says nothing either.
+        self.none = if made > passed as f64 * LEAST_GOES { 0 } else { self.none + passed };
+        let passed = passed as f64 / 1000.0;
+        // Never faster than ever: rather too slow, as whom nothing carries only seems to fall faster then.
+        let goes = if self.none > UNCOUNTED { passed } else { made.min(passed) };
+        self.is += if dead && goes > passed * DEAD_GOES[0] { passed * DEAD_GOES[1] } else { goes };
+        self.is
+    }
 }
 
 /// A place kept as metres and, in the last number's halves, squares of 32 m.
@@ -164,7 +214,7 @@ fn thing(pools: usize, slot: usize, i: u16) -> Option<usize> {
 }
 
 /// The same of a pool whose first thing and their size are known.
-fn one_of([first, size]: [usize; 2], i: u16) -> Option<usize> {
+pub(super) fn one_of([first, size]: [usize; 2], i: u16) -> Option<usize> {
     (i != 0xFFFF && first != 0 && (1..1 << 20).contains(&size)).then(|| first + usize::from(i) * size)
 }
 
@@ -232,7 +282,7 @@ fn bones_at(skeleton: usize, bones: &[Option<usize>]) -> Option<Vec<Option<([f32
     Some(bones.iter().map(|b| b.and_then(one)).collect())
 }
 
-/// A body on the ground, as lines, if it lies: its trunk, then its legs and arms.
+/// An animal on the ground, as lines, if it lies: its trunk, then its legs.
 fn lying(bones: &[Option<[f32; 3]>], hips: f32, now: u64, whose: Whose) -> Option<Vec<Line>> {
     let (hip, neck) = ((*bones.get(4)?)?, (*bones.get(5)?)?);
     let level = |a: [f32; 3], b: [f32; 3]| (a[2] - b[2]).abs() < FLAT;
@@ -374,11 +424,24 @@ fn shoe(foot: [f32; 3], toes: Option<[f32; 3]>, faces: [f32; 2], right: bool) ->
     ([faces[0] * cos - faces[1] * sin, faces[0] * sin + faces[1] * cos], kind | LARGE)
 }
 
-/// The print of a small paw: in the middle of the pictures' nearest point, as between them
-/// it would not be seen.
+/// The print of a paw or a hoof, by how high the animal's hips are (m).
+pub(super) fn paw_at(foot: [f32; 3], d: [f32; 2], hips: f32, longer: f32, now: u64, whose: Whose) -> Line {
+    Line { tread: [paw_of(hips), 0], ..print_at(foot, d, [PAW_AT[0] - PAW_AT[1], PAW_AT[0] + PAW_AT[1]], longer, now, whose) }
+}
+
+/// Whether one who fell stands again, by where BONES are.
+fn upright(bones: &[Option<[f32; 3]>], animal: bool, hips: f32) -> bool {
+    let [left, right, .., hip, neck] = bones else { return true };
+    let (Some(hip), Some(foot)) = (hip, [left, right].into_iter().flatten().map(|f| f[2]).reduce(f32::min)) else { return true };
+    let over = hip[2] - foot;
+    if animal { over > hips * UPRIGHT[2] } else { over > UPRIGHT[0] && neck.is_none_or(|n| n[2] - hip[2] > UPRIGHT[1]) }
+}
+
+/// A dent as small as the pictures' points can show it, in the middle of the nearest.
+#[cfg(test)]
 pub(super) fn dot_at(foot: [f32; 3], longer: f32, now: u64, whose: Whose) -> Line {
-    let p = [foot[0], foot[1]].map(|v| ((v / POINT).floor() + 0.5) * POINT);
-    Line { a: p, b: p, at: now + (stay(whose) as f32 * longer) as u64, half: DOT, z: [high(foot[2]); 2], whose, pressed: true, pass: 0, tread: [0; 2] }
+    let p = [foot[0], foot[1]].map(|v| ((v / super::STEP).floor() + 0.5) * super::STEP);
+    Line { a: p, b: p, at: now + (stay(whose) as f32 * longer) as u64, half: 0.035, z: [high(foot[2]); 2], whose, pressed: true, pass: 0, tread: [0; 2] }
 }
 
 /// Notes a foot set down; how much longer its print stays (times the usual).
@@ -434,9 +497,11 @@ impl Feet {
                     return None;
                 }
                 let (state, skeleton) = (of(SLOT_STATE), skeleton_of(base, entity, n));
+                // It may have this part only since it falls.
+                let fall = of(SLOT_FALL).filter(|f| ptr(f + 8).is_some_and(|e| e & !0xF == entity));
                 if let Some(p) = self.people.get_mut(&entity) {
                     if p.skeleton == skeleton {
-                        (p.state, p.there) = (state, true);
+                        (p.state, p.fall, p.there) = (state, fall, true);
                         return None;
                     }
                 }
@@ -454,10 +519,9 @@ impl Feet {
                 if hips < HIPS[0] {
                     return None;
                 }
-                let fall = of(SLOT_FALL).filter(|f| ptr(f + 8).is_some_and(|e| e & !0xF == entity));
                 let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
                 let toes = TOES.map(|name| skeleton.filter(|_| !animal).and_then(|s| bone(s, name)));
-                self.people.insert(entity, Person { state, skeleton, bones, toes, animal, hips, fall, n, lay: None, touch: Touch::default(), rest: Rest::new(now), way: 0.0, left: false, feet, place: at, when: now, there: true });
+                self.people.insert(entity, Person { state, skeleton, bones, toes, animal, hips, fall, down: None, n, more: None, body: Body::default(), touch: Touch::default(), rest: Rest::new(now), way: 0.0, left: false, feet, place: at, when: now, there: true });
                 Some(())
             };
             one();
@@ -466,8 +530,10 @@ impl Feet {
     }
 
     /// The prints made since the last look. `player`: who of them he is; `beside` and `on`: whether a
-    /// vehicle is within reach of somebody there, and whether a place is on one.
-    pub(super) fn follow(&mut self, base: usize, cam: [f32; 3], now: u64, player: usize, beside: impl Fn([f32; 3]) -> bool, on: impl Fn([f32; 3]) -> bool) -> Vec<Line> {
+    /// vehicle is within reach of somebody there, and whether a place is on one; `ground`: how high the ground is about
+    /// a place, near this height, if that is known.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn follow(&mut self, base: usize, cam: [f32; 3], now: u64, player: usize, beside: impl Fn([f32; 3]) -> bool, on: impl Fn([f32; 3]) -> bool, ground: impl Fn([f32; 2], f32) -> Option<f32>) -> Vec<Line> {
         let mut out = Vec::new();
         self.touched.clear();
         if now >= self.next_look_for {
@@ -481,28 +547,47 @@ impl Feet {
         // The byte of each, at once.
         let mut dead = vec![0u8; self.people.values().map(|p| p.n + 1).max().unwrap_or(0)];
         let known = ptr(base + RVA_DEAD).is_some_and(|d| rd_all(d, &mut dead));
+        let is_dead = |n: usize| known && matches!(dead[n], 5 | 6);
+        let time = self.time.look(base, now, super::frames(), self.people.get(&player).is_some_and(|p| is_dead(p.n)));
         let mut bodies = 0;
         self.stood.clear();
         if self.worn.len() > 60_000 {
             self.worn.retain(|_, w| now.saturating_sub(w.1) < HALVES as u64);
         }
-        let (stood, worn, touched) = (&mut self.stood, &mut self.worn, &mut self.touched);
+        let (stood, worn, touched, next_said) = (&mut self.stood, &mut self.worn, &mut self.touched, &mut self.next_said);
         for (&entity, p) in &mut self.people {
             let whose = if entity == player { Whose::Player } else { Whose::Others };
             let mut one = || {
                 if p.state.and_then(|s| rd::<u32>(s + 0x10)).is_some_and(|v| v & IN_VEHICLE != 0) {
+                    (p.down, p.body) = (None, Body::default());
                     return None;
                 }
                 // Its forward, up and place.
                 let [ahead, up, at] = rd::<[[f32; 4]; 3]>(entity + 0x50)?;
                 let at = place(at);
-                let falls = p.fall.and_then(|f| rd::<u32>(f + 0x4AC)).is_some_and(|v| v & 0xF == FALLS)
-                    || known && matches!(dead[p.n], 5 | 6);
+                let state = p.fall.and_then(|f| rd::<u32>(f + 0x4AC)).unwrap_or(0);
+                let falls = state & 0xF == FALLS || is_dead(p.n);
+                // The state of one who falls may be over as he comes down, or soon after: he is watched till he stands.
+                match &mut p.down {
+                    _ if falls => p.down = Some((p.down.map_or(now, |d| d.0), now, state)),
+                    Some((_, until, was)) if now.saturating_sub(*until) < DOWN => *was = state,
+                    _ => {}
+                }
+                let down = p.down.is_some_and(|d| now.saturating_sub(d.1) < DOWN);
+                if down && p.body.sleeps(now) {
+                    return None;
+                }
                 let small = p.animal && p.hips < HIPS[1];
                 let legs = if p.animal && !small { 4 } else { 2 };
                 let by_car = !p.animal && beside(at);
                 let rests = !p.animal && now >= p.rest.next;
-                let which = if falls || by_car || rests { &p.bones[..] } else { &p.bones[..legs] };
+                let mut all = p.bones.to_vec();
+                if down {
+                    let animal = p.animal;
+                    let more = p.more.get_or_insert_with(|| LIMBS.map(|name| p.skeleton.filter(|_| !animal).and_then(|s| bone(s, name))));
+                    all.extend(more.iter().chain(&p.toes));
+                }
+                let which = if down || by_car || rests { &all[..] } else { &all[..legs] };
                 let mut bones = p.skeleton.and_then(|s| bones_at(s, which)).unwrap_or_else(|| vec![None; which.len()]);
                 let near = |f: &[f32; 3]| (f[0] - at[0]).hypot(f[1] - at[1]) < 2.0 && (f[2] - at[2]).abs() < 2.5;
                 for b in &mut bones {
@@ -512,26 +597,49 @@ impl Feet {
                 }
                 let took = now.saturating_sub(p.when) as f32 / 1000.0;
                 let places: Vec<Option<[f32; 3]>> = bones.iter().map(|b| b.map(|b| b.0)).collect();
-                if by_car {
-                    touched.extend(p.touch.look(&places, &on, falls, took, now, whose));
-                }
-                if falls {
-                    let flat = up[2].abs() < 0.5 && places[4].is_none();
-                    let body = lying(&places, p.hips, now, whose).or_else(|| {
-                        // Without bones, along itself.
-                        let end = |by: f32| [at[0] + up[0] * by, at[1] + up[1] * by];
-                        flat.then(|| vec![Line { a: end(-0.6), b: end(0.6), at: now, half: 0.2, z: [high(at[2] - LIES); 2], whose, pressed: true, pass: 0, tread: [0; 2] }])
-                    })?;
-                    let mid = body[0].a;
-                    let new = p.lay.is_none_or(|(l, when)| (mid[0] - l[0]).hypot(mid[1] - l[1]) > DRAGGED || now.saturating_sub(when) > stay(whose) / 4);
-                    if new {
-                        p.lay = Some((mid, now));
-                        bodies += 1;
-                        out.extend(body);
+                let stands_again = !falls && upright(&places[..places.len().min(BONES.len())], p.animal, p.hips);
+                if down && !stands_again {
+                    // Of the rest only those that are kept: another's place would not do.
+                    let mut known: [Option<[f32; 3]>; JOINTS] = std::array::from_fn(|i| places[i].filter(|_| i < BONES.len() || bones[i].is_some_and(|b| b.1)));
+                    if p.animal {
+                        known[BONES.len()..].fill(None);
                     }
+                    if known[bodies::PELVIS].is_none() {
+                        // Without bones, along itself.
+                        let end = |by: f32| Some([at[0] + up[0] * by, at[1] + up[1] * by, at[2] + up[2] * by]);
+                        (known[bodies::PELVIS], known[bodies::NECK], known[0], known[1]) = (end(0.0), end(0.55), end(-0.85), end(-0.85));
+                    }
+                    let own = p.animal.then(|| {
+                        let end = |by: f32| [at[0] + up[0] * by, at[1] + up[1] * by];
+                        let along = || (places[4].is_none() && up[2].abs() < 0.5).then(|| vec![Line { a: end(-0.6), b: end(0.6), at: now, half: 0.2, z: [high(at[2] - LIES); 2], whose, pressed: true, pass: 0, tread: [0; 2] }]);
+                        ((p.hips * 0.3).clamp(HALF_THIN, 0.2), lying(&places, p.hips, now, whose).or_else(along).unwrap_or_default())
+                    });
+                    let lines = p.body.look(bodies::whole(&known)?, time, now, whose, &ground, &on, own);
+                    // Who only flies over a vehicle leaves nothing on it either.
+                    if by_car && p.body.is_carried() {
+                        touched.extend(p.touch.look(&places[..BONES.len()], &on, true, took, now, whose));
+                    }
+                    if p.body.says(now) && (whose == Whose::Player || now >= *next_said) {
+                        *next_said = now + SAID;
+                        tracing::info!("snow tracks: {} is down (state {state:x}, dead {}): {}", if p.animal { "an animal" } else if whose == Whose::Player { "the player" } else { "somebody" }, is_dead(p.n), p.body.seen);
+                    }
+                    bodies += u32::from(!lines.is_empty());
+                    out.extend(lines);
                     return None;
                 }
-                p.lay = None;
+                if let Some((since, until, state)) = p.down.take() {
+                    let last = p.body.leaves(now, whose);
+                    bodies += u32::from(!last.is_empty());
+                    out.extend(last);
+                    if whose == Whose::Player || now >= *next_said {
+                        *next_said = now + SAID;
+                        tracing::info!("snow tracks: {} fell for {:.1} s and was down for {:.1} s more (state {state:x} at last): {}", if p.animal { "an animal" } else if whose == Whose::Player { "the player" } else { "somebody" }, (until - since) as f32 / 1000.0, now.saturating_sub(until) as f32 / 1000.0, p.body.seen);
+                    }
+                }
+                p.body = Body::default();
+                if by_car {
+                    touched.extend(p.touch.look(&places, &on, false, took, now, whose));
+                }
                 // On a vehicle he left it above.
                 if rests && !(by_car && places[4].is_some_and(&on)) {
                     let own: Option<Vec<[f32; 3]>> = bones.iter().map(|b| b.filter(|b| b.1).map(|b| b.0)).collect();
@@ -548,7 +656,7 @@ impl Feet {
                         return None;
                     }
                     p.way += far;
-                    let (stride, aside, print) = if p.animal { (STRIDE_ANIMAL, ASIDE_ANIMAL, PRINT_ANIMAL) } else { (STRIDE, ASIDE, PRINT) };
+                    let (stride, aside) = if p.animal { (STRIDE_ANIMAL, ASIDE_ANIMAL) } else { (STRIDE, ASIDE) };
                     if p.way < stride {
                         return None;
                     }
@@ -556,10 +664,8 @@ impl Feet {
                     let (d, side) = ([by[0] / far, by[1] / far], if p.left { aside } else { -aside });
                     let foot = [at[0] - d[1] * side, at[1] + d[0] * side, at[2] - if p.animal { p.hips } else { MIDDLE }];
                     let longer = wear(worn, [foot[0], foot[1]], now);
-                    out.push(if small {
-                        dot_at(foot, longer, now, whose)
-                    } else if p.animal {
-                        print_at(foot, d, print, longer, now, whose)
+                    out.push(if p.animal {
+                        paw_at(foot, d, p.hips, longer, now, whose)
                     } else {
                         let (d, kind) = shoe(foot, None, d, !p.left);
                         sole_at(foot, d, kind, longer, now, whose)
@@ -582,10 +688,8 @@ impl Feet {
                     stood.push(new);
                     let longer = wear(worn, [new[0], new[1]], now);
                     let faces = [ahead[0] / long, ahead[1] / long];
-                    out.push(if small {
-                        dot_at(new, longer, now, whose)
-                    } else if p.animal {
-                        print_at(new, faces, PRINT_ANIMAL, longer, now, whose)
+                    out.push(if p.animal {
+                        paw_at(new, faces, p.hips, longer, now, whose)
                     } else {
                         let toes = p.skeleton.and_then(|s| bones_at(s, &p.toes[i..=i])).and_then(|t| t[0]).filter(|t| t.1).map(|t| t.0);
                         let (d, kind) = shoe(new, toes, faces, i == 1);
@@ -603,6 +707,7 @@ impl Feet {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{NEAR_SIDE, SEEN, Sheet};
     use super::*;
 
     #[test]
@@ -808,12 +913,12 @@ mod tests {
         let looks = |animal: bool, beside: bool, on: bool| {
             let mut f = Feet::default();
             let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
-            let p = Person { state: None, skeleton: Some(skeleton), bones: std::array::from_fn(Some), toes: [None; 2], animal, hips: 1.0, fall: None, n: 0, lay: None, touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [40.0, -7.0, 13.3], when: 1000, there: true };
+            let p = Person { state: None, skeleton: Some(skeleton), bones: std::array::from_fn(Some), toes: [None; 2], animal, hips: 1.0, fall: None, down: None, n: 0, more: None, body: Body::default(), touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [40.0, -7.0, 13.3], when: 1000, there: true };
             f.people.insert(entity, p);
             let mut out = Vec::new();
             for i in 1..200 {
                 turned(presses(0.45)(i as f32 * 0.04), 1.0).iter().enumerate().for_each(|(i, p)| there(all + (6 + i) * 0x30 + 0x40, *p));
-                out.extend(f.follow(0x5000_0000, [40.0, -7.0, 14.0], 1000 + i * LOOK, entity, |_| beside, |_| on));
+                out.extend(f.follow(0x5000_0000, [40.0, -7.0, 14.0], 1000 + i * LOOK, entity, |_| beside, |_| on, |_, _| None));
             }
             assert_eq!(f.bodies as usize * 2, out.iter().filter(|l| l.tread == LAIN).count());
             out
@@ -824,6 +929,272 @@ mod tests {
             assert!(l.iter().map(|l| l.tread == LAIN).eq([false, false, true, true, true, true]) && l.iter().all(|l| l.whose == Whose::Player) && l[2].half == BENCH, "{l:?}");
         }
         assert!([looks(false, true, true), looks(true, false, false)].iter().all(|l| l.iter().all(|l| l.tread != LAIN)));
+    }
+
+    /// The names are those of the bones they say, in the order of his joints.
+    #[test]
+    fn bones_have_their_names() {
+        let both = |name: &str| ["l", "r"].map(|side| crate::sky::joaat(&format!("skel_{side}_{name}")));
+        let one = |name: &str| crate::sky::joaat(&format!("skel_{name}"));
+        assert_eq!(BONES[..], [&both("foot")[..], &both("hand"), &[one("pelvis"), one("neck0")]].concat());
+        assert_eq!(LIMBS[..], [&[one("head")][..], &both("upperarm"), &both("forearm"), &both("thigh"), &both("calf")].concat());
+        assert_eq!(TOES, both("toe0"));
+    }
+
+    /// What one leaves who falls, with when (s): by his joints then, for so long, as the game has them in its memory.
+    fn falls(way: &dyn Fn(f32) -> bodies::Joints, long: f32) -> Vec<(f32, Line)> {
+        falls_till(way, long, f32::MAX)
+    }
+
+    /// The same where the game says that he falls only so long (s).
+    fn falls_till(way: &dyn Fn(f32) -> bodies::Joints, long: f32, till: f32) -> Vec<(f32, Line)> {
+        use super::super::super::there;
+        let [base, entity, skeleton, all, frame, names, table, fall] = [0x5000_0000usize, 0x1200_0000, 0x2200_0000, 0x3200_0000, 0x4200_0000, 0x4300_0000, 0x4400_0000, 0x4500_0000];
+        there(skeleton, [0u32; 0x77]);
+        there(skeleton, [all, frame]);
+        there(skeleton + 0x14, 1u32);
+        there(skeleton + 0x18, names);
+        there(skeleton + 0x1D4, [JOINTS as u32; 2]);
+        there(names + 0x18, [64u32, JOINTS as u32]);
+        there(names + 0x20, table);
+        there(names + 0x6C, JOINTS as u16);
+        let mut keys = [[u32::MAX, 0u32]; 64];
+        for (i, name) in BONES.iter().chain(&LIMBS).chain(&TOES).enumerate() {
+            let at = (0..64).map(|k| (*name as usize + k) % 64).find(|&k| keys[k][0] == u32::MAX).unwrap();
+            keys[at] = [*name, i as u32];
+        }
+        there(table, keys);
+        there(frame, [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]]);
+        (0..JOINTS).for_each(|i| there(all + JOINTS * 0x60 + 0x30 + i * 2, i as i16));
+        there(fall + 0x4AC, 0xF0 | FALLS);
+        let mut f = Feet { next_look_for: u64::MAX, ..Default::default() };
+        let named = |names: &[u32]| -> Vec<Option<usize>> { names.iter().map(|&n| bone(skeleton, n)).collect() };
+        let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
+        let p = Person { state: None, skeleton: Some(skeleton), bones: named(&BONES).try_into().unwrap(), toes: named(&TOES).try_into().unwrap(), animal: false, hips: 1.0, fall: Some(fall), down: None, n: 0, more: None, body: Body::default(), touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [0.0; 3], when: 1000, there: true };
+        f.people.insert(entity, p);
+        let mut out = Vec::new();
+        for i in 1.. {
+            // Each look is of the last frame there was.
+            let at = (i as f32 * 0.0407 * 60.0).floor() / 60.0;
+            if at > long {
+                break;
+            }
+            let j = way(at);
+            there(entity + 0x50, [[0.0f32, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [j[4][0], j[4][1], j[4][2], 0.0]]);
+            j.iter().enumerate().for_each(|(i, p)| there(all + (JOINTS + i) * 0x30 + 0x40, *p));
+            there(fall + 0x4AC, 0xF0 | if at < till { FALLS } else { 2 });
+            let l = f.follow(base, [0.0, 0.0, 2.0], 1000 + i * 41, entity, |_| false, |_| false, |_, _| None);
+            out.extend(l.into_iter().map(|l| (at, l)));
+        }
+        out
+    }
+
+    /// One who is thrown leaves nothing below him while he is in the air, though he lies as level there as on the
+    /// ground, and soon after he is down he does. Where he comes to lie all of him is pressed in.
+    #[test]
+    fn who_is_thrown_leaves_nothing_in_the_air() {
+        use bodies::tests::{Throw, back, on_his_side, turned};
+        for (high, up, lies) in [(0.5, 0.0, back(0.8)), (1.0, 2.0, back(1.2)), (1.5, 1.0, on_his_side()), (0.5, 3.0, on_his_side())] {
+            let t = Throw { high, speed: [6.0, up], spins: 1.5, slows: 6.0, lies: turned(&lies, 0.6, [0.0; 3]) };
+            let ([down, stops], l) = (t.times(), falls(&|s| t.at(s), t.times()[1] + 1.0));
+            assert!(l[0].0 > down - 0.02 && l[0].0 < down + 0.25, "down after {down} s, there after {}", l[0].0);
+            assert!(l.iter().all(|l| l.1.whose == Whose::Player) && l.iter().filter(|l| l.0 > stops).count() >= 12);
+        }
+    }
+
+    /// The game says no more that he falls as he comes down, and he gets up at once, by his hands, without ever lying
+    /// still: his trunk and his hands are pressed in where they were, and he leaves prints of his shoes again after.
+    #[test]
+    fn who_gets_up_at_once_leaves_his_mark() {
+        use bodies::tests::{back, turned};
+        let (lies, stands) = (turned(&back(1.0), 0.4, [3.0, 1.0, 0.0]), |t: f32| {
+            let mut j = back(0.2).map(|p| [p[0] + 3.0, 1.0, p[1] + 0.93]);
+            for side in 0..2 {
+                let x = 3.0 + side as f32 * 0.24 - 0.12;
+                (j[side], j[15 + side]) = ([x, 1.0, 0.08], [x, 1.14, 0.03]);
+            }
+            j.map(|p| [p[0], p[1] + (t - 2.2).max(0.0) * 0.1, p[2]])
+        });
+        let way = |t: f32| {
+            let high = (3.0 - 4.905 * t * t).max(0.0);
+            // Down after 0.78 s; never quite still, and from 1.1 s on he rises, his hands last.
+            let by = ((t - 1.1) / 1.0).clamp(0.0, 1.0);
+            let up = stands(t);
+            std::array::from_fn(|i| {
+                let by = if i == 2 || i == 3 { ((by - 0.4) / 0.6).max(0.0) } else { by };
+                let shakes = 0.02 * (t * 17.0 + i as f32).sin();
+                [0, 1, 2].map(|k| lies[i][k] + (up[i][k] - lies[i][k]) * by + if k == 2 { high } else { shakes })
+            })
+        };
+        let down = (6.0f32 / 9.81).sqrt();
+        for till in [down, down + 0.1, down + 1.0] {
+            let l = falls_till(&way, 4.0, till);
+            let deep = |l: &Line| l.pressed && l.tread[0] == bodies::BODY && l.tread[1] >> 8 > 120;
+            assert!(l.iter().all(|l| l.0 > down - 0.02), "{till}: {:?}", l[0]);
+            let trunk = l.iter().filter(|l| deep(&l.1) && l.1.half > 0.11).count();
+            assert!((1..8).contains(&trunk), "{till}: {trunk}");
+            for hand in [2, 3] {
+                assert!(l.iter().any(|l| deep(&l.1) && (l.1.a[0] - lies[hand][0]).hypot(l.1.a[1] - lies[hand][1]) < 0.2), "{till}: {hand}");
+            }
+            assert!(l.len() < 150 && l.iter().any(|l| l.0 > 2.0 && l.1.is_sole()), "{till}: {}", l.len());
+        }
+    }
+
+    /// He dies as he is hit, so all goes slower from some moment on, mostly while he flies: nothing is left of him in
+    /// the air then either, though the game may not say how slow that is.
+    #[test]
+    fn who_dies_in_the_air_leaves_nothing_there() {
+        use super::super::super::there;
+        use bodies::tests::{Throw, back, on_his_side, turned};
+        let base = 0x5200_0000;
+        for (n, fps) in (0..108).flat_map(|n| [30.0f64, 60.0, 144.0].map(|fps| (n, fps))) {
+            let of = |all: [f32; 3], by: usize| all[n / by % 3];
+            let lies = turned(&if n % 2 == 0 { back(1.0) } else { on_his_side() }, n as f32, [0.0; 3]);
+            let t = Throw { high: of([0.5, 1.0, 2.0], 1), speed: [of([2.0, 6.0, 11.0], 3), 2.0], spins: n as f32 % 7.0, slows: 6.0, lies };
+            let (down, slower, says) = (f64::from(t.times()[0]), f64::from(of([0.1, 0.25, 0.4], 9)), n % 4 != 3);
+            // How far the game's time is at the frames there were, and how long the last of them was.
+            let mut all = vec![(0.0f64, 1.0 / fps)];
+            while all[all.len() - 1].0 < down + 1.0 {
+                let is = all[all.len() - 1].0;
+                let step = if is < slower { 1.0 } else { 0.25 } / fps;
+                all.push((is + step, step));
+            }
+            let (mut time, mut body) = (Time::default(), Body::default());
+            let first = (0u64..).find_map(|i| {
+                let ms = i * 41 + n as u64 % 5 * 3;
+                let frame = ms as f64 / 1000.0 * fps;
+                let (is, step) = all[frame as usize];
+                there(base + RVA_STEP, if says { step as f32 } else { (1.0 / fps) as f32 });
+                // They are not counted just when he moves.
+                let when = time.look(base, 1000 + ms, 50 + (frame + n as f64 % 3.0 * 0.3) as usize, is >= slower);
+                let left = body.look(t.at(is as f32), when, 1000 + ms, Whose::Others, |_, _| None, |_| false, None);
+                (!left.is_empty()).then_some(is)
+            });
+            let first = first.unwrap();
+            assert!(first > down - 0.02 && first < down + 0.3, "{n}, {fps} fps, {:?}, {slower}: down after {down} s, there after {first}", (t.high, t.speed));
+        }
+    }
+
+    /// The small picture with these lines, so long after they were left (a part of their time).
+    fn drawn(lines: impl Iterator<Item = Line>, used: f32) -> Sheet {
+        let lines: Vec<Line> = lines.collect();
+        let last = lines.iter().map(|l| l.at).max().unwrap_or(0);
+        let mut s = Sheet::new([0.0; 2], NEAR_SIDE, 0.0, 60_000, last + (60_000.0 * used) as u64);
+        s.draw_all(lines.into_iter(), &[]);
+        s
+    }
+
+    /// How deep the snow is pressed at a place, as the pass has it (0 to 1): smooth between nine points.
+    fn deep(s: &Sheet, p: [f32; 2]) -> f32 {
+        let at = [(p[0] - s.from[0]) / super::super::STEP, (s.from[1] + s.span() - p[1]) / super::super::STEP];
+        let part = |v: f32| {
+            let d = v.fract() - 0.5;
+            [(0.5 - d).powi(2) * 0.5, 0.75 - d * d, (0.5 + d).powi(2) * 0.5]
+        };
+        let (u, v) = (part(at[0]), part(at[1]));
+        (0..9).map(|n| u[n % 3] * v[n / 3] * (1.0 - f32::from(s.fine[(at[1] as usize + n / 3 - 1) * s.side + at[0] as usize + n % 3 - 1] >> 11) / 31.0)).sum()
+    }
+
+    /// Where one lay it is to be seen that it was a man: his head and his limbs lie apart from his trunk, and that is
+    /// the deepest of him. At the end of its time nothing is left of it.
+    #[test]
+    fn a_body_has_a_head_and_limbs() {
+        use bodies::tests::{back, on_his_side, still, turned};
+        for turn in [0.0, 0.4, 1.0, 2.3, 4.0] {
+            let to = |x: f32, y: f32| [x * f32::cos(turn) - y * f32::sin(turn) + 3.0, x * f32::sin(turn) + y * f32::cos(turn) - 2.0];
+            let look = |j: bodies::Joints, used: f32, at: &[(f32, f32)]| -> Vec<f32> {
+                let s = drawn(still(turned(&j, turn, [3.0, -2.0, 0.0])).into_iter(), used);
+                at.iter().map(|&(x, y)| deep(&s, to(x, y))).collect()
+            };
+            // Beside his neck, between his shins, between an arm and his side.
+            let apart = look(back(0.9), 0.0, &[(0.2, 0.7), (-0.2, 0.7), (0.015, -0.62), (0.36, 0.08), (-0.36, 0.08), (0.4, -0.4)]);
+            assert!(apart.iter().all(|v| *v < SEEN + 0.03), "{turn}: {apart:?}");
+            // Chest, belly and hips; head, thighs, calves, arms and hands.
+            let trunk = [(0.0, 0.35), (0.0, 0.2), (0.0, -0.04)];
+            let more = [(0.0, 0.67), (-0.11, -0.25), (0.12, -0.25), (-0.14, -0.67), (0.17, -0.67), (0.29, 0.38), (-0.29, 0.38), (0.51, 0.24), (-0.51, 0.24), (0.67, 0.17)];
+            let (t, m) = (look(back(0.9), 0.0, &trunk), look(back(0.9), 0.0, &more));
+            assert!(t.iter().all(|v| *v > 0.75) && m.iter().all(|v| *v > 0.42 && *v < 0.7), "{turn}: {t:?} {m:?}");
+            let gone = [look(back(0.9), 0.99, &trunk), look(back(0.9), 0.99, &more)];
+            assert!(gone.iter().flatten().all(|v| *v < SEEN + 0.06), "{gone:?}");
+            let side = look(on_his_side(), 0.0, &[(0.01, 0.2), (0.06, 0.69), (0.12, -0.22), (0.3, 0.37), (-0.25, 0.2), (0.4, -0.25)]);
+            assert!(side[..4].iter().all(|v| *v > 0.42) && side[4..].iter().all(|v| *v < SEEN), "{turn}: {side:?}");
+        }
+    }
+
+    /// Throws with a known way: how he lies in the end, turned so.
+    fn throws() -> [(&'static str, bodies::tests::Throw); 4] {
+        use bodies::tests::{Throw, back, on_his_side, turned};
+        let to = |j: bodies::Joints, turn: f32| turned(&j, turn, [0.0; 3]);
+        [
+            ("side", Throw { high: 1.2, speed: [5.0, 1.0], spins: 4.0, slows: 7.0, lies: to(on_his_side(), 1.2) }),
+            ("back", Throw { high: 1.0, speed: [3.0, 0.5], spins: 3.0, slows: 7.0, lies: to(back(1.15), -0.5) }),
+            ("slides", Throw { high: 0.5, speed: [6.0, 0.0], spins: 2.0, slows: 6.0, lies: to(back(0.8), 1.45) }),
+            ("ahead", Throw { high: 0.5, speed: [6.0, 0.0], spins: 0.0, slows: 6.0, lies: to(back(2.4), -1.35) }),
+        ]
+    }
+
+    /// Where he slid the snow is brushed over, all along his way and not in steps, and where he came to lie he is
+    /// pressed in.
+    #[test]
+    fn he_presses_deeper_where_he_comes_to_lie() {
+        for (name, t) in throws() {
+            let ([down, stops], all) = (t.times(), falls(&|s| t.at(s), t.times()[1] + 1.0));
+            let s = drawn(all.iter().map(|l| l.1), 0.0);
+            let trunk = |s: f32| {
+                let j = t.at(s);
+                [0, 1].map(|k| (j[7][k] + j[8][k] + j[11][k] + j[12][k]) * 0.25)
+            };
+            let ends = trunk(stops);
+            assert!(deep(&s, ends) > if name == "side" { 0.65 } else { 0.75 }, "{name}: {}", deep(&s, ends));
+            let way: Vec<f32> = (0..400).map(|i| trunk(down + (stops - down) * i as f32 / 400.0)).filter(|p| p[0] > trunk(down + 0.2)[0] && p[0] < ends[0] - 1.35).map(|p| deep(&s, p)).collect();
+            if way.is_empty() {
+                continue;
+            }
+            let mean = way.iter().sum::<f32>() / way.len() as f32;
+            assert!((0.33..0.53).contains(&mean) && way.iter().all(|v| (0.2..0.6).contains(v)) && way.windows(2).all(|w| (w[0] - w[1]).abs() < 0.08), "{name}: {mean} {way:?}");
+        }
+    }
+
+    /// Pictures of what one leaves who is thrown: all of it, and what there was of it while he still was half a metre up
+    /// (a quarter, where he began there).
+    #[test]
+    #[ignore = "writes pictures"]
+    fn bodies_in_the_snow_to_look_at() {
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        for (name, t) in throws() {
+            let all = falls(&|s| t.at(s), t.times()[1] + 1.0);
+            // So far above the ground is the lowest of him then.
+            let up = |s: f32| t.high + t.speed[1] * s - 4.905 * s * s;
+            let half = (0..1000).map(|i| i as f32 * 0.001).find(|&s| up(s + 0.001) < up(s) && up(s) < if t.high > 0.5 { 0.5 } else { 0.25 }).unwrap();
+            for (which, till) in [("", f32::MAX), ("_up", half)] {
+                let s = drawn(all.iter().filter(|l| l.0 <= till).map(|l| l.1), 0.0);
+                std::fs::write(format!("{dir}/{name}{which}.565"), s.fine.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                let (n, first) = (all.iter().filter(|l| l.0 <= till).count(), all.first().map_or(0.0, |l| l.0));
+                println!("{name}{which}: {n} lines till {till} s of {}, the first after {first} s; down after {} s, from {:?}", all.len(), t.times()[0], s.from);
+            }
+        }
+    }
+
+    /// The game's own time goes as slowly as its frames say, but never faster than ever, and as ever if they say nothing.
+    #[test]
+    fn bodies_fall_by_the_games_time() {
+        use super::super::super::there;
+        let base = 0x5100_0000;
+        let goes = |step: Option<f32>, fps: f64, dead: bool| {
+            let mut time = Time::default();
+            step.into_iter().for_each(|s| there(base + RVA_STEP, s));
+            let all: Vec<f64> = (0..100).map(|i| time.look(base, 5000 + i * 40, 700 + (i as f64 * 0.04 * fps) as usize, dead)).collect();
+            assert!(all.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.0401));
+            (all[99] - all[20]) / (79.0 * 0.04)
+        };
+        assert!((goes(None, 60.0, false) - 1.0).abs() < 1e-6 && (goes(Some(1.0 / 60.0), 0.0, false) - 1.0).abs() < 1e-6);
+        assert!([0.0, 3.0, f32::NAN].iter().all(|s| (goes(Some(*s), 60.0, false) - 1.0).abs() < 1e-6));
+        assert!([30.0f64, 60.0, 144.0].iter().all(|fps| (0.8..=1.0).contains(&goes(Some((1.0 / fps) as f32), *fps, false))));
+        assert!((goes(Some(1.0 / 60.0), 120.0, false) - 1.0).abs() < 1e-6);
+        for dead in [false, true] {
+            assert!((goes(Some(0.25 / 60.0), 60.0, dead) - 0.25).abs() < 0.01 && (goes(Some(0.1 / 30.0), 30.0, dead) - 0.1).abs() < 0.01);
+        }
+        assert!((goes(Some(1.0 / 60.0), 60.0, true) - 0.15).abs() < 0.01 && (goes(None, 60.0, true) - 0.15).abs() < 0.01);
     }
 
     /// A walker's shoes come one after the other, each where its foot stands and as long as that is, and point
@@ -841,7 +1212,7 @@ mod tests {
         let walks = |toes: Option<[f32; 2]>, long: f32| {
             let mut f = Feet::default();
             let feet = std::array::from_fn(|_| Foot { at: [f32::NAN; 3], print: None });
-            f.people.insert(entity, Person { state: None, skeleton: Some(skeleton), bones: [Some(0), Some(1), None, None, None, None], toes: toes.map_or([None; 2], |_| [Some(6), Some(7)]), animal: false, hips: 1.0, fall: None, n: 0, lay: None, touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [40.0, -7.0, 13.3], when: 1000, there: true });
+            f.people.insert(entity, Person { state: None, skeleton: Some(skeleton), bones: [Some(0), Some(1), None, None, None, None], toes: toes.map_or([None; 2], |_| [Some(6), Some(7)]), animal: false, hips: 1.0, fall: None, down: None, n: 0, more: None, body: Body::default(), touch: Touch::default(), rest: Rest::new(1000), way: 0.0, left: false, feet, place: [40.0, -7.0, 13.3], when: 1000, there: true });
             f.next_look_for = u64::MAX;
             let mut out = Vec::new();
             for i in 1..150 {
@@ -858,7 +1229,7 @@ mod tests {
                         there(all + (8 + 6 + foot) * 0x30 + 0x40, [at[0] - sin * long, at[1] + cos * long, at[2] - 0.05]);
                     }
                 }
-                out.extend(f.follow(0x5000_0000, [40.0, -7.0, 14.0], 1000 + i * LOOK, 0, |_| false, |_| false));
+                out.extend(f.follow(0x5000_0000, [40.0, -7.0, 14.0], 1000 + i * LOOK, 0, |_| false, |_| false, |_, _| None));
             }
             out
         };

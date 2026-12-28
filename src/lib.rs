@@ -4,6 +4,8 @@
 #![allow(non_snake_case)]
 #![cfg_attr(test, allow(dead_code))]
 
+mod art;
+mod device;
 mod hooks;
 mod inputs;
 mod lang;
@@ -11,10 +13,12 @@ mod loader;
 mod menu;
 mod names;
 mod pad;
+mod panel;
 mod place;
 mod rain;
 mod settings;
 mod sky;
+mod slow;
 mod snow;
 mod update;
 mod vh;
@@ -50,8 +54,6 @@ const LOOK: Duration = Duration::from_millis(50);
 const SOON: Duration = Duration::from_millis(5);
 /// After so long without a start the log says what is missing.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// From this version on (0.9.9) VISE draws the menu in a window of its own where it keeps out of the game's picture.
-const VISE_DRAWS: u64 = 9 << 32 | 9 << 16;
 
 /// This library itself.
 static MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -97,6 +99,7 @@ fn file_of(at: usize) -> Option<String> {
 
 fn start(api: &vh::Api) {
     if let Some(dir) = folder(api.module) {
+        keep_logs(&dir);
         if let Ok(file) = std::fs::File::create(dir.join(format!("{NAME}.log"))) {
             let _ = tracing_subscriber::fmt().with_writer(Mutex::new(file)).with_ansi(false).with_target(false).try_init();
             // Only this library's own: else a thread of it would end without a word.
@@ -142,6 +145,13 @@ fn start(api: &vh::Api) {
     ));
 }
 
+/// The logs of the last two starts stay beside the new one: what somebody reports is often from one of those.
+fn keep_logs(dir: &std::path::Path) {
+    for [to, from] in [["previous2.log", "previous.log"], ["previous.log", "log"]] {
+        let _ = std::fs::rename(dir.join(format!("{NAME}.{from}")), dir.join(format!("{NAME}.{to}")));
+    }
+}
+
 unsafe extern "C" fn script() {
     let turn = TURN.fetch_add(1, AcqRel) + 1;
     let Some(api) = vh::api() else { return };
@@ -153,10 +163,12 @@ unsafe extern "C" fn script() {
         if TURN.load(Acquire) == turn {
             menu::frame(api);
             snow::native::shed::frame(api);
+            snow::native::rubber::frame(api);
+            snow::native::roof::frame(api);
             snow::native::flakes::frame();
             snow::native::dry_him(api);
             if snow::native::pack::news() {
-                api.notify("Dynamic Weather & Seasons: restart the game once, and Darner draws all of the snow");
+                api.notify(&format!("Dynamic Weather & Seasons: the snow's shaders are ready. Restart the game once and {} draws all of the snow", snow::native::layer_name()));
             }
             update::frame(api);
         }
@@ -226,7 +238,9 @@ fn bring_settings(api: &vh::Api) {
     let layer = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
     let own = folder(MODULE.load(Acquire) as HMODULE);
     let Some(to) = folder(api.module) else { return };
-    let places = own.into_iter().chain(layer.into_iter().flat_map(|l| [l.join("mods"), l.join("plugins"), l]));
+    // The program can lie in a folder below the one with VISE.
+    let beside = [to.join("mods"), to.join("plugins")];
+    let places = own.into_iter().chain(layer.into_iter().flat_map(|l| [l.join("mods"), l.join("plugins"), l])).chain(beside);
     if let Some(from) = place::bring(&to, places, NAME) {
         let _ = BROUGHT.set(from);
     }
@@ -285,12 +299,12 @@ pub extern "C" fn ViceHookOnLoad() {
     }
 }
 
-/// For a ViceHook plugin it knows of, VISE draws on the game's picture and leaves frame generation off. A newer
-/// VISE draws the menu without that, and beside VISE a ViceHook of its own draws it, so it is not to find [`ViceHookOnLoad`].
+/// For a ViceHook plugin it knows of, VISE draws on the game's picture and leaves frame generation off. Beside VISE a
+/// ViceHook of its own draws the menu, so VISE is not to find [`ViceHookOnLoad`] then.
 fn unseen(module: HMODULE) {
     // SAFETY: a plain lookup.
     let beside = || unsafe { !GetModuleHandleW(w!("vise_core.dll")).is_null() };
-    if vh::api().is_some_and(|a| a.vise.map_or_else(beside, |v| v >= VISE_DRAWS)) {
+    if vh::api().is_some_and(|a| a.vise.is_none() && beside()) {
         // SAFETY: this library, which Windows has just loaded.
         unsafe { loader::hide_exports(module as usize) };
     }

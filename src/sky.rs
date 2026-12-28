@@ -810,6 +810,11 @@ pub(crate) fn install(w: &crate::hooks::Weather, base: usize) {
 pub(crate) mod tests {
     use super::*;
 
+    /// Every name a weather can have in the menu.
+    pub(crate) fn names() -> Vec<&'static str> {
+        NAMES.iter().map(|n| n.1).chain(SEEN_KINDS.iter().map(|k| k.1)).collect()
+    }
+
     /// What the preview gets from a table such as build 1.0.2.1 has: 17 base types, every
     /// type with a known name, the missions' last, and one of these without a name.
     pub(crate) fn types() -> Vec<(usize, String, Group)> {

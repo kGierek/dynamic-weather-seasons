@@ -1,17 +1,23 @@
 //! What people leave in the snow on a vehicle besides their footprints: a hand where they hold on to
 //! it as they climb or get over it, and all of those who sit or lie there, or fell on it.
 
+use super::soles::{HAND, RIGHT};
 use super::{HALF_THIN, Line, Whose, high, stay};
 
-/// A hand holds on while it hardly moves (m/s) and its body goes up or down, by so much since it began
-/// to (m); one that swings beside a walker stands still for a moment, too. Its next mark is so far
-/// from its last (m).
-const STILL: f32 = 0.3;
+/// A hand holds on while it stays this near to where it took hold (m), for so long at least (s), and its body goes up
+/// or down, by so much since then (m); one that swings beside a walker stands still for a moment, too. How fast it
+/// moves from one look to the next does not say it: it slides a little, and trembles by some cm as it is read while
+/// the game moves its body on. Its lower foot goes the same way, by half of that at least: who gets in or out has one
+/// on the ground. Its next mark is so far from its last (m).
+const HOLDS: f32 = 0.09;
+const HELD: f32 = 0.1;
 const CLIMBS: f32 = 0.12;
 const NEXT: f32 = 0.12;
-/// Its mark goes so far on from the wrist (m), and is half as wide as this.
-const HAND: f32 = 0.1;
+/// Its mark goes so far on from the wrist (m), to the tip of its longest finger, and is half as wide as this.
+const LONG: f32 = 0.19;
 const HALF_HAND: f32 = 0.05;
+/// Who moves less than this (m/s) is still.
+const STILL: f32 = 0.3;
 /// One whose hips are no more than this over his feet (m) does not stand on them.
 const SITS: f32 = 0.3;
 /// Half as wide as this are a trunk, a leg, and who sits there (m), and all is so far under its bones.
@@ -42,9 +48,9 @@ pub(super) struct Touch {
 
 #[derive(Default)]
 struct Hand {
-    at: Option<Place>,
-    /// How high the hips were when it began to hold on, and where and when it left its last mark.
-    since: Option<f32>,
+    /// Where it took hold, how high the hips and the lower foot were then, and for how long it has (s).
+    since: Option<(Place, [f32; 2], f32)>,
+    /// Where and when it left its last mark.
     left: Option<([f32; 2], u64)>,
 }
 
@@ -63,24 +69,33 @@ impl Touch {
             let (a, b) = (a?, b?);
             (0.02..0.3).contains(&took).then(|| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt() / took)
         };
+        let passed = Some(took).filter(|t| (0.0..0.3).contains(t));
         let line = |a: Place, b: Place, half: f32| Line { a: [a[0], a[1]], b: [b[0], b[1]], at: now, half, z: [high(a[2] - UNDER), high(b[2] - UNDER)], whose, pressed: false, pass: 0, tread: [0; 2] };
         let mut out = Vec::new();
         let hips = is(4);
         let body = speed(std::mem::replace(&mut self.hips, hips), hips);
+        let low = (0..2).filter_map(is).map(|f| f[2]).reduce(f32::min);
         for (i, hand) in self.hands.iter_mut().enumerate() {
-            let new = is(2 + i);
-            let own = speed(std::mem::replace(&mut hand.at, new), new);
-            let holds = there(2 + i).zip(hips).filter(|_| !fell && own.is_some_and(|v| v < STILL));
-            let Some((p, h)) = holds else {
+            let Some(((p, h), low)) = there(2 + i).zip(hips).zip(low).filter(|_| !fell) else {
                 hand.since = None;
                 continue;
             };
-            if (h[2] - *hand.since.get_or_insert(h[2])).abs() > CLIMBS && again(hand.left, p, NEXT, now, whose) {
+            let near = |o: Place| (0..3).map(|k| (p[k] - o[k]).powi(2)).sum::<f32>() < HOLDS * HOLDS;
+            let (from, were, held) = match hand.since.zip(passed).filter(|((from, ..), _)| near(*from)) {
+                Some(((from, were, held), passed)) => (from, were, held + passed),
+                None => (p, [h[2], low], 0.0),
+            };
+            hand.since = Some((from, were, held));
+            let [up, foot] = [h[2] - were[0], low - were[1]];
+            if held >= HELD && up.abs() > CLIMBS && foot * up.signum() > CLIMBS * 0.5 && again(hand.left, p, NEXT, now, whose) {
                 hand.left = Some(([p[0], p[1]], now));
-                // The palm is before the wrist, away from him.
-                let d = [p[0] - h[0], p[1] - h[1]];
-                let by = HAND / d[0].hypot(d[1]).max(HAND);
-                out.push(line(p, [p[0] + d[0] * by, p[1] + d[1] * by, p[2]], HALF_HAND));
+                // It points away from him, as the other one does: from his hips to where both are, and the way he
+                // leans, as his hips come over them while he gets up.
+                let other = is(3 - i).unwrap_or(p);
+                let d = [0, 1].map(|k| p[k] + other[k] - h[k] * 2.0 + is(5).map_or(0.0, |n| n[k] - h[k]));
+                let by = LONG / d[0].hypot(d[1]).max(0.01);
+                let own = line(p, [p[0] + d[0] * by, p[1] + d[1] * by, p[2]], HALF_HAND);
+                out.push(Line { tread: [HAND | if i == 1 { RIGHT } else { 0 }, 0], ..own });
             }
         }
         // One who fell lies as he is. Any other sits or lies if he does not move, nor stands there.
@@ -135,9 +150,68 @@ mod tests {
         let l = looks((0..20).map(climbs), false);
         assert_eq!(l.len(), 2, "{l:?}");
         assert!(l.iter().all(|l| l.half == HALF_HAND && (l.a[0] - 0.3).abs() < 1e-6 && l.b[0] > 0.35 && l.whose == Whose::Player));
+        assert_eq!([l[0].tread[0], l[1].tread[0]], [HAND, HAND | RIGHT]);
         // Beside the car, or while nothing else of him moves, they leave nothing.
         let beside = |i: usize| climbs(i).map(|p| p.map(|p| [p[0], p[1] + 2.0, p[2]]));
         assert!(looks((0..20).map(beside), false).is_empty() && looks((0..20).map(|_| climbs(3)), false).is_empty());
+    }
+
+    /// They still do if they slide a little and tremble, as they are read while the game moves him on: he climbs over
+    /// the hood and up on the roof, by a hold of 0.3 to 1 s each. One is a left hand and one a right one, and they
+    /// point away from him.
+    #[test]
+    fn hands_that_tremble_hold_on_too() {
+        for (secs, rise) in [(0.32, 1.1), (0.5, 0.7), (1.0, 0.35)] {
+            let climbs = |i: usize| {
+                let (t, now) = (i as f32 * 0.04, if i % 2 == 0 { 0.012 } else { -0.012 });
+                let hand = |y: f32, z: f32| [0.32 + t * 0.12 + now, y, z + now + t * 0.05];
+                // First on the hood, then higher up on the roof.
+                let (on, up) = if t < secs { (0.95, t * rise) } else { (1.45, secs * rise + (t - secs) * rise) };
+                let ahead = if t < secs { 0.0 } else { 1.3 };
+                let there = |p: Place| [p[0] + ahead, p[1], p[2]];
+                body([[-0.3 + ahead, 0.1, up], [-0.3 + ahead, -0.1, up]], [there(hand(0.3, on)), there(hand(-0.3, on))], [-0.2 + ahead, 0.0, 0.9 + up], [0.05 + ahead, 0.0, 1.4 + up])
+            };
+            let l = looks((0..(secs * 50.0) as usize).map(climbs), false);
+            assert!((4..=6).contains(&l.len()), "{secs} {l:?}");
+            for side in [0.3, -0.3] {
+                assert!(l.iter().filter(|l| (l.a[1] - side).abs() < 0.02).count() >= 2, "{side} {l:?}");
+            }
+            assert!(l.iter().all(|l| l.b[0] - l.a[0] > 0.18), "straight ahead of him");
+        }
+    }
+
+    /// Who jumps, ducks or runs beside it swings his arms through its box and leaves none.
+    #[test]
+    fn hands_that_only_pass_leave_none() {
+        for (speed, bob, swing) in [(0.0, 0.0, 0.0), (1.4, 0.025, 0.25), (3.2, 0.05, 0.35), (5.5, 0.06, 0.4)] {
+            for lag in 0..8 {
+                let jumps = |i: usize| {
+                    let t = i as f32 * 0.04;
+                    // Up and down again within 0.6 s, each second.
+                    let u = (t % 1.0).min(0.6);
+                    let up = if speed == 0.0 { 3.0 * u - 5.0 * u * u } else { bob * (t * 11.4).sin() };
+                    let arm = swing * (t * (4.0 + speed) + lag as f32 * 0.8).sin();
+                    let raised = if speed == 0.0 { 0.2 * (u * 5.0 + lag as f32 * 0.4).sin() } else { 0.0 };
+                    let at = t * speed - 0.5;
+                    body([[at, 1.2, 0.1 + up], [at, 1.2, 0.1 + up]], [[at + arm, 0.88, 0.85 + up + raised], [at - arm, 0.9, 0.85 + up - raised]], [at, 1.15, 0.95 + up], [at, 1.15, 1.5 + up])
+                };
+                assert!(looks((0..100).map(jumps), false).is_empty(), "{speed} {lag}");
+            }
+        }
+    }
+
+    /// Who gets out of it holds on to its door and to the edge of its roof while his hips go up, and as he gets in
+    /// while they go down: with a foot on the ground. That leaves none.
+    #[test]
+    fn who_gets_in_or_out_leaves_none() {
+        let gets_out = |t: f32| {
+            let to = |a: Place, b: Place, from: f32, till: f32| { let by = ((t - from) / (till - from)).clamp(0.0, 1.0); std::array::from_fn(|k| a[k] + (b[k] - a[k]) * by) };
+            let feet = [to([2.6, 0.5, 0.3], [2.3, 1.25, 0.08], 0.0, 0.3), to([2.6, 0.3, 0.3], [2.1, 1.3, 0.08], 0.6, 0.9)];
+            let hands = [[1.75, 0.85, 1.35], to([2.4, 0.35, 0.95], [2.3, 0.8, 1.0], 0.5, 0.8)];
+            body(feet, hands, to([2.0, 0.4, 0.5], [2.1, 1.25, 0.95], 0.2, 0.9), to([1.9, 0.4, 1.1], [2.1, 1.25, 1.5], 0.2, 0.9))
+        };
+        assert!(looks((0..30).map(|i| gets_out(i as f32 * 0.04)), false).is_empty(), "out");
+        assert!(looks((0..30).map(|i| gets_out(1.16 - i as f32 * 0.04)), false).is_empty(), "in");
     }
 
     /// An arm that swings over the hood as he walks by does not.

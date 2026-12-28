@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::vh::Api;
-use crate::{lang, settings};
+use crate::{inputs, lang, settings};
 
 const OWN: &str = env!("CARGO_PKG_VERSION");
 const NEWS: &str = "{} is out, yours is {}";
@@ -16,6 +16,14 @@ const NEWS: &str = "{} is out, yours is {}";
 const AFTER: Duration = Duration::from_secs(8);
 const FOR: Duration = Duration::from_millis(6500);
 const GOES: Duration = Duration::from_millis(400);
+/// The message of the first start, what opens the menu: the same for it. It has the same line, so the other one
+/// waits until it is gone.
+const HELLO: &str = "Dynamic Weather & Seasons: press {} to open the menu";
+const HELLO_OR: &str = "Dynamic Weather & Seasons: press {} or {} to open the menu";
+#[cfg(test)]
+pub(crate) const HELLOS: [&str; 2] = [HELLO, HELLO_OR];
+const HELLO_AFTER: Duration = Duration::from_secs(4);
+const HELLO_FOR: Duration = Duration::from_secs(9);
 const PLAYER: u64 = 0x6471_F11F_F69D_8A77;
 /// Its line, from the lowest up: 0 is Fire Rate Fix, 1 is Enhanced Triggers.
 const LINE: f32 = 2.0;
@@ -33,6 +41,7 @@ static PLAYS: OnceLock<Instant> = OnceLock::new();
 static TOLD: AtomicBool = AtomicBool::new(false);
 /// Since when it is told, and how wide it is.
 static SINCE: OnceLock<(Instant, f32)> = OnceLock::new();
+static HELLO_SINCE: OnceLock<(Instant, f32)> = OnceLock::new();
 
 /// The newer version there is, once that is known, in words.
 pub(crate) fn news() -> Option<String> {
@@ -58,31 +67,77 @@ pub(crate) fn start() {
 /// From the script, each frame: says it once, where it can be seen. Not by ViceHook's own message, whose time
 /// cannot be chosen.
 pub(crate) fn frame(api: &Api) {
-    if TOLD.load(Relaxed) {
+    if TOLD.load(Relaxed) && (HELLO_OVER.load(Relaxed) || !settings::first_start()) {
         return;
     }
     if PLAYS.get().is_none() && (!api.has_native(PLAYER) || api.find(PLAYER).is_some()) {
         let _ = PLAYS.set(Instant::now());
     }
-    let Some(to) = NEWER.get() else { return };
+    if hello(api) {
+        return;
+    }
+    let Some(to) = NEWER.get().filter(|_| !TOLD.load(Relaxed)) else { return };
     let text = format!("Dynamic Weather & Seasons {to} is out. You have {OWN}.");
     if SINCE.get().is_none() {
         if PLAYS.get().is_none_or(|t| t.elapsed() < AFTER) || !api.in_view() {
             return;
         }
-        let long = api.text_width(&text, TEXT[2]).unwrap_or_else(|| lang::width(&text) * TEXT[2] * 9.0 / 16.0);
-        let _ = SINCE.set((Instant::now(), WIDE.max(TEXT[0] - LEFT + long + ROOM)));
+        let _ = SINCE.set((Instant::now(), wide_for(api, &text)));
         tracing::info!("update: told");
     }
     let Some(&(since, wide)) = SINCE.get() else { return };
-    if !draw(api, &text, wide, since.elapsed()) {
+    if !draw(api, &text, wide, since.elapsed(), FOR) {
         TOLD.store(true, Relaxed);
     }
 }
 
-/// The message as it is so long after it came; false once it is gone.
-fn draw(api: &Api, text: &str, wide: f32, since: Duration) -> bool {
-    let left = FOR.saturating_sub(since);
+/// Said for as long as it is to be, at this start.
+static HELLO_OVER: AtomicBool = AtomicBool::new(false);
+
+/// What the first start says: nothing where neither a key nor a pad opens the menu.
+fn hello_text() -> Option<String> {
+    let ((key, code), (pad, combo)) = (inputs::key(), inputs::pad());
+    match (code != 0, combo != (0, 0)) {
+        (true, true) => Some(lang::fill(HELLO_OR, &[&key, &pad])),
+        (true, false) => Some(lang::fill(HELLO, &[&key])),
+        (false, true) => Some(lang::fill(HELLO, &[&pad])),
+        (false, false) => None,
+    }
+}
+
+/// Once at each start until the menu was opened: tells what opens it. Whether that is still to come or
+/// there now.
+fn hello(api: &Api) -> bool {
+    if HELLO_OVER.load(Relaxed) || !settings::first_start() {
+        return false;
+    }
+    let Some(text) = hello_text() else {
+        HELLO_OVER.store(true, Relaxed);
+        return false;
+    };
+    if HELLO_SINCE.get().is_none() {
+        if PLAYS.get().is_none_or(|t| t.elapsed() < HELLO_AFTER) || !api.in_view() {
+            return true;
+        }
+        let _ = HELLO_SINCE.set((Instant::now(), wide_for(api, &text)));
+        tracing::info!("first start: told what opens the menu");
+    }
+    let there = HELLO_SINCE.get().is_some_and(|&(since, wide)| draw(api, &text, wide, since.elapsed(), HELLO_FOR));
+    if !there {
+        HELLO_OVER.store(true, Relaxed);
+    }
+    there
+}
+
+/// How wide the message with this text is.
+fn wide_for(api: &Api, text: &str) -> f32 {
+    let long = api.text_width(text, TEXT[2]).unwrap_or_else(|| lang::width(text) * TEXT[2] * 9.0 / 16.0);
+    WIDE.max(TEXT[0] - LEFT + long + ROOM)
+}
+
+/// The message as it is so long after it came, there for `whole`; false once it is gone.
+fn draw(api: &Api, text: &str, wide: f32, since: Duration, whole: Duration) -> bool {
+    let left = whole.saturating_sub(since);
     if left.is_zero() {
         return false;
     }
@@ -224,7 +279,7 @@ mod tests {
     fn it_is_drawn_as_long_as_it_should() {
         let at = |ms: u64| {
             crate::vh::fake::DRAWN.lock().unwrap().clear();
-            let there = draw(&crate::vh::fake::api(), "0.9.1 is out", WIDE, Duration::from_millis(ms));
+            let there = draw(&crate::vh::fake::api(), "0.9.1 is out", WIDE, Duration::from_millis(ms), FOR);
             let drawn = std::mem::take(&mut *crate::vh::fake::DRAWN.lock().unwrap());
             assert_eq!(drawn.len(), if there { 3 } else { 0 });
             drawn
@@ -239,6 +294,26 @@ mod tests {
         let half = at(6300);
         assert!(half[0].ends_with("0e111874") && half[2].contains("f2f2f77f"), "{half:?}");
         assert!(at(6500).is_empty() && at(60_000).is_empty());
+    }
+
+    /// Only on the first start, and gone as soon as the menu was opened.
+    #[test]
+    fn the_first_start_tells_what_opens_the_menu() {
+        let _one = settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        settings::reset();
+        let api = crate::vh::fake::api();
+        settings::not_first();
+        assert!(!hello(&api));
+        settings::tests::first();
+        assert!(hello(&api) && settings::first_start(), "waits for the player");
+        settings::not_first();
+        assert!(!hello(&api));
+        assert_eq!(hello_text().unwrap(), "Dynamic Weather & Seasons: press F12 or R1 + Right to open the menu");
+        inputs::set_pad("off");
+        assert_eq!(hello_text().unwrap(), "Dynamic Weather & Seasons: press F12 to open the menu");
+        inputs::set_key("off");
+        assert_eq!(hello_text(), None);
+        settings::reset();
     }
 
     #[test]

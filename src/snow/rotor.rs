@@ -86,6 +86,8 @@ const ALL: f32 = 1.0;
 /// each 0x10), and in a row what it is over water.
 const RVA_ROWS: usize = 0x9E2_D9A0;
 const WATER: usize = 0x1C;
+/// Before that, as in the maker's games before this one, what it is over any ground, over sand and over earth.
+const GROUNDS: usize = 0x10;
 
 /// Snow as it is to be, and how bright. What the game makes of a number only a picture shows: there the
 /// dust's red is two thirds of the snow's. So the dust gets brighter by no less than that takes, and by no
@@ -99,6 +101,8 @@ const MOST: f32 = 14.0;
 /// but they are far smaller than the largest of what flies.
 const NEARLY: f32 = 0.97;
 const SMALL: f32 = 0.25;
+/// A part of ours with no more red than so many times its blue is white enough as it is.
+const NEUTRAL: f32 = 1.05;
 /// A smaller difference than this is not worth it.
 const LITTLE: f32 = 0.05;
 
@@ -124,7 +128,7 @@ fn ptr(at: usize) -> Option<usize> {
 }
 
 /// Whether the game's code is the one all this was read from.
-fn known(base: usize) -> bool {
+pub(super) fn known(base: usize) -> bool {
     let same = |&(at, many, is): &(usize, usize, u64)| {
         let mut code = vec![0u8; many];
         rd_all(base + at, &mut code) && fnv1a(&code) == is
@@ -189,6 +193,11 @@ fn value(keys: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
 /// What a value of an emitter's is instead as something drives the effect: how low the helicopter is, how
 /// fast it goes. `name`: that of the value.
 fn driven(event: usize, name: u32) -> Vec<Keys> {
+    driven_at(event, name).into_iter().filter_map(keys).collect()
+}
+
+/// Where those are.
+fn driven_at(event: usize, name: u32) -> Vec<usize> {
     let all = || {
         let list = ptr(event + DRIVEN)?;
         let many = rd::<u32>(list + 0x28).filter(|n| (1..=4096).contains(n))?;
@@ -197,7 +206,7 @@ fn driven(event: usize, name: u32) -> Vec<Keys> {
             if rd::<u32>(at)? == name {
                 let of = ptr(at + 8)?;
                 let (first, many) = (ptr(of)?, usize::from(rd::<u16>(of + 8)?).min(8));
-                return Some((0..many).filter_map(|i| keys(first + i * 0x30)).collect());
+                return Some((0..many).map(|i| first + i * 0x30).collect());
             }
             at = ptr(at + 0x10)?;
         }
@@ -247,21 +256,32 @@ struct Emitter {
     thick: f32,
 }
 
+/// The part of this kind of an emitter's particles.
+fn part(base: usize, event: usize, kind: usize) -> Option<usize> {
+    let rule = ptr(event + PARTICLES)?;
+    let (bits, list) = (rd::<u32>(rule + PARTS)?, ptr(rule + PARTS + 8)?);
+    (0..bits.count_ones() as usize).filter_map(|i| ptr(list + i * 8)).find(|p| rd::<usize>(*p) == Some(base + kind))
+}
+
+/// All the colours a part picks from, and what they are as something drives the effect.
+fn colours(event: usize, part: usize) -> Option<Vec<Keys>> {
+    let mut all = Vec::new();
+    for v in (1..=rd::<i32>(part + MANY)?.clamp(1, 5) as usize).map(|i| part + VALUES + i * VALUE) {
+        all.extend(keys(v + 8));
+        all.extend(rd::<u32>(v + NAMED).map_or(Vec::new(), |name| driven(event, name)));
+    }
+    Some(all)
+}
+
 impl Emitter {
     /// `own`: the colour of all of the effect.
     fn of(base: usize, event: usize, own: [f32; 3]) -> Option<Emitter> {
         if rd::<u32>(event + NO_EMITTER)? != 0 {
             return None;
         }
-        let rule = ptr(event + PARTICLES)?;
-        let (bits, list) = (rd::<u32>(rule + PARTS)?, ptr(rule + PARTS + 8)?);
-        let by = |kind: usize| (0..bits.count_ones() as usize).filter_map(|i| ptr(list + i * 8)).find(|p| rd::<usize>(*p) == Some(base + kind));
+        let by = |kind: usize| part(base, event, kind);
         let part = by(COLOUR)?;
-        let mut all = Vec::new();
-        for v in (1..=rd::<i32>(part + MANY)?.clamp(1, 5) as usize).map(|i| part + VALUES + i * VALUE) {
-            all.extend(keys(v + 8));
-            all.extend(rd::<u32>(v + 0x28).map_or(Vec::new(), |name| driven(event, name)));
-        }
+        let all = colours(event, part)?;
         let (colour, thick) = on_the_whole(&all);
         let ends = rd::<[[u8; 4]; 2]>(event + BETWEEN)?;
         let between = std::array::from_fn(|i| (f32::from(ends[0][i]) + f32::from(ends[1][i])) / 510.0);
@@ -322,10 +342,16 @@ fn over_water(base: usize, name: u32) -> bool {
     all() == Some(true)
 }
 
+/// What the first of the helicopters whirls up over such a ground: 0 any, 1 sand, 2 earth.
+pub(super) fn whirled(base: usize, ground: usize) -> Option<u32> {
+    let row = ptr(ptr(base + RVA_ROWS)? + 8).filter(|_| rd::<u16>(base + RVA_ROWS + 8).is_some_and(|n| n > 0))?;
+    rd::<u32>(row + GROUNDS + ground * 4).filter(|name| ground * 4 + GROUNDS < WATER && *name != 0)
+}
+
 /// An effect's rule: the colour that makes snow of its dust, and the parts that are to go by it, each with
 /// how much it does in the game. No parts: nothing to do.
 #[derive(Default)]
-struct Rule {
+pub(super) struct Rule {
     tint: [f32; 3],
     parts: Vec<(usize, f32)>,
 }
@@ -335,6 +361,220 @@ impl Rule {
         let (all, water) = (emitters(base, rule), over_water(base, name));
         let dust = all.as_deref().filter(|_| !water).and_then(dust);
         dust.map_or_else(Rule::default, |(of, parts)| Rule { tint: makes_snow(of), parts: parts.iter().map(|e| (e.part, e.share)).collect() })
+    }
+}
+
+/// The same for an effect of ours ([`super::shed`]). None of it is leaves or stones, so all that is brown goes by the
+/// colour, the small parts too. One effect has one colour for all its parts: it is the one the brownest needs, and the
+/// others go by it only as much as makes them neutral. For each part: where it is, how much it did, how much it does.
+#[derive(Default)]
+pub(super) struct Ours {
+    tint: [f32; 3],
+    parts: Vec<(usize, f32, f32)>,
+}
+
+impl Ours {
+    /// Before anything of the effect is put in.
+    pub(super) fn of(base: usize, effect: usize) -> Ours {
+        let all = rule_of(effect).filter(|_| known(base)).and_then(|(at, _)| emitters(base, at));
+        all.map_or_else(Ours::default, |all| Ours::made(&all))
+    }
+
+    fn made(all: &[Emitter]) -> Ours {
+        let brown = |e: &&Emitter| {
+            let [r, g, b] = e.colour;
+            e.thick > 0.0 && (1e-3..1e3).contains(&r) && r >= g * NEARLY && g >= b * NEARLY && r > b * NEUTRAL
+        };
+        let Some(of) = all.iter().filter(brown).map(|e| e.colour).max_by(|a, b| (a[0] / a[2]).total_cmp(&(b[0] / b[2]))) else { return Ours::default() };
+        let tint = makes_snow(of);
+        let parts = all.iter().filter(brown).map(|e| {
+            let shares = (0..=20).map(|i| i as f32 / 20.0);
+            let best = shares.min_by(|a, b| off(shared(e.colour, tint, *a)).total_cmp(&off(shared(e.colour, tint, *b))));
+            (e.part, e.share, best.unwrap_or(ALL))
+        });
+        Ours { tint, parts: parts.collect() }
+    }
+
+    /// Makes such a one as white as snow. How many parts of it go by that.
+    pub(super) fn whiten(&self, base: usize, effect: usize) -> usize {
+        if !self.parts.is_empty() && rd::<[f32; 3]>(effect + TINT) != Some(self.tint) {
+            wr(effect + TINT, self.tint);
+        }
+        let other = |part: usize, to: f32| rd::<usize>(part) == Some(base + COLOUR) && rd::<f32>(part + SHARE).is_some_and(|v| v != to);
+        self.parts.iter().filter(|p| other(p.0, p.2)).for_each(|p| _ = wr(p.0 + SHARE, p.2));
+        self.parts.len()
+    }
+
+    /// The parts are as the game has them again, where they still are as we put them.
+    pub(super) fn back(&self, base: usize) {
+        let ours = |part: usize, to: f32| rd::<usize>(part) == Some(base + COLOUR) && rd::<f32>(part + SHARE) == Some(to);
+        self.parts.iter().filter(|p| p.1 != p.2 && ours(p.0, p.2)).for_each(|p| _ = wr(p.0 + SHARE, p.1));
+    }
+}
+
+/// A colour that goes by the effect's so much.
+fn shared(c: [f32; 3], tint: [f32; 3], share: f32) -> [f32; 3] {
+    std::array::from_fn(|i| c[i] * (1.0 + (tint[i] - 1.0) * share))
+}
+
+/// What an effect's emitters are like, for the log: how large their particles are (m), what colour, how thick.
+pub(super) fn like(base: usize, rule: usize) -> String {
+    let of = |e: &Emitter| format!("{:.2} m {:.2} {:.2} {:.2} x{:.2}", e.size, e.colour[0], e.colour[1], e.colour[2], e.thick);
+    let all = known(base).then(|| emitters(base, rule)).flatten().unwrap_or_default();
+    format!(" ({})", all.iter().map(of).collect::<Vec<_>>().join(", "))
+}
+
+/// The emitters among what a rule is made of.
+fn events(rule: usize) -> Vec<usize> {
+    let all = || {
+        let (events, many) = (ptr(rule + EVENTS)?, usize::from(rd::<u16>(rule + EVENTS + 8)?).min(64));
+        Some((0..many).filter_map(|i| ptr(events + i * 8)).filter(|e| rd::<u32>(e + NO_EMITTER) == Some(0)).collect())
+    };
+    all().unwrap_or_default()
+}
+
+/// How many times as quick as it is made all goes on with an emitter, from its first particle to the end of its last:
+/// something between two numbers. In the maker's games before this one they stand here, right after the rule of its
+/// particles. So they are only changed where they can be that.
+const PACE: usize = 0x60;
+const PACES: std::ops::RangeInclusive<f32> = 0.05..=20.0;
+
+/// Where those of an emitter of ours are, what the game has there, and what is there now.
+#[derive(Debug, PartialEq)]
+pub(super) struct Pace(usize, [f32; 2], [f32; 2]);
+
+/// Makes an effect so many times as quick, for all that start from then on: so what it is made of is gone the sooner, and
+/// more of it comes.
+fn paces(rule: usize, name: u32, quick: f32) -> Vec<Pace> {
+    if quick == 1.0 || rd::<u32>(rule + RULE_NAME) != Some(name) {
+        return Vec::new();
+    }
+    let of = |e: usize| rd::<[f32; 2]>(e + PACE).filter(|[a, b]| PACES.contains(a) && PACES.contains(b) && a <= b).map(|is| Pace(e + PACE, is, is.map(|v| v * quick)));
+    events(rule).into_iter().filter_map(of).filter(|p| wr(p.0, p.2)).collect()
+}
+
+impl Pace {
+    /// As the game has it, where it still is as we put it.
+    pub(super) fn back(&self) {
+        if rd::<[f32; 2]>(self.0) == Some(self.2) {
+            wr(self.0, self.1);
+        }
+    }
+}
+
+/// The rule of an emitter, right before that of its particles. Its values follow one another ([`VALUE`]), each with its name:
+/// joaat of "ptxEmitterRule:m_spawnRateOverTimeKFP" and so on. By those they are found, so far in at most: the first two are
+/// how many particles come in a second and on a metre, and then how long they live (s); each something between two numbers.
+const EMITTER: usize = 0x50;
+const NAMED: usize = 0x28;
+const FAR_IN: usize = 0x400;
+const EMITS: [u32; 10] =
+    [0x61C5_0318, 0xE00E_5025, 0x9FC4_652B, 0x6085_5078, 0xC9FE_6ABB, 0x4AF0_FFA1, 0xA83B_53F0, 0xDD18_B4F2, 0xE511_BC23, 0xD2DF_1FA0];
+const CALLED: [&str; 10] =
+    ["a second", "a metre", "life", "playback", "speed", "size", "acceleration", "dampening", "matrix weight", "inherited velocity"];
+const PER_SECOND: usize = 0;
+const PER_METRE: usize = 1;
+const LIFE: usize = 2;
+
+/// What an emitter's own values are now (none of them if it is not made as it is known here), where the keys of each are, and
+/// what the thickness of its particles is over their life.
+struct Emits {
+    values: [Vec<Keys>; 10],
+    at: [Vec<usize>; 10],
+    thick: Vec<f32>,
+}
+
+/// Something between the first two numbers; with no second one it is the first.
+fn middle(v: [f32; 4]) -> f32 {
+    if v[1] > 0.0 { (v[0] + v[1]) * 0.5 } else { v[0] }
+}
+
+impl Emits {
+    fn of(base: usize, event: usize) -> Option<Emits> {
+        let rule = ptr(event + EMITTER)?;
+        let first = (0..FAR_IN).step_by(8).map(|i| rule + i).find(|at| rd::<u32>(at + NAMED) == Some(EMITS[0]))?;
+        if (0..EMITS.len()).any(|i| rd::<u32>(first + i * VALUE + NAMED) != Some(EMITS[i])) {
+            return None;
+        }
+        let at: [Vec<usize>; 10] = std::array::from_fn(|i| std::iter::once(first + i * VALUE + 8).chain(driven_at(event, EMITS[i])).collect());
+        let seen = part(base, event, COLOUR).and_then(|p| colours(event, p)).unwrap_or_default();
+        let thick = (0..=32).map(|i| seen.iter().map(|k| value(k, i as f32 / 32.0)[3]).filter(|v| v.is_finite()).sum::<f32>()).collect();
+        Some(Emits { values: at.each_ref().map(|all| all.iter().filter_map(|a| keys(*a)).collect()), at, thick })
+    }
+
+    /// The most of a value that it ever is, on the whole.
+    fn most(&self, i: usize) -> f32 {
+        self.values[i].iter().flatten().map(|k| middle(k.1)).filter(|v| v.is_finite()).fold(0.0, f32::max)
+    }
+
+    /// Makes a value so many times as large, where the rule has keys of its own for it: the one number without keys is the same
+    /// for all rules that have none. What was changed.
+    fn times(&self, i: usize, by: f32) -> Vec<Pace> {
+        let of = |at: usize| Some((ptr(at)?, usize::from(rd::<u16>(at + 8)?))).filter(|k| (1..=64).contains(&k.1));
+        let keys = self.at[i].iter().filter_map(|a| of(*a)).flat_map(|(from, many)| (0..many).map(move |k| from + k * 0x20 + 0x10));
+        let is = |at: usize| rd::<[f32; 2]>(at).filter(|v| v.iter().all(|v| (0.0..1.0e4).contains(v)) && v[0] > 0.0).map(|v| Pace(at, v, v.map(|v| v * by)));
+        if (by - 1.0).abs() < 0.02 { Vec::new() } else { keys.filter_map(is).filter(|p| wr(p.0, p.2)).collect() }
+    }
+}
+
+/// How the particles of an effect come and go: how long they live (s), how many come in a second from one that goes straight on
+/// at [`USUAL_SPEED`], how many of those come for each metre of its way, after what part of their life a third of their
+/// thickness is there, and whether the first is so for sure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Flow {
+    pub life: f32,
+    pub rate: f32,
+    pub metre: f32,
+    pub seen: f32,
+    pub sure: bool,
+}
+pub(super) const USUAL_SPEED: f32 = 15.0;
+/// Estimates for the dust the band is of, for a rule that cannot be read.
+pub(super) const MEASURED: Flow = Flow { life: 1.0, rate: 45.0, metre: 3.0, seen: 0.17, sure: false };
+
+/// Makes the particles of an effect live so long, and so many of them come, for all that come from then on. How they come
+/// and go now, what was changed, and for the log what the rule says. Of a rule with no such keys it is all made quicker
+/// ([`paces`]), if that can be.
+pub(super) fn flows(base: usize, rule: usize, name: u32, (life, rate): (f32, f32)) -> (Flow, Vec<Pace>, String) {
+    let quicker = |said: String| {
+        let by = MEASURED.life / life;
+        let done = if known(base) { paces(rule, name, by) } else { Vec::new() };
+        let flow = if done.is_empty() { MEASURED } else { Flow { life, rate: MEASURED.rate * by, metre: MEASURED.metre * by, ..MEASURED } };
+        (flow, done, said)
+    };
+    let is = known(base) && rd::<u32>(rule + RULE_NAME) == Some(name);
+    let all: Vec<Emits> = if is { events(rule).into_iter().filter_map(|e| Emits::of(base, e)).collect() } else { Vec::new() };
+    if all.is_empty() {
+        return quicker("its rule cannot be read".to_owned());
+    }
+    let said = all.iter().map(Emits::says).collect::<Vec<_>>().join("; ");
+    // Of several emitters the one with most particles counts.
+    let comes = |e: &Emits| e.most(PER_SECOND) + e.most(PER_METRE) * USUAL_SPEED;
+    let Some(e) = all.iter().max_by(|a, b| comes(a).total_cmp(&comes(b))) else { return quicker(said) };
+    let (had, came) = (e.most(LIFE), comes(e));
+    if !(0.02..60.0).contains(&had) || !(0.1..1.0e4).contains(&came) {
+        return quicker(said);
+    }
+    let shorter: Vec<Pace> = all.iter().flat_map(|e| e.times(LIFE, (life / had).min(1.0))).collect();
+    if shorter.is_empty() && had > life * 1.5 {
+        return quicker(said);
+    }
+    let by = (rate / came).clamp(0.2, 3.0);
+    let more: Vec<Pace> = [PER_SECOND, PER_METRE].iter().flat_map(|i| e.times(*i, by)).collect();
+    let most = e.thick.iter().copied().fold(0.0, f32::max);
+    let seen = e.thick.iter().position(|v| most > 0.0 && *v >= most / 3.0).map_or(MEASURED.seen, |i| i as f32 / 32.0);
+    let by = if more.is_empty() { 1.0 } else { by };
+    let flow = Flow { life: if shorter.is_empty() { had } else { had.min(life) }, rate: came * by, metre: e.most(PER_METRE) * by, seen: seen.min(0.5), sure: true };
+    (flow, shorter.into_iter().chain(more).collect(), said)
+}
+
+impl Emits {
+    /// For the log: the first two numbers of each value at each of its keys, and what it is instead if something drives it.
+    fn says(&self) -> String {
+        let one = |k: &Keys| k.iter().map(|(t, v)| format!("{t:.2}: {:.2} {:.2}", v[0], v[1])).collect::<Vec<_>>().join(", ");
+        let all = self.values.iter().zip(CALLED).map(|(v, name)| format!("{name} ({})", v.iter().map(one).collect::<Vec<_>>().join(" | ")));
+        let thick: Vec<String> = self.thick.iter().step_by(4).map(|v| format!("{v:.2}")).collect();
+        format!("{}, thick over its life {}", all.collect::<Vec<_>>().join(", "), thick.join(" "))
     }
 }
 
@@ -737,6 +977,24 @@ mod tests {
     }
 
     /// An effect has one colour for all of it: it is for the brown, not for the grey smoke with it.
+    /// What the game has for wheels in snow is mostly as brown as road dust: all of that becomes white.
+    #[test]
+    fn the_brown_parts_of_what_wheels_throw_up_get_white() {
+        let one = |(i, (size, colour, thick)): (usize, (f32, [f32; 3], f32))| Emitter { part: i, share: 0.0, size, colour, thick };
+        for all in [
+            vec![(0.06, [0.91, 0.98, 1.0], 0.74), (3.45, [0.90, 0.86, 0.80], 0.46), (0.51, [0.77, 0.68, 0.57], 0.56), (2.60, [0.89, 0.85, 0.81], 0.67), (0.95, [0.82, 0.74, 0.64], 0.90), (1.60, [0.83, 0.75, 0.65], 0.71)],
+            vec![(1.45, [0.94, 0.92, 0.88], 0.38), (0.95, [0.83, 0.75, 0.64], 0.77), (0.61, [0.86, 0.79, 0.73], 0.23), (0.61, [0.94, 0.90, 0.87], 0.12)],
+        ] {
+            let all: Vec<Emitter> = all.into_iter().enumerate().map(one).collect();
+            let ours = Ours::made(&all);
+            for e in &all {
+                let is = ours.parts.iter().find(|p| p.0 == e.part).map_or(e.colour, |p| shared(e.colour, ours.tint, p.2));
+                println!("{:.2} m {:.2?} -> {:.2?}", e.size, e.colour, is);
+                assert!(is[0] <= is[2] * 1.08 && is[2] <= is[0] * 1.15, "{:?} {is:?}", e.colour);
+            }
+        }
+    }
+
     #[test]
     fn of_several_the_brown_one_is_made_white() {
         let one = |part: usize, colour: [f32; 3], size: f32, thick: f32| Emitter { part, share: 0.0, size, colour, thick };
@@ -748,6 +1006,69 @@ mod tests {
         // Grey dust alone, as over a road, gets white, too.
         assert_eq!(dust(&[one(1, [0.5, 0.49, 0.48], 4.0, 0.3)]).unwrap().1.len(), 1);
         assert!(dust(&[one(1, [0.5, 0.49, 0.48], 4.0, 0.0)]).is_none() && dust(&[]).is_none());
+    }
+
+    /// An effect of ours is made white by the same means, and given back the same way.
+    #[test]
+    fn dust_of_ours_is_white_too() {
+        let g = Game::new();
+        let (rule, parts) = g.rule(0xABCD, [1.0; 4], &[its(BROWN, 3.0), its([0.3, 0.4, 0.1], 0.15)]);
+        let effect = g.effect([3, BY_SCRIPT, 100], rule, 1, [1.0; 3]).1;
+        super::super::mem::WRITES.set(true);
+        let is = Ours::made(&emitters(BASE, rule).unwrap());
+        assert_eq!((is.whiten(BASE, effect), rd::<[f32; 3]>(effect + TINT), rd::<f32>(parts[0] + SHARE)), (1, Some(is.tint), Some(ALL)));
+        assert!(near(times(BROWN, is.tint), WHITE.map(|v| v * BRIGHT)) && rd::<f32>(parts[1] + SHARE) == Some(0.0));
+        is.back(BASE);
+        assert_eq!(rd::<f32>(parts[0] + SHARE), Some(0.0));
+        // With other code than the one known nothing is made of it.
+        assert_eq!(Ours::of(BASE, effect).whiten(BASE, effect), 0);
+        assert_eq!(like(BASE, rule), " ()");
+        // Quicker, and as before again: only what can be a pace.
+        there(rd::<usize>(rd::<usize>(rule + EVENTS).unwrap() + 8).unwrap() + PACE, [1.0f32, 1.5]);
+        there(rd::<usize>(rd::<usize>(rule + EVENTS).unwrap() + 16).unwrap() + PACE, [0.0f32, 3.0e9]);
+        let paces = |quick: f32| super::paces(rule, 0xABCD, quick);
+        assert!(paces(1.0).is_empty() && super::paces(rule, 0xABCE, 3.0).is_empty());
+        let is = paces(3.0);
+        assert_eq!((is.len(), rd::<[f32; 2]>(is[0].0)), (1, Some([3.0, 4.5])));
+        is.iter().for_each(Pace::back);
+        assert_eq!(rd::<[f32; 2]>(is[0].0), Some([1.0, 1.5]));
+    }
+
+    /// Of an effect of ours the particles live shorter and more of them come, only by keys the rule has for itself, and all is
+    /// as before afterwards.
+    #[test]
+    fn particles_live_as_long_as_they_are_to() {
+        let g = Game::new();
+        let (rule, _) = g.rule(0xABCD, [1.0; 4], &[its(BROWN, 0.6)]);
+        let event = rd::<usize>(rd::<usize>(rule + EVENTS).unwrap() + 8).unwrap();
+        let emitter = g.room();
+        there(event + EMITTER, emitter);
+        there(event + PACE, [1.0f32, 1.0]);
+        super::super::mem::WRITES.set(true);
+        let flows = |base: usize| super::flows(base, rule, 0xABCD, (0.25, 70.0));
+        // With other code, or with none of the names, the estimates count.
+        assert_eq!((flows(BASE).0, flows(BASE).1.len()), (MEASURED, 0));
+        assert!(Emits::of(BASE, event).is_none());
+        let first = emitter + 0x60;
+        for (i, name) in EMITS.iter().enumerate() {
+            there(first + i * VALUE + NAMED, *name);
+            g.keys(first + i * VALUE + 8, &[(0.0, [1.0, 1.0, 0.0, 0.0])]);
+        }
+        g.keys(first + 8, &[(0.0, [30.0, 40.0, 0.0, 0.0]), (1.0, [10.0, 20.0, 0.0, 0.0])]);
+        g.keys(first + VALUE + 8, &[(0.0, [0.0; 4])]);
+        let e = Emits::of(BASE, event).unwrap();
+        assert_eq!([PER_SECOND, PER_METRE, LIFE].map(|i| e.most(i)), [35.0, 0.0, 1.0]);
+        // The one life there is without keys is everybody's.
+        assert!(e.times(LIFE, 0.25).is_empty());
+        g.keys(first + LIFE * VALUE + 8, &[(0.0, [0.8, 1.2, 0.0, 0.0]), (1.0, [0.8, 1.2, 0.0, 0.0])]);
+        let e = Emits::of(BASE, event).unwrap();
+        let done: Vec<Pace> = e.times(LIFE, 0.25).into_iter().chain(e.times(PER_SECOND, 2.0)).collect();
+        let e = Emits::of(BASE, event).unwrap();
+        assert_eq!((done.len(), e.most(LIFE), e.most(PER_SECOND)), (4, 0.25, 70.0));
+        done.iter().for_each(Pace::back);
+        let e = Emits::of(BASE, event).unwrap();
+        assert_eq!((e.most(LIFE), e.most(PER_SECOND)), (1.0, 35.0));
+        assert!(e.thick[0] < e.thick[8] && e.says().contains("life (0.00: 0.80 1.20, 1.00: 0.80 1.20)"));
     }
 
     #[test]

@@ -84,13 +84,13 @@ pub(super) const RVA_KINDS: usize = 0x9E6_FC60;
 pub(super) const RVA_KINDS_COUNT: usize = 0x9E6_FC5C;
 pub(super) const KINDS: u32 = 26;
 pub(super) const KIND_LEN: usize = 0x240;
-const SNOW: usize = super::SNOW_RECORD;
+pub(super) const SNOW: usize = super::SNOW_RECORD;
 /// joaat of its name, "hail_drop", at the start of its entry.
-const SNOW_NAME: u32 = 0x62F8_544C;
+pub(super) const SNOW_NAME: u32 = 0x62F8_544C;
 /// How deep the box is (m), and the numbers that tell the entry is the one known: two beside it, how
 /// large a flake is drawn (see [`Larger`]), and for how long it is there (from, to, in s).
 pub(super) const DEPTH: usize = 0x128;
-const OWN_DEPTH: f32 = 27.0;
+pub(super) const OWN_DEPTH: f32 = 27.0;
 const KNOWN: [(usize, f32); 5] = [(0x12C, 150.0), (0x120, 1.0), (0x124, 3.0), (0xB8, 3.0), (0xBC, 6.0)];
 /// So long is one there, taken together (s): 4.5 high up in the air, but near the ground most have
 /// landed long before (0.6 to 1.2). A full list does no harm: no more are made until some are gone. So
@@ -98,12 +98,12 @@ const KNOWN: [(usize, f32); 5] = [(0x12C, 150.0), (0x120, 1.0), (0x124, 3.0), (0
 const LIVES: f32 = 2.0;
 /// How many come (thousands a second) by how hard it snows: a list of (0 to 1, how many), each a
 /// vector of four, with its length (u16) after its place. Without a list one vector for all.
-const RATE: usize = 0x98;
+pub(super) const RATE: usize = 0x98;
 const RATE_ALONE: usize = 0x18;
-const MOST_KEYS: usize = 16;
+pub(super) const MOST_KEYS: usize = 16;
 const TRIES: u32 = 20;
-const KEY_LEN: usize = 0x20;
-const KEY_VALUE: usize = 0x10;
+pub(super) const KEY_LEN: usize = 0x20;
+pub(super) const KEY_VALUE: usize = 0x10;
 /// That of the snow is one number however hard it snows. Only to know how long a list to ask for,
 /// before there is a table.
 const OWN_RATE: f32 = 1.75;
@@ -120,7 +120,7 @@ const FRAMES: f32 = 35.0;
 /// is there for 5 s after its last drop or flake was made. With snow there is one of rain, too, that
 /// is not hard at all.
 pub(super) const RVA_RAINS: usize = 0x9E6_FE70;
-const RVA_FALLS: usize = 0x9E6_FE78;
+pub(super) const RVA_FALLS: usize = 0x9E6_FE78;
 /// A frame begun before the number was changed is over after this long (ms).
 const MOMENT: u64 = 100;
 /// The last flakes are down after this long (ms): one lives 6 s at most. What falls then without
@@ -407,7 +407,7 @@ fn speed(entry: usize, m: &Mem) -> Option<(usize, [f32; 2])> {
 }
 
 /// Where the only value of a list is; None: it has more, or none.
-fn only(list: usize, m: &Mem) -> Option<usize> {
+pub(super) fn only(list: usize, m: &Mem) -> Option<usize> {
     Some(m.ptr(list).filter(|_| m.word(list + 8).is_some_and(|n| n as u16 == 1))? + KEY_VALUE)
 }
 
@@ -471,7 +471,7 @@ const PUTS: u64 = 0x641D_8DAE_2274_B2CE;
 /// Among them, from the weather's own: how many times as large as their kind all drops of the frame
 /// are made, across and along. It writes them anew each time, so nothing adds up in them. Only what
 /// makes drops reads them.
-const RVA_SIZES: usize = 0x9E6_FE30;
+pub(super) const RVA_SIZES: usize = 0x9E6_FE30;
 
 /// A drop is drawn with near + part * (1 - near) of the size it was made with, where part goes from
 /// 0 at the camera to 1 at some distance and is 1 from there on. The game has 1 for near, so all is
@@ -480,8 +480,8 @@ const RVA_SIZES: usize = 0x9E6_FE30;
 pub(super) const NEAR_COPY: usize = 0x18;
 pub(super) const RISE_COPY: usize = 0x1C;
 const COMES_COPY: usize = 0x00;
-const OWN_NEAR: f32 = 1.0;
-const OWN_RISE: f32 = 1.0 / 3.0;
+pub(super) const OWN_NEAR: f32 = 1.0;
+pub(super) const OWN_RISE: f32 = 1.0 / 3.0;
 
 /// How large a flake is drawn, against its own size: this much right at the camera, and by its own
 /// size more with each so many m. So near the camera it is as ever, however far they fall: a tenth
@@ -598,14 +598,16 @@ fn make_larger(base: usize, told: u32, shape: [f32; 2], m: &Mem) {
 }
 
 unsafe extern "C" fn my_numbers() {
+    let base = BASE.load(Ordering::Acquire);
+    super::powder::comes(base);
     // SAFETY: the original, saved before the hook went on.
     unsafe {
         let orig: unsafe extern "C" fn() = std::mem::transmute(ORIG_NUMBERS.load(Ordering::Acquire));
         orig();
     }
-    let base = BASE.load(Ordering::Acquire);
     make_larger(base, TOLD.larger.load(Ordering::Acquire), unpacked(TOLD.shape.load(Ordering::Acquire)), &HERE);
     super::showers::frame(base);
+    super::powder::goes(base);
     TOLD.frames.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -625,7 +627,29 @@ unsafe extern "C" fn my_keeps(passed: f32, kind: i32, begins: u8, hard: f32, thi
     } else if record as usize == base + RVA_FALLS {
         let falls = if kind == SNOW as i32 { TOLD.farther.load(Ordering::Acquire) } else { 0 };
         keep_ours(base, &ITS_RECORDS, |i| if falls >> i & 1 != 0 { BEYOND[i].0 as i32 } else { -1 }, keeps, &HERE);
+        if let Some(keeps) = keeper() {
+            super::powder::keep(base, passed, &keeps);
+        }
     }
+}
+
+/// The game's function for a record, for other flakes of ours ([`super::powder`]).
+pub(super) fn keeper() -> Option<impl Fn(super::powder::Asks, *mut usize)> {
+    let orig = Some(ORIG_KEEPS.load(Ordering::Acquire)).filter(|at| *at != 0)?;
+    // SAFETY: the original, saved before the hook went on; as the game calls it.
+    Some(move |a: super::powder::Asks, record: *mut usize| unsafe {
+        std::mem::transmute::<usize, Keeps>(orig)(a.passed, a.kind, a.begins.into(), a.hard, 0.5, a.part, record);
+    })
+}
+
+/// In which boxes beyond the first our snow falls now, a bit for each of [`BEYOND`].
+pub(super) fn falls_beyond() -> u32 {
+    TOLD.farther.load(Ordering::Acquire)
+}
+
+/// Whether so little rain falls that it is none.
+pub(super) fn dry(base: usize, m: &Mem) -> bool {
+    rain(base, m).is_some_and(|rain| rain * 1000.0 < FRAMES * 0.5)
 }
 
 /// Keeps records of ours as the game does its own: each is now of that kind, or of none any more (-1). Of
@@ -644,7 +668,7 @@ pub(super) fn keep_ours(base: usize, records: &[AtomicUsize; 3], kind: impl Fn(u
 
 /// Whether the game has that record among those of all that falls. It forgets them all at once with the
 /// memory they are in.
-fn listed(base: usize, record: usize, m: &Mem) -> bool {
+pub(super) fn listed(base: usize, record: usize, m: &Mem) -> bool {
     let n = m.word(base + RVA_ALL_COUNT).unwrap_or(0).min(MOST_ALL) as usize;
     record != 0 && (0..n).any(|i| m.ptr(base + RVA_ALL + i * 8) == Some(record))
 }
@@ -1029,6 +1053,13 @@ impl Far {
     /// nobody would see them.
     pub(super) fn more(&self) -> bool {
         self.more && self.larger.hooked
+    }
+
+    /// Whether nothing of our snow is in the game's numbers any more, nor any of its flakes in the air.
+    pub(super) fn rests(&self, base: usize) -> bool {
+        let l = &self.larger;
+        let down = || ITS_RECORDS.iter().all(|r| !listed(base, r.load(Ordering::Acquire), &GAME));
+        self.own.is_none() && !l.on() && !l.turned() && l.off.is_none() && falls_beyond() == 0 && down()
     }
 
     /// Whether rain is to fall `farther` off than the game's own box: the list is as long as that needs
