@@ -36,7 +36,7 @@
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-use super::flow::{self, Chain, Change, Family, Odds, Season};
+use super::flow::{self, Chain, Change, Family, Odds, SLOWER, Season};
 use super::{
     At, DateTime, DayPattern, SeasonDayState, SetEntry, WeatherEvalOut, add_shifted_offset, clock_is_valid, get,
     get_f32_atomic, put, put_f32_atomic,
@@ -65,11 +65,20 @@ const WET_FROM: f32 = 0.5;
 /// counted for the longer rain.
 const MAX_STEP_SEC: i32 = 600;
 
-/// Seconds a previewed weather takes to come in.
-const PREVIEW_FADE_SEC: f32 = 2.0;
+/// Seconds a previewed weather takes to come in, and the schedule's to come back after it: as long as clouds need to change without a jump. And seconds one takes to be back
+/// that is held on after the title let go of it: nobody sees that.
+const PREVIEW_FADE_SEC: f32 = 6.0;
+const HELD_ON_SEC: f32 = 2.0;
 /// A sleep lets go of the weather that the preview holds, some seconds before or after the clock jumps. Lost for longer
 /// than that without one, somebody else has another on.
 const LOST_FOR: Duration = Duration::from_secs(10);
+/// The same while it still comes in: whatever somebody else puts on meanwhile is seen at once.
+const LOST_COMING: Duration = Duration::from_secs(1);
+/// The title's own way out of a held weather, when a script lets go of it: over to the schedule's within so long (ms), and nothing is held after that; or
+/// nothing is held at once, if the season has that weather.
+const WAY_OUT_MS: f32 = 45_000.0;
+/// A script that ends often lets go more than once: within so long that is one and the same.
+const AT_ONCE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Climate {
@@ -88,8 +97,14 @@ struct Climate {
     /// The preview: the type it shows and its kind.
     preview: Option<i32>,
     preview_kind: u32,
+    /// The type the title was told to hold last for that: it does so till it is let go of, also while another one comes in.
+    preview_held: Option<i32>,
     /// Since when the title does not hold that any more, when the clock last jumped, and what it was at the last look.
     preview_lost: Option<Instant>,
+    /// What the title held and had coming in as a fade to it began.
+    preview_from: Option<[i32; 2]>,
+    /// When it was first held again after a script had let go of it.
+    held_again: Option<Instant>,
     jumped: Option<Instant>,
     looked: Option<i64>,
     /// The choices the weather types follow now (`None`: not yet).
@@ -118,6 +133,10 @@ struct Climate {
     ramp: Option<Ramp>,
     /// The last frame, for that ([`RAMP_FRAME`]).
     ramp_seen: Option<Instant>,
+    /// What the title was told to hold at the last update (-1: nothing).
+    force_seen: Option<i32>,
+    /// What was on as somebody else's weather (its type) began to come in over a rare one: it stays below that until that is there.
+    under: Option<((i32, i32, f32), i32)>,
     /// Florida overhaul, winter: the last in-game second (since 1970) a wet
     /// weather was on; no new rain for `WINTER_DRY_SEC` after it.
     last_winter_wet: Option<i64>,
@@ -188,7 +207,7 @@ struct Flow {
 
 #[derive(Clone, Copy, Debug)]
 struct Ramp {
-    /// Begun between two weathers (from, to, how far): first to the nearer one, in so many seconds.
+    /// Begun between two weathers (from, to, how far): first to the nearer one, in so many seconds. With 0 that is part of the fade itself ([`Ramp::in_one`]).
     before: Option<((i32, i32, f32), f32)>,
     from: i32,
     to: i32,
@@ -214,6 +233,18 @@ impl Ramp {
         Self { before: between.then_some(((a, b, p), RAMP_BEFORE_SEC)), from: if near < 0 { to } else { near }, to, start: Instant::now(), sec, hold, told: false }
     }
 
+    /// The same in one motion of `sec` seconds, however many weathers there are on the way: slow only at its beginning and its end, and to one of the two on screen it goes
+    /// straight.
+    fn in_one(shown: Option<(i32, i32, f32)>, to: i32, sec: f32, hold: bool) -> Self {
+        let mut new = Self::from_shown(shown, to, sec, hold);
+        // (However little there is of one of them: that goes with the rest as well.)
+        new.before = shown.filter(|(a, b, p)| *a >= 0 && *b >= 0 && a != b && *p > 0.0 && *p < 1.0).map(|is| (is, 0.0));
+        if new.before.is_some_and(|((a, b, _), _)| [a, b].contains(&to)) {
+            new.from = to;
+        }
+        new
+    }
+
     /// Only to the nearer of the two weathers on screen, as slowly as a fade of `sec` seconds goes. `None`: none is on.
     fn to_nearer(shown: (i32, i32, f32), sec: f32) -> Option<Self> {
         let near = nearer(shown);
@@ -227,6 +258,16 @@ impl Ramp {
     /// From what to what and how far it is after `gone` seconds; `None` at its end.
     fn at(&self, gone: f32) -> Option<(i32, i32, f32)> {
         let gone = match self.before {
+            Some(((a, b, p), takes)) if takes <= 0.0 => {
+                let end = if self.from == b { 1.0 } else { 0.0 };
+                let (first, second) = ((end - p).abs(), if self.from == self.to { 0.0 } else { 1.0 });
+                let way = ramp_at(gone, self.sec) * (first + second);
+                return match way {
+                    way if way < first => Some((a, b, p + (end - p) * way / first)),
+                    way if way < first + second => Some((self.from, self.to, way - first)),
+                    _ => None,
+                };
+            }
             Some(((a, b, p), takes)) if gone < takes => {
                 let end = if nearer((a, b, p)) == b { 1.0 } else { 0.0 };
                 return Some((a, b, p + (end - p) * ramp_at(gone, takes)));
@@ -306,9 +347,10 @@ pub(super) struct Now {
 }
 
 /// Whether `force_type` is held by this module's preview tool (the watchdog
-/// leaves it: it lets itself go).
+/// leaves it: it lets itself go). While another one of its weathers comes in
+/// the last one is still held below that.
 pub(super) fn holds(force_type: i32) -> bool {
-    force_type >= 0 && with(|c| c.preview == Some(force_type))
+    force_type >= 0 && with(|c| c.preview.is_some() && (c.preview == Some(force_type) || c.ramp.is_some()))
 }
 
 /// The F10 line's part for these options (empty when all are as the game).
@@ -366,9 +408,68 @@ pub(super) unsafe fn tick(t: &At, now: &Now) {
         day_night(t, now);
         longer_rain(t, now);
         lists(t);
+        wonders(t, now);
         preview(t, now);
         snow(t, now);
         new_types(t, now);
+    }
+}
+
+/// What the preview's kind is while a weather of our own holds one of the title's.
+const WONDER: u32 = 1;
+
+/// Has the weathers of our own go on ([`crate::wonders`]): what they have of the title's is held as the preview holds one.
+///
+/// # Safety
+/// As [`tick`].
+unsafe fn wonders(t: &At, now: &Now) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let took = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(Instant::now()).map_or(0.0, |at| at.elapsed().as_secs_f32());
+    // SAFETY: as in this function.
+    unsafe { crate::wonders::tick(took, for_wonders(t, now), by_chance(), |name| crate::sky::type_named(t.base, name)) };
+}
+
+/// What decides whether one of them comes by itself now.
+///
+/// # Safety
+/// As [`tick`].
+unsafe fn for_wonders(t: &At, now: &Now) -> crate::wonders::Now {
+    let picked = crate::settings::preview_kind().is_some() || crate::settings::preview_type().is_some();
+    let snow = crate::snow::native::present() && unsafe { Snows::now(t, &now.clk, now.mission_weather) }.is_some();
+    // SAFETY: as in this function.
+    let of = |ty: i32| unsafe { family_of(t, ty) }.map_or(0, |f| 1u16 << f as u16);
+    // SAFETY: as in this function.
+    let on = shown_last().or_else(|| unsafe { crate::sky::blend_now(t.base) }).map_or(0, |is| held(is).map_or_else(|| of(is.0) | of(is.1), of));
+    crate::wonders::Now {
+        mission: now.mission,
+        quiet: now.quiet && !picked && crate::colours::present(),
+        snow,
+        white: crate::snow::native::lies(),
+        picture: crate::snow::native::sights::can(),
+        open: unsafe { open(t.base) },
+        hour: now.clk.hour as f32 + now.clk.minute as f32 / 60.0,
+        sun: crate::snow::native::sun_height(),
+        // SAFETY: as in this function.
+        season: unsafe { rank_now(t) }.clamp(0, 7) as u8,
+        on,
+    }
+}
+
+/// How much of the sky is open in the weather on screen: without the clouds, the rain or the fog that would hide what is to be seen in it (0 to 1).
+///
+/// # Safety
+/// As [`tick`].
+unsafe fn open(base: usize) -> f32 {
+    // SAFETY: as in this function.
+    let of = |ty: i32| match unsafe { crate::sky::look_of(base, ty) } {
+        Some(Look::Dry | Look::Other) | None => 1.0,
+        _ => 0.0,
+    };
+    // SAFETY: as in this function.
+    match unsafe { crate::sky::blend_now(base) } {
+        Some((from, to, p)) if to >= 0 => of(from) + (of(to) - of(from)) * p,
+        Some((from, ..)) => of(from),
+        None => 1.0,
     }
 }
 
@@ -376,9 +477,14 @@ pub(super) unsafe fn tick(t: &At, now: &Now) {
 /// would; off (or a mission) gives the weather back to the schedule.
 unsafe fn preview(t: &At, now: &Now) {
     let mut show: Option<(i32, String, f32)> = None;
-    let mut release: Option<(i32, f32)> = None;
-    let mut again: Option<i32> = None;
+    // Those of the preview's that the title may hold.
+    let mut release: Option<([Option<i32>; 2], f32)> = None;
+    // Held on: the type, and whether nothing but that is to be seen at once.
+    let mut again: Option<(i32, bool)> = None;
+    let mut over_ours = false;
     let [force, over] = [t.w.globals.force_type_idx, t.w.globals.over_type_idx].map(|rva| unsafe { get::<i32>(t.g(rva)) });
+    // SAFETY: as in this function.
+    let let_out = unsafe { get::<f32>(t.g(t.w.globals.over_dur_ms)) == WAY_OUT_MS && get::<u8>(t.g(t.w.globals.persist_after_over)) == 0 } && over >= 0 || force < 0 && over < 0;
     let sec = unsafe { game_sec(t, &now.clk) };
     with(|c| {
         if c.looked.replace(sec).is_some_and(|was| !(0..=i64::from(MAX_STEP_SEC)).contains(&(sec - was))) {
@@ -400,27 +506,59 @@ unsafe fn preview(t: &At, now: &Now) {
         }
         // It stays on over a sleep, as the menu says. Any other time it is another menu or a script that has a weather
         // of its own on, or wants none held: then the menu says that it is off.
-        match c.preview.filter(|_| c.ramp.is_none() && !now.mission) {
-            Some(ty) if over != ty && (over >= 0 || force != ty) => {
-                let lately = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < LOST_FOR);
-                let lost = *c.preview_lost.get_or_insert_with(Instant::now);
-                if lately(c.jumped) {
+        let lately = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < LOST_FOR);
+        let coming = c.ramp.is_some();
+        if lately(c.jumped) || let_out {
+            // The title lets the weather of the new hour come in by itself, and so it does when a script of its own ends: neither is another weather put on.
+            c.preview_from = None;
+        }
+        let from = if coming { *c.preview_from.get_or_insert([force, over]) } else { c.preview_from.take().unwrap_or([-1; 2]) };
+        match c.preview.filter(|_| !now.mission) {
+            // While it comes in the title's own numbers stay as they were.
+            Some(ty) if coming && [force, over] != from && [force, over].iter().any(|v| *v >= 0 && *v != ty) && !lately(c.jumped) => {
+                if c.preview_lost.get_or_insert_with(Instant::now).elapsed() > LOST_COMING {
+                    (c.preview, c.preview_lost, c.preview_from, c.ramp) = (None, None, None, None);
+                    // SAFETY: as in this function.
+                    c.under = unsafe { crate::sky::blend_now(t.base) }.map(|is| (is, over));
+                    crate::settings::set_preview_kind(None);
+                    crate::settings::set_preview_type(None);
+                    crate::wonders::stop();
+                    tracing::info!("preview: over: another weather was put on while it came in (held #{force}, coming #{over})");
+                }
+            }
+            Some(ty) if coming && let_out && over >= 0 && over != ty => (over_ours, c.preview_lost) = (true, None),
+            Some(ty) if !coming && over != ty && (over >= 0 || force != ty) => {
+                let lost = c.preview_lost.get_or_insert_with(Instant::now).elapsed();
+                // A script that ends lets go of whatever is held, of this as well. Only who does that again soon after means it.
+                let before = c.held_again.map(|at| at.elapsed()).filter(|e| *e < LOST_FOR);
+                let script = let_out && before.is_none_or(|e| e < AT_ONCE);
+                if lately(c.jumped) || script {
+                    if script && before.is_none() {
+                        c.held_again = Some(Instant::now());
+                    }
                     c.preview_lost = None;
-                    again = Some(ty);
-                } else if !lately(Some(lost)) {
+                    again = Some((ty, script));
+                } else if lost > if let_out { LOST_COMING } else { LOST_FOR } {
                     (c.preview, c.preview_lost) = (None, None);
                     crate::settings::set_preview_kind(None);
                     crate::settings::set_preview_type(None);
+                    crate::wonders::stop();
                     tracing::info!("preview: over: another weather was put on (held #{force}, coming #{over})");
                 }
             }
             _ => c.preview_lost = None,
         }
+        if let Some((ty, fade)) = crate::wonders::holds() {
+            if c.preview != Some(ty) || c.preview_kind != WONDER {
+                (c.preview, c.preview_kind, c.preview_from) = (Some(ty), WONDER, None);
+                show = Some((ty, "for a rare one".to_owned(), fade));
+            }
+            return;
+        }
         // One of all the types (kind 0) comes before a kind.
         if let Some(ty) = crate::settings::preview_type() {
             if c.preview != Some(ty) || c.preview_kind != 0 {
-                c.preview = Some(ty);
-                c.preview_kind = 0;
+                (c.preview, c.preview_kind, c.preview_from) = (Some(ty), 0, None);
                 let name = usize::try_from(ty).ok().and_then(crate::settings::type_name).unwrap_or_else(|| format!("#{ty}"));
                 show = Some((ty, name, PREVIEW_FADE_SEC));
             }
@@ -428,7 +566,12 @@ unsafe fn preview(t: &At, now: &Now) {
         }
         let Some(kind) = crate::settings::preview_kind() else {
             if let Some(ty) = c.preview.take() {
-                release = Some((ty, 5.0));
+                let ours = c.preview_kind == WONDER;
+                if ours && crate::wonders::leaves_fair() && let Some(flow) = &mut c.flow {
+                    // SAFETY: as in this function.
+                    unsafe { flow.clear_up(t, sec) };
+                }
+                release = Some(([Some(ty), c.preview_held.take()], if ours { crate::wonders::leaves() } else { PREVIEW_FADE_SEC }));
                 tracing::info!("preview: off");
             }
             return;
@@ -439,8 +582,7 @@ unsafe fn preview(t: &At, now: &Now) {
         let found = unsafe { crate::sky::kinds_to_preview(t.base) }.into_iter().find(|&(_, k, _)| k == kind);
         match found {
             Some((ty, _, name)) => {
-                c.preview = Some(ty as i32);
-                c.preview_kind = kind;
+                (c.preview, c.preview_kind, c.preview_from) = (Some(ty as i32), kind, None);
                 show = Some((ty as i32, name.unwrap_or("no known name").to_owned(), PREVIEW_FADE_SEC));
             }
             None => crate::settings::set_preview_kind(None),
@@ -448,23 +590,30 @@ unsafe fn preview(t: &At, now: &Now) {
     });
     unsafe {
         let shown = super::on_screen(t);
-        if (show.is_some() || again.is_some()) && over >= 0 {
+        if over_ours || (show.is_some() || again.is_some()) && over >= 0 {
             // The title's own fade to another one would go on over it.
             let_go(t);
         }
-        if let Some(ty) = again.filter(|_| show.is_none() && release.is_none()) {
-            start_ramp(shown, ty, PREVIEW_FADE_SEC, true);
-            tracing::info!("preview: type #{ty} is held on over a sleep");
+        if let Some((ty, at_once)) = again.filter(|_| show.is_none() && release.is_none()) {
+            let mut from = shown;
+            if at_once {
+                // The title has put its own on in this update, and nobody has seen that yet.
+                from = Some((ty, ty, 1.0));
+                crate::sky::set_blend(t.base, ty as usize, ty as usize, 1.0);
+                *super::SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = from;
+            }
+            start_ramp(from, ty, HELD_ON_SEC, true);
+            tracing::info!("preview: type #{ty} is held on");
         }
         if let Some((ty, name, fade)) = show {
             start_ramp(shown, ty, fade, true);
             tracing::info!("preview: type #{ty} ({name}), over {fade} s");
         }
-        if let Some((ty, fade)) = release {
+        if let Some((its, fade)) = release {
             // The hold ends at once, then the fade to the schedule. The title's own way out is not for this: it holds
             // a weather that the season lacks, and its rain, for 45 s more, with another sky long on.
             // And not if a mission has begun its own over it: that would go with it.
-            if over == ty || force == ty && (over == -1 || !now.mission) {
+            if its.contains(&Some(over)) || its.contains(&Some(force)) && (over == -1 || !now.mission) {
                 let_go(t);
             }
             let to = schedule_target(t, &now.clk);
@@ -550,6 +699,9 @@ impl Snows {
     /// As [`Self::now`].
     unsafe fn brings(&self, t: &At, ty: i32) -> (bool, bool) {
         let sky = unsafe { crate::sky::sky_of(t.base, ty) }.unwrap_or(crate::snow::Sky::Never);
+        if let Some(kind) = crate::wonders::snow_in(ty) {
+            return (kind.is_some(), sky == crate::snow::Sky::Wet);
+        }
         let (roll, mission) = with(|c| {
             let mission = c.missions.iter().find(|m| m.0 == ty).map(|m| m.1);
             let roll = match c.rolls.iter().find(|r| r.0 == ty) {
@@ -632,7 +784,8 @@ unsafe fn snow(t: &At, now: &Now) {
             // The kind of snow goes with the weather that is more there, of those that snow.
             let more = [(prev, slots[0]), (next, slots[1])].into_iter().filter(|(_, s)| s.0).max_by(|a, b| a.1.2.total_cmp(&b.1.2));
             if let Some((ty, (_, wet, _))) = more {
-                kind = crate::snow::native::kinds::by_weather(crate::sky::kind_of(t.base, ty).unwrap_or(0), wet);
+                let by_weather = || crate::snow::native::kinds::by_weather(crate::sky::kind_of(t.base, ty).unwrap_or(0), wet);
+                kind = crate::wonders::snow_in(ty).flatten().unwrap_or_else(by_weather);
             }
         }
         if let Some((prev, next, _)) = blend {
@@ -645,6 +798,9 @@ unsafe fn snow(t: &At, now: &Now) {
             // rain that stays rain is still the larger part (then from halfway on).
             let falling = ground && want;
             crate::snow::native::set(ground_white, falling, kind);
+            if clock_is_valid(&now.clk) {
+                crate::snow::native::clock(game_sec(t, &now.clk));
+            }
             with(|c| {
                 if c.flakes_mine {
                     if cur == crate::sky::TC_HAIL {
@@ -704,7 +860,7 @@ unsafe fn schedule_target(t: &At, clk: &DateTime) -> u32 {
 /// Starts a fade from what is on screen (`shown`) to `to` over `sec`, drawn by
 /// [`apply_ramp`] after each of the title's weather updates.
 fn start_ramp(shown: Option<(i32, i32, f32)>, to: i32, sec: f32, hold: bool) {
-    with(|c| c.ramp = (to >= 0).then(|| Ramp::from_shown(shown, to, sec, hold)));
+    with(|c| c.ramp = (to >= 0).then(|| Ramp::in_one(shown, to, sec, hold)));
 }
 
 /// So long the title goes over to a weather it is told to hold, and the longest it is waited for.
@@ -721,19 +877,37 @@ const RAMP_FRAME: Duration = Duration::from_millis(100);
 /// On the title's thread, right after its weather update.
 unsafe fn apply_ramp(t: &At) {
     let now = Instant::now();
-    let ramp = with(|c| {
+    // SAFETY: the title's own values.
+    let [force, over] = unsafe { [t.w.globals.force_type_idx, t.w.globals.over_type_idx].map(|rva| get::<i32>(t.g(rva))) };
+    let (ramp, put_on, under) = with(|c| {
         let took = c.ramp_seen.replace(now).map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
-        c.ramp.as_mut().map(|r| {
+        let ramp = c.ramp.as_mut().map(|r| {
             r.start = (r.start + took.saturating_sub(RAMP_FRAME)).min(now);
             *r
-        })
+        });
+        let put_on = c.force_seen.replace(force).is_some_and(|was| was != force) && force >= 0;
+        c.under = c.under.filter(|u| ramp.is_none() && u.1 == over);
+        (ramp, put_on, c.under)
     });
-    let Some(r) = ramp else { return };
+    let Some(r) = ramp else {
+        // SAFETY: as above.
+        if let Some(((from, to, p), _)) = under.filter(|_| unsafe { !mission_weather(t) }) {
+            // SAFETY: as above.
+            unsafe { crate::sky::set_blend(t.base, from as usize, to as usize, p) };
+        }
+        return;
+    };
     unsafe {
         // A held fade (a switch or the preview) does not end in any mission:
         // its hold would lock the weather there.
         if mission_weather(t) || (r.hold && get::<u8>(t.g(t.w.globals.on_mission_flag)) != 0) {
             with(|c| c.ramp = None);
+            return;
+        }
+        // Somebody else has had another weather held since the last update. The title puts that on the screen once at the most: a fade that goes on would stay over it.
+        if put_on && force != r.to {
+            with(|c| c.ramp = None);
+            crate::sky::set_blend(t.base, force as usize, force as usize, 1.0);
             return;
         }
         let gone = r.start.elapsed().as_secs_f32();
@@ -756,9 +930,17 @@ unsafe fn apply_ramp(t: &At) {
             crate::sky::set_blend(t.base, r.to as usize, r.to as usize, 1.0);
             return;
         }
-        with(|c| c.ramp = r.hold.then(|| Ramp { told: true, start: Instant::now(), ..r }));
+        // Somebody else's that comes in meanwhile is not thrown out for it: this one stays below that until that is there.
+        let anothers = over >= 0 && over != r.to;
+        with(|c| {
+            c.ramp = (r.hold && !anothers).then(|| Ramp { told: true, start: Instant::now(), ..r });
+            c.preview_held = c.ramp.map(|r| r.to).or(c.preview_held);
+            c.under = (r.hold && anothers).then_some(((r.to, r.to, 1.0), over));
+        });
         if r.hold {
             crate::sky::set_blend(t.base, r.to as usize, r.to as usize, 1.0);
+        }
+        if r.hold && !anothers {
             t.lock_mutex();
             t.start_overtime_weather(r.to as u32, HOLD_SEC, 1);
             t.unlock_mutex();
@@ -945,6 +1127,7 @@ pub(super) fn season_switched(why: &str) {
 
 /// A save was loaded: its offset and weather are the title's own.
 pub(super) fn on_load() {
+    crate::wonders::stop();
     crate::settings::set_preview_kind(None);
     crate::settings::set_preview_type(None);
     with(|c| {
@@ -955,6 +1138,7 @@ pub(super) fn on_load() {
         c.drift_sec = 0.0;
         c.last_clock = None;
         c.preview = None;
+        c.preview_held = None;
         c.listed = false;
         c.pastel.clear();
         c.mixed.clear();
@@ -1570,6 +1754,10 @@ unsafe fn lead(t: &At, c: &mut Climate, now: i64, style: FlowStyle, quiet: bool,
         }
         flow.seen = free;
         let was = std::mem::replace(&mut flow.last, now);
+        if crate::wonders::came_by_itself() {
+            // The weather that one came out of is there again after it, and goes on from there. (While it comes in nothing is held yet.)
+            flow.chain.set_clock(was, now);
+        }
         flow.go_on(t, now, c.shuffle_days);
         c.flow = Some(flow);
         let flow = c.flow.as_mut().expect("just put there");
@@ -1594,7 +1782,15 @@ unsafe fn lead(t: &At, c: &mut Climate, now: i64, style: FlowStyle, quiet: bool,
 unsafe fn take_flow(t: &At, c: &mut Climate, now: i64, style: FlowStyle, free: bool, titles: (i32, i32, f32)) -> Option<Flow> {
     unsafe {
         let (rank, (menu, rain_length), from) = (rank_now(t), crate::settings::flow_types(), crate::settings::weathers_from());
-        let old = c.flow.take().filter(|f| now >= f.last - 60);
+        // Set back from the menu, the weather that is on goes on from there.
+        let old = c.flow.take().map(|mut f| {
+            if now < f.last && crate::clock::set_lately() {
+                f.chain.set_clock(f.last, now);
+                f.last = now;
+            }
+            f
+        });
+        let old = old.filter(|f| now >= f.last - 60);
         let same = |f: &Flow| (f.style, f.rank, f.menu, f.rain_length, f.from) == (style, rank, menu, rain_length, from) && f.pace == pace_of(t, &f.odds);
         if old.as_ref().is_some_and(same) {
             return old;
@@ -1603,7 +1799,7 @@ unsafe fn take_flow(t: &At, c: &mut Climate, now: i64, style: FlowStyle, free: b
         if !season.has().contains(&true) {
             return None;
         }
-        let odds = Odds::new(style, rank as usize, menu, rain_length, season.has(), from.every);
+        let odds = Odds::new(style, rank as usize, menu, rain_length, season.has(), from.every).slowly(SLOWER);
         let next = std::mem::take(&mut c.flow_next);
         let kept = old.as_ref().map(|f| (f.chain.clone(), f.types));
         let new = old.is_none_or(|f| f.rank != rank || f.season != season);
@@ -1714,6 +1910,15 @@ unsafe fn season_types(t: &At, rank: i32, menu: Types, every: bool) -> (Season, 
     (season, tropical)
 }
 
+/// What kind of weather a type is, for whoever does not go by a season's own.
+///
+/// # Safety
+/// As [`lead`].
+unsafe fn family_of(t: &At, ty: i32) -> Option<Family> {
+    // SAFETY: as in this function.
+    unsafe { crate::sky::file_name(t.base, ty).and_then(flow::family).or_else(|| family_by_look(t, ty)) }
+}
+
 /// The family of a weather type with no known name.
 ///
 /// # Safety
@@ -1784,6 +1989,21 @@ impl Flow {
         self.types = [ty; 2];
         self.chain = Chain::begin(family, family, 1.0, now, self.seed());
         self.chain.set_pace(self.pace, now);
+        unsafe { self.tell_brief(t) };
+    }
+
+    /// It is fair now.
+    ///
+    /// # Safety
+    /// As [`lead`].
+    unsafe fn clear_up(&mut self, t: &At, now: i64) {
+        let family = self.odds.at_hand(Family::Few);
+        // SAFETY: as in this function.
+        let ty = unsafe { self.pick(t, family, now, false) }.unwrap_or(self.types[1]);
+        self.types = [ty; 2];
+        self.chain = Chain::begin(family, family, 1.0, now, self.seed());
+        self.chain.set_pace(self.pace, now);
+        // SAFETY: as in this function.
         unsafe { self.tell_brief(t) };
     }
 
@@ -1945,6 +2165,47 @@ mod tests {
         assert_eq!((on(&r, Some((3, 4, 0.2))), on(&r, Some((3, 4, 0.8)))), (Some((true, 9, 3, false)), Some((true, 9, 4, false))));
         assert_eq!([Some((9, 9, 1.0)), Some((9, 4, 0.8)), Some((4, 9, 0.1)), None].map(|now| on(&r, now)), [None; 4]);
         assert_eq!(on(&Ramp::from_shown(None, 9, 10.0, true), Some((3, 3, 1.0))), None);
+    }
+
+    /// What of the title's weather a rare one comes out of is told by the flow's families, a bit for each in their order.
+    #[test]
+    fn rare_weathers_know_the_families() {
+        use Family::*;
+        let all = [Clear, Few, Many, Overcast, Shower, Rain, Storm, Fog, Wind, Hurricane];
+        assert!(all.iter().enumerate().all(|(i, f)| *f as usize == i));
+        let out_of = |name: &str| crate::wonders::ALL.iter().find(|w| w.name == name).unwrap().out_of[0];
+        let bits = |of: &[Family]| of.iter().fold(0, |all, f| all | 1u16 << *f as u16);
+        assert_eq!(out_of("Northern lights"), bits(&[Clear, Few]));
+        assert_eq!(out_of("Sun shower"), bits(&[Shower, Rain]));
+        assert_eq!(out_of("Ghost fog"), bits(&[Clear, Few, Fog]));
+        assert_eq!(out_of("Wildfire smoke"), bits(&[Clear, Few, Wind]));
+        assert_eq!(out_of("Eye of the hurricane"), bits(&[Storm, Hurricane]));
+        assert_eq!(out_of("Green sky"), bits(&[Overcast, Storm]));
+    }
+
+    /// A weather that is picked comes in one motion, however many there are on the way to it: slow at its beginning and its end only, and to one of the two on screen straight.
+    #[test]
+    fn a_picked_weather_comes_in_one_motion() {
+        const STEP: f32 = 1.0 / 30.0;
+        for (shown, to) in [((1, 1, 1.0), 9), ((1, 2, 0.6), 9), ((1, 2, 0.3), 9), ((1, 2, 0.3), 2), ((1, 2, 0.7), 1), ((1, 2, 0.98), 9), ((1, 2, 0.5), 2)] {
+            let r = Ramp::in_one(Some(shown), to, PREVIEW_FADE_SEC, true);
+            // How much there is of each weather.
+            let parts = |(a, b, p): (i32, i32, f32)| {
+                let mut parts = [0.0f32; 10];
+                parts[a as usize] += 1.0 - p;
+                parts[b as usize] += p;
+                parts
+            };
+            let mut all = vec![parts(shown)];
+            all.extend((0..).map(|i| r.at(i as f32 * STEP)).map_while(|is| is.map(parts)));
+            assert!((all.len() as f32 * STEP - PREVIEW_FADE_SEC).abs() < 0.1, "{shown:?} to {to}: {}", all.len());
+            all.push(parts((to, to, 1.0)));
+            let pace: Vec<f32> = all.windows(2).map(|w| (0..10).map(|k| (w[1][k] - w[0][k]).abs()).fold(0.0, f32::max)).collect();
+            assert!(pace.iter().all(|v| *v < 0.021) && pace[..3].iter().chain(&pace[pace.len() - 3..]).all(|v| *v < 0.0125), "{shown:?} to {to}: {pace:?}");
+            assert!(all.windows(2).all(|w| w[1][to as usize] >= w[0][to as usize]), "{shown:?} to {to}: it goes back");
+            // Nowhere on its way does it stand still.
+            assert!(pace[20..pace.len() - 20].iter().all(|v| *v > 0.0015), "{shown:?} to {to}: {pace:?}");
+        }
     }
 
     /// The title's memory as far as the weather flow reads it: the types of build 1.0.2.1 (with
@@ -2225,6 +2486,20 @@ mod tests {
         now -= 2 * 86_400;
         run(&mut w, &mut c, &mut now, titles, true, HOUR);
         assert_eq!(w.jumps, 0);
+        // The menu lets the clock run back, or sets it back at once: what is on stays as it is, and goes on from there.
+        for (times, by) in [(50, 200), (1, 9 * HOUR)] {
+            let of = |c: &Climate, now: i64| c.flow.as_ref().map(|f| (f.types, f.chain.done(now))).unwrap();
+            let is = of(&c, c.flow.as_ref().unwrap().last);
+            for _ in 0..times {
+                crate::clock::tests::pretend_set(true);
+                now -= by;
+                w.tick(&mut c, now, titles, style, true);
+                assert_eq!((of(&c, now), c.flow.as_ref().unwrap().last), (is, now));
+            }
+            crate::clock::tests::pretend_set(false);
+            let seen = seen_types(&mut w, &mut c, &mut now, titles, 24);
+            assert!(w.jumps == 0 && seen.len() > 2, "{seen:?}");
+        }
         // A load: what the title has.
         c.flow = None;
         c.flow_next = Next::AtOnce;
@@ -2680,7 +2955,7 @@ mod tests {
             };
             frames(3.0, false);
             set_preview_type(Some(ty));
-            let on = frames(if early { 1.0 } else { 6.0 }, false);
+            let on = frames(if early { 1.0 } else { PREVIEW_FADE_SEC + 2.0 }, false);
             assert!(early || on.last() == Some(&((ty, ty, 1.0), [ty, -1])), "{round}: {:?}", on.last());
             if !by_mission {
                 set_preview_type(None);
@@ -2691,7 +2966,43 @@ mod tests {
             let part = |f: &((i32, i32, f32), _)| (if f.0.0 == ty { 1.0 - f.0.2 } else { 0.0 }) + if f.0.1 == ty { f.0.2 } else { 0.0 };
             let parts: Vec<f32> = off.iter().map(part).collect();
             assert!(parts.windows(2).take(100).all(|p| (p[0] - p[1]).abs() < 0.05 && (early || p[1] <= p[0])) && (early || parts[1] > 0.99), "{round}: {:?}", &parts[..20]);
-            assert!(name == "am_rain_su" || parts[(7.0 / FRAME) as usize..].iter().all(|p| *p == 0.0), "{round}");
+            assert!(name == "am_rain_su" || parts[((PREVIEW_FADE_SEC + 2.0) / FRAME) as usize..].iter().all(|p| *p == 0.0), "{round}");
+        }
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// The one that is held goes with the one that comes in after it, where that is switched off or a mission begins before it is there: the title would hold it for the
+    /// whole mission.
+    #[test]
+    fn nothing_is_held_on_below_a_weather_that_comes_in() {
+        use crate::settings::{FLOW, set_preview_type, step};
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for round in 0..16 {
+            let (by_mission, flow, after) = (round & 1 != 0, round & 2 != 0, [1, 20, 60, 110][round / 4]);
+            crate::settings::reset();
+            step(FLOW, if flow { 0 } else { 1 });
+            let mut w = World::new();
+            title::put_in(&mut w);
+            *CLIMATE.lock().unwrap() = None;
+            let [first, second] = ["am_rain_sp", "am_clear_w"].map(|name| w.ty(name));
+            let mut now = 20_000 * 86_400 + 11 * 3600;
+            let mut run = |frames: usize| (0..frames).map(|i| { now += i64::from(i % 5 < 3); frame(&w, now) }).last().unwrap();
+            set_preview_type(Some(first));
+            assert_eq!(run(160), ((first, first, 1.0), [first, -1]), "{round}");
+            set_preview_type(Some(second));
+            assert_eq!(run(after).1, [first, -1], "{round}: it is held below the other");
+            set_preview_type(None);
+            if by_mission {
+                // SAFETY: inside the world's memory.
+                unsafe {
+                    put(w.t.g(w.t.w.globals.on_mission_flag), 1u8);
+                    preview(&w.t, &Now { clk: title::date(20_000 * 86_400), quiet: false, mission: true, mission_weather: true });
+                }
+            }
+            assert_eq!(run(1).1, [-1; 2], "{round}");
+            let is = run(200).0;
+            assert!(![is.0, is.1].iter().any(|ty| [first, second].contains(ty)), "{round}: {is:?}");
         }
         *CLIMATE.lock().unwrap() = None;
         crate::settings::reset();
@@ -2705,7 +3016,7 @@ mod tests {
         // As much later for ours as for the title.
         with(|c| {
             c.ramp.iter_mut().for_each(|r| r.start -= FRAME);
-            c.preview_lost.iter_mut().chain(&mut c.jumped).for_each(|at| *at -= FRAME);
+            c.preview_lost.iter_mut().chain(&mut c.jumped).chain(&mut c.held_again).for_each(|at| *at -= FRAME);
         });
         // SAFETY: as in `World::new`.
         unsafe {
@@ -2716,6 +3027,49 @@ mod tests {
             preview(&w.t, &Now { clk, quiet: true, mission: false, mission_weather: false });
             (shown_last().unwrap(), [g.force_type_idx, g.over_type_idx].map(|rva| get(w.t.g(rva))))
         }
+    }
+
+    /// Whoever picks one weather after the other, however quickly, sees each go over from what is on screen: nothing jumps, and the last one is there after some 6 seconds. The
+    /// schedule's comes back as smoothly.
+    #[test]
+    fn one_picked_after_the_other_does_not_jump() {
+        use crate::settings::{FLOW, set_preview_type, step};
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = ["am_sunny_su", "am_rain_su", "fog", "am_sunny_sp", "am_thunder_storm_su", "overcast"];
+        for (round, waits) in [0.3f32, 0.9, 2.2, 3.1, 4.6, 7.0].into_iter().enumerate() {
+            crate::settings::reset();
+            step(FLOW, i32::from(round % 2 == 0));
+            let mut w = World::new();
+            title::put_in(&mut w);
+            *CLIMATE.lock().unwrap() = None;
+            let mut now = 20_000 * 86_400 + 12 * 3600;
+            let mut last: Option<Vec<f32>> = None;
+            let mut run = |now: &mut i64, secs: f32, what: &str| {
+                let mut is = ((0, 0, 0.0), [0; 2]);
+                for i in 0..(secs / 0.05) as usize {
+                    *now += i64::from(i % 5 < 3);
+                    is = frame(&w, *now);
+                    let mut parts = vec![0.0f32; w.names.len()];
+                    parts[is.0.0 as usize] += 1.0 - is.0.2;
+                    parts[is.0.1 as usize] += is.0.2;
+                    let most = last.as_ref().map_or(0.0, |last| last.iter().zip(&parts).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max));
+                    assert!(most < 0.03, "{round}, {what}, {i}: {most}");
+                    last = Some(parts);
+                }
+                is
+            };
+            run(&mut now, 3.0, "before");
+            for name in picks {
+                set_preview_type(Some(w.ty(name)));
+                run(&mut now, waits, name);
+            }
+            let ty = w.ty(picks[5]);
+            assert_eq!(run(&mut now, 6.5, "the last"), ((ty, ty, 1.0), [ty, -1]), "{round}");
+            set_preview_type(None);
+            assert_eq!(run(&mut now, 20.0, "off").1, [-1; 2], "{round}");
+        }
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
     }
 
     /// A sleep lets go of what is held, just before the clock jumps, with that or just after it. The preview's weather
@@ -2738,7 +3092,7 @@ mod tests {
             run(&mut now, 60);
             set_preview_type(Some(ty));
             let on = ((ty, ty, 1.0), [ty, -1]);
-            assert_eq!(run(&mut now, 100), on, "{round}");
+            assert_eq!(run(&mut now, 140), on, "{round}");
             // The sleep, twice.
             for _ in 0..2 {
                 for i in 0..200 {
@@ -2759,6 +3113,47 @@ mod tests {
             run(&mut now, 150);
             assert_eq!(preview_type(), Some(ty));
             assert_eq!((run(&mut now, 100), preview_type(), with(|c| c.preview)), (((other, other, 1.0), [other, -1]), None, None), "{round}");
+        }
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// A script of the title's that ends lets go of whatever is held, now and then more than once. The weather that the menu holds stays on, and nothing of that is
+    /// seen. Who lets go of it again some seconds later means it.
+    #[test]
+    fn a_script_that_ends_does_not_end_a_preview() {
+        use crate::settings::{FLOW, preview_type, set_preview_type, step};
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for round in 0..12 {
+            let (name, flow, often) = (["am_sunny_su", "am_sunny_sp", "rain"][round / 4], round & 2 == 0, [1usize, 15][round & 1]);
+            crate::settings::reset();
+            step(FLOW, if flow { 0 } else { 1 });
+            let mut w = World::new();
+            title::put_in(&mut w);
+            *CLIMATE.lock().unwrap() = None;
+            let ty = w.ty(name);
+            let mut now = 20_000 * 86_400 + 12 * 3600;
+            let run = |now: &mut i64, frames: usize| (0..frames).map(|i| { *now += i64::from(i % 5 < 3); frame(&w, *now) }).last().unwrap();
+            run(&mut now, 60);
+            set_preview_type(Some(ty));
+            let on = ((ty, ty, 1.0), [ty, -1]);
+            assert_eq!(run(&mut now, 140), on, "{round}");
+            for _ in 0..3 {
+                for i in 0..260 {
+                    if i < often {
+                        title::lets_go(&w, now);
+                    }
+                    let is = run(&mut now, 1);
+                    assert!(is.0.0 == ty && is.0.1 == ty, "{round}, {i}: {is:?}");
+                }
+                assert_eq!((run(&mut now, 1), preview_type()), (on, Some(ty)), "{round}");
+            }
+            title::lets_go(&w, now);
+            run(&mut now, 80);
+            assert_eq!(preview_type(), Some(ty), "{round}");
+            title::lets_go(&w, now);
+            run(&mut now, 80);
+            assert_eq!((preview_type(), with(|c| c.preview)), (None, None), "{round}");
         }
         *CLIMATE.lock().unwrap() = None;
         crate::settings::reset();
@@ -2806,6 +3201,598 @@ mod tests {
             }
         }
         *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// What a script or another menu puts on while a rare one still comes in is left on, and the rare one ends.
+    #[test]
+    fn a_weather_put_on_while_a_rare_one_comes_in_stays() {
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::reset();
+        crate::wonders::tests::none();
+        let mut w = World::new();
+        title::put_in(&mut w);
+        *CLIMATE.lock().unwrap() = None;
+        let its = w.ty("am_sunny_su");
+        let (g, clk) = (w.t.w.globals, title::date(20_000 * 86_400 + 11 * 3600));
+        // SAFETY: inside the world's memory.
+        let look = || unsafe {
+            let now = Now { clk, quiet: true, mission: false, mission_weather: false };
+            wonders(&w.t, &now);
+            preview(&w.t, &now);
+        };
+        let set = |rva: usize, is: i32| unsafe { put(w.t.g(rva), is) };
+        crate::wonders::toggle(0);
+        (0..5).for_each(|_| look());
+        assert!(crate::wonders::holds().is_some() && with(|c| c.ramp.is_some() && c.preview_kind == WONDER));
+        set(g.over_type_idx, its);
+        look();
+        assert!(crate::wonders::holds().is_some(), "not at the first look");
+        with(|c| c.preview_lost = Instant::now().checked_sub(LOST_COMING * 2));
+        look();
+        look();
+        assert!(crate::wonders::on().is_none() && with(|c| c.preview.is_none()));
+        // SAFETY: as above.
+        assert_eq!(unsafe { get::<i32>(w.t.g(g.over_type_idx)) }, its);
+        // But what comes in as the clock jumps does so by itself, and the rare one goes on after it, too.
+        crate::wonders::tests::none();
+        *CLIMATE.lock().unwrap() = None;
+        set(g.over_type_idx, -1);
+        crate::wonders::toggle(0);
+        (0..5).for_each(|_| look());
+        with(|c| c.jumped = Some(Instant::now()));
+        set(g.over_type_idx, its);
+        (0..5).for_each(|_| look());
+        with(|c| (c.jumped, c.preview_lost) = (Instant::now().checked_sub(LOST_FOR * 2), c.preview_lost.and_then(|at| at.checked_sub(LOST_COMING * 2))));
+        (0..5).for_each(|_| look());
+        assert!(crate::wonders::holds().is_some() && with(|c| c.preview.is_some()));
+        crate::wonders::tests::none();
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// A rare weather of several acts has another type of weather on in each. What was held for the last act is no lock that was left behind.
+    #[test]
+    fn the_last_acts_weather_is_not_let_go_while_the_next_comes_in() {
+        const FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for name in ["Whiteout", "Green sky", "Eye of the hurricane"] {
+            crate::settings::reset();
+            crate::settings::step(crate::settings::FLOW, 1);
+            crate::wonders::tests::none();
+            let mut w = World::new();
+            title::put_in(&mut w);
+            *CLIMATE.lock().unwrap() = None;
+            let g = w.t.w.globals;
+            let mut now = 20_000 * 86_400 + 22 * 3600;
+            crate::wonders::toggle(crate::wonders::ALL.iter().position(|w| w.name == name).unwrap());
+            let mut forced = Vec::new();
+            for i in 0..20 * 240 {
+                // SAFETY: inside the world's memory.
+                let force = unsafe {
+                    with(|c| {
+                        c.ramp.iter_mut().for_each(|r| r.start -= FRAME);
+                        c.preview_lost.iter_mut().chain(&mut c.jumped).chain(&mut c.held_again).for_each(|at| *at -= FRAME);
+                    });
+                    now += 1;
+                    let clk = title::date(now);
+                    put(w.t.g(g.clock), clk);
+                    title::update(&w, now, FRAME.as_secs_f32());
+                    remap_types(&w.t);
+                    super::super::note_shown(&w.t);
+                    let now = Now { clk, quiet: false, mission: false, mission_weather: false };
+                    let look = crate::wonders::Now { mission: false, quiet: false, snow: false, white: false, picture: true, open: 1.0, hour: 22.0, sun: None, season: 0, on: 1 };
+                    crate::wonders::tick(FRAME.as_secs_f32(), look, 0, |name| crate::sky::type_named(w.t.base, name));
+                    preview(&w.t, &now);
+                    get::<i32>(w.t.g(g.force_type_idx))
+                };
+                if crate::wonders::on().is_none() {
+                    break;
+                }
+                assert!(force < 0 || holds(force), "{name}, {i}: #{force}");
+                if force >= 0 && forced.last() != Some(&force) {
+                    forced.push(force);
+                }
+            }
+            assert!(forced.len() > 1, "{name}: {forced:?}");
+        }
+        crate::wonders::tests::none();
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// What somebody else has held or lets come in while a fade of ours is on, in or out: once it is there it is on the screen, and stays; and till then nothing jumps.
+    #[test]
+    fn whatever_is_put_on_during_a_fade_is_seen() {
+        const FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let dust = crate::wonders::ALL.iter().position(|w| w.name == "Sahara dust").unwrap();
+        // In its fade in, up to its last moment, and in its fade out; at once, only held, or over so many seconds.
+        for round in 0..7 * 5 {
+            let (at, takes) = ([(false, 5usize), (false, 20), (false, 40), (false, 58), (true, 5), (true, 30), (true, 58)][round % 7], [None, Some(0.0f32), Some(0.5), Some(3.0), Some(30.0)][round / 7]);
+            crate::settings::reset();
+            crate::settings::step(crate::settings::FLOW, 1);
+            crate::wonders::tests::none();
+            let mut w = World::new();
+            title::put_in(&mut w);
+            *CLIMATE.lock().unwrap() = None;
+            let (g, other) = (w.t.w.globals, w.ty("am_rain_su"));
+            let mut now = 20_000 * 86_400 + 12 * 3600;
+            // How much of the picture is each of them, with the title's own fade over ours.
+            let mut frame = || unsafe {
+                with(|c| {
+                    c.ramp.iter_mut().for_each(|r| r.start -= FRAME);
+                    c.preview_lost.iter_mut().chain(&mut c.jumped).chain(&mut c.held_again).for_each(|at| *at -= FRAME);
+                });
+                now += 1;
+                let clk = title::date(now);
+                put(w.t.g(g.clock), clk);
+                title::update(&w, now, FRAME.as_secs_f32());
+                remap_types(&w.t);
+                super::super::note_shown(&w.t);
+                let now = Now { clk, quiet: false, mission: false, mission_weather: false };
+                wonders(&w.t, &now);
+                preview(&w.t, &now);
+                let ((from, to, p), over) = (crate::sky::blend_now(w.t.base).unwrap(), get::<i32>(w.t.g(g.over_type_idx)));
+                let laid = if over < 0 { 0.0 } else { 1.0 - (get::<f32>(w.t.g(g.over_rem_ms)) / get::<f32>(w.t.g(g.over_dur_ms))).clamp(0.0, 1.0) };
+                let mut parts = [0.0f32; 256];
+                parts[from as usize] += (1.0 - p) * (1.0 - laid);
+                parts[to as usize] += p * (1.0 - laid);
+                parts[over.max(0) as usize] += laid;
+                parts
+            };
+            (0..60).for_each(|_| _ = frame());
+            crate::wonders::toggle(dust);
+            if at.0 {
+                (0..600).for_each(|_| _ = frame());
+                crate::wonders::stop();
+            }
+            let mut was = (0..at.1).map(|_| frame()).last().unwrap();
+            // SAFETY: inside the world's memory.
+            unsafe {
+                match takes {
+                    None => put(w.t.g(g.force_type_idx), other),
+                    Some(sec) => w.t.start_overtime_weather(other as u32, sec, 1),
+                }
+            }
+            for i in 0..1000 {
+                let is = frame();
+                let step = was.iter().zip(&is).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(step < 0.1 || takes.is_none_or(|sec| sec < 1.0), "{at:?}, {takes:?}, {i}: {step}");
+                was = is;
+            }
+            assert!(was[other as usize] > 0.99 && crate::wonders::on().is_none(), "{at:?}, {takes:?}: {}", was[other as usize]);
+            // SAFETY: as above.
+            assert_eq!(unsafe { get::<i32>(w.t.g(g.force_type_idx)) }, other);
+        }
+        crate::wonders::tests::none();
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// The weather that a rare one came out of by itself is there again after it, with as long to go as it had; after one that clears up it is fair. On screen nothing jumps.
+    #[test]
+    fn the_flow_waits_for_a_rare_weather() {
+        const FRAME: f32 = 0.1;
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::colours::PRETEND.set(true);
+        for (round, (name, clears)) in [("Sahara dust", false), ("Green sky", true), ("Lightning storm", false)].into_iter().enumerate() {
+            crate::settings::reset();
+            crate::settings::choose(crate::settings::RARE, 3);
+            crate::settings::choose(crate::settings::RARE_SEASONS, 1);
+            crate::wonders::tests::comes_next(name);
+            CHANCE.set(77 + round as u64);
+            let mut w = World::new();
+            title::put_in(&mut w);
+            w.season(EARLY);
+            *CLIMATE.lock().unwrap() = None;
+            let g = w.t.w.globals;
+            // How much of the picture is each of them.
+            let frame = |now: i64| unsafe {
+                with(|c| c.ramp.iter_mut().for_each(|r| r.start -= std::time::Duration::from_secs_f32(FRAME)));
+                let clk = title::date(now);
+                put(w.t.g(g.clock), clk);
+                title::update(&w, now, FRAME);
+                remap_types(&w.t);
+                super::super::note_shown(&w.t);
+                let now = Now { clk, quiet: get::<i32>(w.t.g(g.force_type_idx)) < 0 && get::<i32>(w.t.g(g.over_type_idx)) < 0, mission: false, mission_weather: false };
+                crate::wonders::tick(FRAME, for_wonders(&w.t, &now), by_chance(), |name| crate::sky::type_named(w.t.base, name));
+                preview(&w.t, &now);
+                let (from, to, p) = crate::sky::blend_now(w.t.base).unwrap();
+                let mut parts = [0.0f32; 256];
+                parts[from as usize] += 1.0 - p;
+                parts[to.max(0) as usize] += p;
+                parts
+            };
+            let flow = |now: i64| with(|c| c.flow.as_ref().map(|f| (f.types[1], f.chain.to(), f.chain.waits(now)))).unwrap();
+            let mut now = 20_000 * 86_400 + 9 * 3600;
+            let mut frames = 0;
+            while crate::wonders::on().is_none() {
+                (now, frames) = (now + 20, frames + 1);
+                frame(now);
+                assert!(frames < 60_000, "{name}");
+            }
+            assert!(crate::wonders::came_by_itself() && crate::wonders::ALL[crate::wonders::on().unwrap()].name == name);
+            let (before, began) = (flow(now), now);
+            let mut was = frame(now);
+            let mut on = 0;
+            for i in 0..12_000 {
+                now += 1;
+                let is = frame(now);
+                let step = was.iter().zip(&is).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(step < 0.05, "{name}, {i}: {step}");
+                was = is;
+                on += i64::from(crate::wonders::on().is_some());
+                if crate::wonders::on().is_none() && now - began > on + 500 {
+                    break;
+                }
+            }
+            let after = flow(now);
+            assert!((1000..9000).contains(&on), "{name}: {on}");
+            if clears {
+                assert!(matches!(after.1, Family::Few | Family::Clear) && was[after.0 as usize] > 0.99, "{name}: {before:?} {after:?}");
+            } else {
+                assert_eq!((after.0, after.1), (before.0, before.1), "{name}");
+                // (It looks every ten minutes whether it goes on.)
+                let off = (before.2 - after.2 - (now - began - on)).rem_euclid(600);
+                assert!(was[after.0 as usize] > 0.99 && (off <= 30 || off >= 570), "{name}: {before:?} {after:?}, {on} of {}", now - began);
+            }
+        }
+        crate::colours::PRETEND.set(false);
+        crate::wonders::tests::none();
+        *CLIMATE.lock().unwrap() = None;
+        crate::settings::reset();
+    }
+
+    /// The title, its script and its light in one, frame by frame, for [`nothing_is_left_of_a_rare_weather`].
+    struct Play {
+        w: World,
+        api: crate::vh::Api,
+        now: Instant,
+        /// How many frames there were, for how many more of them all stands still, and for how many only the script does.
+        n: u64,
+        stands: u32,
+        no_script: u32,
+        open: bool,
+        mission: bool,
+        /// Whether something can be shown in the sky, whether it is known how high the sun is, and its way by the season ([`crate::wonders::tests::over_florida`]).
+        picture: bool,
+        known: bool,
+        north: f32,
+        /// What a save that is on is to put back.
+        saves: Option<Option<f32>>,
+        /// The weathers that somebody else has put on.
+        theirs: Vec<i32>,
+        /// For how many frames a time lapse has gone on, and the clock been at rest.
+        lapses: u32,
+        rests: u32,
+        own: Vec<(u16, f32)>,
+        values: Vec<(u16, f32)>,
+        did: Vec<String>,
+    }
+
+    impl Play {
+        const FRAME: f32 = 0.05;
+        const LASTS: std::time::Duration = std::time::Duration::from_millis(50);
+
+        fn held(&self) -> [i32; 2] {
+            let g = &self.w.t.w.globals;
+            // SAFETY: inside the world's memory.
+            [g.force_type_idx, g.over_type_idx].map(|rva| unsafe { get::<i32>(self.w.t.g(rva)) })
+        }
+
+        fn frame(&mut self) {
+            use crate::{clock::tests as clock, wonders::tests as wonders};
+            (self.n, self.now) = (self.n + 1, self.now + Self::LASTS);
+            if self.stands == 0 {
+                let at = clock::is().0 + i64::from(self.n % 5 < 3);
+                clock::anothers(at);
+                self.weather(at);
+                if self.no_script == 0 {
+                    clock::script(&self.api, self.open, self.now);
+                    crate::wonders::frame(&self.api);
+                }
+                // The clock was set lately by the time of this test, not by that of whoever runs it.
+                self.rests = if clock::is().1 { self.rests + 1 } else { 0 };
+                clock::pretend_set(self.rests < 20);
+                self.lapses = if crate::clock::lapses().is_some() && self.no_script == 0 { self.lapses + 1 } else { 0 };
+                assert!(self.lapses < 600, "the clock runs on and on: {:?}", self.did);
+            }
+            (self.stands, self.no_script) = (self.stands.saturating_sub(1), self.no_script.saturating_sub(1));
+            self.values = self.own.clone();
+            crate::colours::frame(Self::FRAME, &mut self.values);
+            assert!(self.values.iter().all(|v| v.1.is_finite()), "{:?}: {:?}", self.did, self.values);
+            assert!(wonders::SHOWN.get().is_none_or(|s| s.fast.is_finite() && s.numbers.iter().all(|n| n.is_finite())), "{:?}: {:?}", self.did, wonders::SHOWN.get());
+            assert!(wonders::waited() < 91.0, "it waits for good: {:?}", self.did);
+        }
+
+        /// The weather's part of a frame.
+        fn weather(&mut self, at: i64) {
+            let (t, g, clk) = (&self.w.t, &self.w.t.w.globals, title::date(at));
+            with(|c| {
+                let all = c.ramp.iter_mut().map(|r| &mut r.start).chain(&mut c.preview_lost).chain(&mut c.jumped).chain(&mut c.held_again);
+                // (Windows knows no time from before it was started.)
+                all.for_each(|at| *at = at.checked_sub(Self::LASTS).unwrap_or(*at));
+            });
+            crate::wonders::tests::SUN.set(self.known.then(|| crate::wonders::tests::over_florida(self.north, at)));
+            CHANCE.set(self.n.wrapping_mul(7919) | 1);
+            // SAFETY: inside the world's memory.
+            unsafe {
+                put(t.g(g.clock), clk);
+                put(t.g(g.on_mission_flag), u8::from(self.mission));
+                title::update(&self.w, at, Self::FRAME);
+                remap_types(t);
+                super::super::note_shown(t);
+                if with(|c| c.save_depth) == 0 {
+                    let quiet = !self.mission && self.held() == [-1; 2];
+                    let now = Now { clk, quiet, mission: self.mission, mission_weather: mission_weather(t) };
+                    let look = crate::wonders::Now { sun: crate::wonders::tests::SUN.get(), picture: self.picture, ..for_wonders(t, &now) };
+                    crate::wonders::tick(Self::FRAME, look, by_chance(), |name| crate::sky::type_named(t.base, name));
+                    preview(t, &now);
+                    snow(t, &now);
+                }
+                let (from, to, p) = crate::sky::blend_now(t.base).unwrap();
+                let known = 0..self.w.names.len() as i32;
+                assert!(known.contains(&from) && known.contains(&to) && (0.0..=1.0).contains(&p), "{from} {to} {p}: {:?}", self.did);
+            }
+        }
+
+        fn frames(&mut self, secs: f32) {
+            (0..(secs / Self::FRAME) as u32).for_each(|_| self.frame());
+        }
+
+        /// One of all that can happen, by these numbers.
+        fn happens(&mut self, mut up_to: impl FnMut(u64) -> u64) {
+            use crate::settings as s;
+            use crate::{clock::tests as clock, wonders};
+            let t = &self.w.t;
+            let any = |up_to: &mut dyn FnMut(u64) -> u64| up_to(self.w.names.len() as u64) as i32;
+            let what = match up_to(31) {
+                0..=7 => {
+                    let which = up_to(wonders::ALL.len() as u64) as usize;
+                    // As the menu does it.
+                    s::set_preview_kind(None);
+                    s::set_preview_type(None);
+                    wonders::toggle(which);
+                    format!("{} from the menu", wonders::ALL[which].name)
+                }
+                8 => {
+                    wonders::stop();
+                    s::set_preview_kind(None);
+                    s::set_preview_type(None);
+                    "off in the menu".to_owned()
+                }
+                9 => {
+                    let ty = any(&mut up_to);
+                    wonders::stop();
+                    s::set_preview_kind(None);
+                    s::set_preview_type(Some(ty));
+                    format!("type {ty} from the menu")
+                }
+                10 => {
+                    let ty = any(&mut up_to);
+                    // SAFETY: inside the world's memory.
+                    let kind = unsafe { crate::sky::kind_of(t.base, ty) };
+                    wonders::stop();
+                    s::set_preview_type(None);
+                    s::set_preview_kind(kind);
+                    format!("kind {kind:?} from the menu")
+                }
+                11 | 12 if !self.mission => {
+                    self.mission = true;
+                    let own = up_to(2) == 0;
+                    if own {
+                        let its = self.w.ty("am_mission_kidnap");
+                        self.theirs.push(its);
+                        // SAFETY: as above.
+                        unsafe { t.start_overtime_weather(its as u32, up_to(4) as f32, 1) };
+                    }
+                    format!("a mission begins, with a weather of its own: {own}")
+                }
+                11..=13 if self.mission => {
+                    self.mission = false;
+                    title::lets_go(&self.w, clock::is().0);
+                    "the mission ends".to_owned()
+                }
+                14 => {
+                    if let Some(mine) = self.saves.take() {
+                        // SAFETY: as above.
+                        unsafe { after_save(t, mine) };
+                    }
+                    on_load();
+                    // SAFETY: as above.
+                    unsafe { let_go(t) };
+                    clock::anothers(20_000 * 86_400 + up_to(20 * 86_400) as i64);
+                    self.w.season(up_to(8) as usize);
+                    season_switched(super::super::GATE_LOADED);
+                    self.mission = false;
+                    "a load".to_owned()
+                }
+                15 => {
+                    let by = up_to(48) as i64 * 1800 - 6 * 3600;
+                    clock::anothers(clock::is().0 + by);
+                    format!("somebody sets the clock by {by} s")
+                }
+                16 => {
+                    title::lets_go(&self.w, clock::is().0);
+                    if up_to(2) == 0 {
+                        self.frames(2.0);
+                    }
+                    clock::anothers(clock::is().0 + 8 * 3600);
+                    "a sleep".to_owned()
+                }
+                17 => {
+                    self.stands = up_to(200) as u32;
+                    format!("all stands still for {} frames", self.stands)
+                }
+                18 => {
+                    self.no_script = up_to(200) as u32;
+                    format!("no script for {} frames", self.no_script)
+                }
+                19 => {
+                    self.open = !self.open;
+                    format!("the menu is open: {}", self.open)
+                }
+                20 | 21 => {
+                    let by = up_to(80) as i32 - 40;
+                    crate::clock::pick(by);
+                    crate::clock::set();
+                    format!("the clock set by {by} steps")
+                }
+                22 | 23 => {
+                    const SOME: [usize; 9] = [s::RARE, s::RARE, s::RARE_SEASONS, s::CLOCK_SPEED, s::FLOW, s::WEATHERS_FROM, s::SNOW, s::STORMS, s::FLOW_OVERRIDE];
+                    let i = SOME[up_to(SOME.len() as u64) as usize];
+                    s::choose(i, up_to(s::CHOICES[i].choices.len() as u64) as u8);
+                    format!("{} is {}", s::CHOICES[i].key, s::CHOICES[i].choices[usize::from(s::value(i))])
+                }
+                24 => {
+                    let which = up_to(wonders::ALL.len() as u64) as usize;
+                    s::toggle(s::Ticks::Rare, wonders::key(which));
+                    format!("{} comes by itself: {}", wonders::ALL[which].name, wonders::comes(which))
+                }
+                25 => {
+                    let (rank, chosen) = (up_to(8) as usize, up_to(2) == 0);
+                    if chosen {
+                        shift_day(up_to(1000));
+                    }
+                    self.w.season(rank);
+                    season_switched(super::super::GATE_CHOSEN);
+                    format!("season {rank}, chosen in the menu: {chosen}")
+                }
+                26 => {
+                    let (ty, secs) = (any(&mut up_to), [0.0, 0.5, 3.0, 30.0][up_to(4) as usize]);
+                    self.theirs.push(ty);
+                    // SAFETY: as above.
+                    unsafe {
+                        if up_to(4) == 0 { put(t.g(t.w.globals.force_type_idx), ty) } else { t.start_overtime_weather(ty as u32, secs, 1) }
+                    }
+                    format!("somebody has {ty} on in {secs} s")
+                }
+                27 => {
+                    self.saves = match self.saves.take() {
+                        Some(mine) => {
+                            // SAFETY: as above.
+                            unsafe { after_save(t, mine) };
+                            None
+                        }
+                        // SAFETY: as above.
+                        None => Some(unsafe { before_save(t) }),
+                    };
+                    format!("a save is on: {}", self.saves.is_some())
+                }
+                28 => {
+                    (self.known, self.picture) = (up_to(6) != 0, up_to(6) != 0);
+                    format!("the sun is known: {}, pictures: {}", self.known, self.picture)
+                }
+                29 => {
+                    s::reset();
+                    "all settings are reset".to_owned()
+                }
+                _ => {
+                    wonders::tests::come_soon();
+                    "one comes by itself soon".to_owned()
+                }
+            };
+            self.did.push(format!("{:.1} s: {what}", self.n as f32 * Self::FRAME));
+            // (Another one can have the clock run somewhere else.)
+            self.lapses = 0;
+        }
+
+        /// All of that ends, and time goes by.
+        fn settles(&mut self, up_to: &mut impl FnMut(u64) -> u64) {
+            use crate::settings as s;
+            (self.stands, self.no_script, self.mission) = (0, 0, false);
+            if let Some(mine) = self.saves.take() {
+                // SAFETY: inside the world's memory.
+                unsafe { after_save(&self.w.t, mine) };
+            }
+            s::choose(s::RARE, 0);
+            // (A clock that he set runs there for minutes at the slowest.)
+            s::choose(s::CLOCK_SPEED, 0);
+            s::set_preview_kind(None);
+            s::set_preview_type(None);
+            // (What was asked for during a save begins now.)
+            self.frame();
+            // One that came by itself goes by itself, too.
+            let by_itself = crate::wonders::came_by_itself() && up_to(2) == 0;
+            if !by_itself {
+                crate::wonders::stop();
+            }
+            self.did.push(format!("{:.1} s: all of it ends, a rare one by itself: {by_itself}", self.n as f32 * Self::FRAME));
+            // (The title's own way out of a weather that is held takes 45 s, and as long again where the season became another one meanwhile.)
+            self.frames(if by_itself { 800.0 } else { 100.0 });
+            // What others have on is theirs.
+            if self.held() != [-1; 2] {
+                assert!(with(|c| c.preview.is_none()) && self.held().iter().any(|ty| self.theirs.contains(ty)), "{:?} is held: {:?}", self.held(), self.did);
+                // SAFETY: as above.
+                unsafe { let_go(&self.w.t) };
+            }
+            self.frames(80.0);
+        }
+    }
+
+    /// Whatever the player and the game do while a rare weather is on, comes, goes or has the clock run, and in whatever order: no number on the way is none or without an end,
+    /// and nothing waits or runs for good. Once all of that is over nothing is left of it: no weather is held, the clock is at rest, and each value is the game's own again.
+    #[test]
+    fn nothing_is_left_of_a_rare_weather() {
+        use crate::{clock::tests as clock, wonders::tests as wonders};
+        let _settings = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = wonders::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let rounds = std::env::var("RARE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(100);
+        let first = std::env::var("RARE_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0u64);
+        crate::colours::PRETEND.set(true);
+        crate::snow::native::PRETEND.set(true);
+        for round in first..first + rounds {
+            let mut dice = (round + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut up_to = |n: u64| {
+                dice ^= dice << 13;
+                dice ^= dice >> 7;
+                dice ^= dice << 17;
+                (dice >> 20) % n
+            };
+            crate::settings::reset();
+            wonders::none();
+            wonders::SHOWN.set(None);
+            let mut w = World::new();
+            title::put_in(&mut w);
+            w.season(up_to(8) as usize);
+            *CLIMATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let its = w.ty("am_mission_kidnap");
+            with(|c| c.missions = vec![(its, 1)]);
+            let own = wonders::own();
+            crate::colours::set(&[], 0.0);
+            crate::colours::on_top(Vec::new());
+            crate::colours::hide([0.0; 3]);
+            crate::colours::frame(1.0, &mut own.clone());
+            let api = clock::begins(20_000 * 86_400 + up_to(86_400) as i64);
+            let north = [-23.4, 0.0, 23.4][up_to(3) as usize];
+            let mut p = Play {
+                w, api, now: Instant::now(), n: 0, stands: 0, no_script: 0, open: true, mission: false, picture: true, known: true, north,
+                saves: None, theirs: Vec::new(), lapses: 0, rests: 0, values: own.clone(), own, did: vec![format!("round {round}")],
+            };
+            p.frames(3.0);
+            for _ in 0..60 {
+                p.happens(&mut up_to);
+                // Often one right after the other, now and then with a while between.
+                let secs = [0.05, 0.4, 2.0, 7.0, 60.0][up_to(5) as usize] * (up_to(100) as f32 + 1.0) / 50.0;
+                p.frames(secs);
+            }
+            p.settles(&mut up_to);
+            let did = &p.did;
+            assert_eq!(wonders::left(), Vec::<&str>::new(), "{did:#?}");
+            assert_eq!((crate::wonders::holds(), p.held()), (None, [-1; 2]), "{did:#?}");
+            assert_eq!(with(|c| (c.preview, c.ramp.is_some(), c.under.is_some())), (None, false, false), "{did:#?}");
+            assert!(with(|c| c.flow.as_ref().is_none_or(|f| f.seen)), "{did:#?}");
+            assert!(clock::is().1 && p.rests > 100, "{did:#?}");
+            assert_eq!(p.values, p.own, "{did:#?}");
+        }
+        crate::colours::PRETEND.set(false);
+        crate::snow::native::PRETEND.set(false);
+        crate::wonders::tests::SUN.set(None);
+        clock::pretend(None);
+        clock::pretend_set(false);
+        wonders::none();
+        *CLIMATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::settings::reset();
     }
 
@@ -3161,9 +4148,9 @@ mod tests {
             w.tick(&mut c, morning, (clear, clear, 1.0), FlowStyle::Eventful, true);
             assert_eq!(c.flow.as_ref().unwrap().types, awake.types);
             let dry_for = morning - last;
-            // The chain knows it but for a quarter of an hour.
+            // The chain knows it but for a quarter of an hour: at its end a rain is not seen any more.
             let known = dry_since(&c, morning).unwrap();
-            assert!(known.min(8 * HOUR).abs_diff(dry_for) <= 16 * 60 && (known == 0) == (dry_for == 0), "{night}: {dry_for} {known}");
+            assert!(known.min(8 * HOUR).abs_diff(dry_for) <= 16 * 60, "{night}: {dry_for} {known}");
             of[usize::from(dry_for == 0)] += 1;
             // A script has the weather: what the flow would have does not count.
             w.tick(&mut c, morning + 60, (clear, clear, 1.0), FlowStyle::Eventful, false);

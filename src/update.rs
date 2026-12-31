@@ -6,8 +6,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use crate::inputs::{self, For};
 use crate::vh::Api;
-use crate::{inputs, lang, settings};
+use crate::{lang, settings};
 
 const OWN: &str = env!("CARGO_PKG_VERSION");
 const NEWS: &str = "{} is out, yours is {}";
@@ -96,7 +97,7 @@ static HELLO_OVER: AtomicBool = AtomicBool::new(false);
 
 /// What the first start says: nothing where neither a key nor a pad opens the menu.
 fn hello_text() -> Option<String> {
-    let ((key, code), (pad, combo)) = (inputs::key(), inputs::pad());
+    let ((key, code), (pad, combo)) = (inputs::key(For::Menu), inputs::pad(For::Menu));
     match (code != 0, combo != (0, 0)) {
         (true, true) => Some(lang::fill(HELLO_OR, &[&key, &pad])),
         (true, false) => Some(lang::fill(HELLO, &[&key])),
@@ -309,9 +310,9 @@ mod tests {
         settings::not_first();
         assert!(!hello(&api));
         assert_eq!(hello_text().unwrap(), "Dynamic Weather & Seasons: press F12 or R1 + Right to open the menu");
-        inputs::set_pad("off");
+        inputs::set_pad(For::Menu, "off");
         assert_eq!(hello_text().unwrap(), "Dynamic Weather & Seasons: press F12 to open the menu");
-        inputs::set_key("off");
+        inputs::set_key(For::Menu, "off");
         assert_eq!(hello_text(), None);
         settings::reset();
     }

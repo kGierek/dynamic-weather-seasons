@@ -5,6 +5,9 @@
 #![cfg_attr(test, allow(dead_code))]
 
 mod art;
+mod bolts;
+mod clock;
+mod colours;
 mod device;
 mod hooks;
 mod inputs;
@@ -23,6 +26,7 @@ mod snow;
 mod update;
 mod vh;
 mod weather;
+mod wonders;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -40,8 +44,52 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::w;
 
 const NAME: &str = "DynamicWeatherSeasons";
-/// The title's PE timestamp in build 1.0.2.1.
+/// The title's PE timestamp in build 1.0.2.1, and how large its image is at the least.
 const BUILD: u32 = 1_794_606_036;
+const IMAGE: usize = 0x0ABB_EF50;
+/// Some of the title's functions, from all over its code: where each is, how long, and its [`snow::fnv1a`]. A layer that runs the title as a finished program of its
+/// own may have given that another timestamp: then these say which build it is. One of them may be hooked.
+const CODE: [(usize, usize, u64); 6] = [
+    (0x20A_C060, 60, 0x8127_8C18_E01B_7566),
+    (0x335_BCB0, 619, 0x2804_BDA4_D808_EC60),
+    (0x405_B650, 108, 0x2080_D9CC_5734_9CDF),
+    (0x540_CFB0, 576, 0x6A57_DC75_BAEB_788A),
+    (0x8C_16F0, 1500, 0xF841_58C7_DBC4_F387),
+    (0x155_42E0, 109, 0x45B1_613F_C2E1_30DD),
+];
+
+/// Whether the program is the title in the one build this mod knows.
+fn is_known(api: &vh::Api) -> bool {
+    let base = api.game_base();
+    loader::image_size(base) >= IMAGE && (api.game_version() == BUILD || has_code(base))
+}
+
+fn has_code(base: usize) -> bool {
+    let same = |&&(at, many, sum): &&(usize, usize, u64)| {
+        // SAFETY: that much can be read.
+        loader::readable(base + at, many) && snow::fnv1a(unsafe { std::slice::from_raw_parts((base + at) as *const u8, many) }) == sum
+    };
+    CODE.iter().filter(same).count() + 1 >= CODE.len()
+}
+
+/// How much farther on than where this mod looks for it the title's code lies in a program that is another one, if it is in there. For the log.
+fn moved(base: usize) -> Option<isize> {
+    let (sought, end) = (hooks::WEATHER.get_prev_day_pattern, base + loader::image_size(base));
+    let mut at = base;
+    while at < end {
+        let Some((_, to)) = loader::region(at) else {
+            at += 0x1000;
+            continue;
+        };
+        // SAFETY: that much can be read, and is a part of a loaded program.
+        let part = unsafe { std::slice::from_raw_parts(at as *const u8, to.min(end) - at) };
+        if let Some(i) = part.windows(sought.entry.len()).position(|w| w == sought.entry) {
+            return Some((at + i) as isize - (base + sought.rva) as isize);
+        }
+        at = to;
+    }
+    None
+}
 /// Set by the copy that runs: "pid script key", for a copy loaded later
 /// (ViceHook's reload). The hooks in the title cannot go, so the first copy
 /// stays and a later one only hands its place to it.
@@ -107,6 +155,7 @@ fn start(api: &vh::Api) {
         }
         settings::load(dir.join(format!("{NAME}.ini")));
         weather::keep_season_in(dir.join(format!("{NAME}.season")));
+        wonders::keep_in(dir.join(format!("{NAME}.rare")));
         snow::native::keep_beds_in(dir.join(format!("{NAME}.beds")));
     }
     let v = api.hook_version();
@@ -123,13 +172,25 @@ fn start(api: &vh::Api) {
     let layer = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     tracing::info!("layer: {}", layer.as_deref().unwrap_or("unknown"));
     let base = api.game_base();
-    let problem = if api.game_version() != BUILD || loader::image_size(base) < 0x0ABB_EF50 {
+    let known = is_known(api);
+    if !known || api.game_version() != BUILD {
+        let code = if known { "the one known".to_owned() } else { format!("another one (moved by {:x?})", moved(base)) };
+        tracing::info!("install: the program has the timestamp {:#x} and an image of {:#x}, its code is {code}", api.game_version(), loader::image_size(base));
+    }
+    let problem = if !known {
         Some(weather::Problem::OtherBuild)
     } else {
         // SAFETY: the mapped title of the build the table is for, on one of its
         // threads; `install` checks every site first. This module is pinned.
         unsafe { weather::install(&hooks::WEATHER, base, layer.as_deref(), &file_of) }.err()
     };
+    if problem.is_none() {
+        // SAFETY: as above; each looks at the code it goes by first.
+        unsafe {
+            colours::hook(base);
+            bolts::hook(base);
+        }
+    }
     menu::set_problem(problem);
     snow::native::start();
     update::start();
@@ -141,7 +202,7 @@ fn start(api: &vh::Api) {
     api.notify(&format!(
         "Dynamic Weather & Seasons{}   {}",
         if problem.is_some() { format!(": {}", lang::tr("NOT running")) } else { String::new() },
-        lang::fill("Menu: {} or {}", &[&inputs::key().0, &inputs::pad().0]),
+        lang::fill("Menu: {} or {}", &[&inputs::key(inputs::For::Menu).0, &inputs::pad(inputs::For::Menu).0]),
     ));
 }
 
@@ -170,6 +231,7 @@ unsafe extern "C" fn script() {
             if snow::native::pack::news() {
                 api.notify(&format!("Dynamic Weather & Seasons: the snow's shaders are ready. Restart the game once and {} draws all of the snow", snow::native::layer_name()));
             }
+            wonders::frame(api);
             update::frame(api);
         }
         api.wait();
@@ -205,7 +267,7 @@ fn attach() -> bool {
     // Before the snow, which looks into them at once.
     bring_settings(api);
     // The snow's shader hook: before the game makes its device and pipelines.
-    if api.game_version() == BUILD && loader::image_size(api.game_base()) >= 0x0ABB_EF50 {
+    if is_known(api) {
         snow::native::early(api.game_base());
     }
     SCRIPT.store(mine.0, Release);
@@ -257,7 +319,7 @@ fn wait() {
         }
         // ViceHook finds the game as soon as that is mapped. The layer can fill in its imports after that, and would do so
         // over the snow's hook.
-        let early = vh::api().is_some_and(|a| a.game_version() == BUILD && !snow::native::bound(a.game_base()))
+        let early = vh::api().is_some_and(|a| is_known(a) && !snow::native::bound(a.game_base()))
             && found.get_or_insert_with(Instant::now).elapsed() < PATIENCE;
         if !early && attach() {
             break;
@@ -336,5 +398,23 @@ unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, reserved: *mut c
             1
         }
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program of the tests is not the title, and has the bytes that are looked for in the table that says what to look for.
+    #[test]
+    fn another_program_is_told_apart() {
+        // SAFETY: a plain lookup.
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        assert!(!has_code(base));
+        let sought = hooks::WEATHER.get_prev_day_pattern;
+        let at = (base + sought.rva).wrapping_add_signed(moved(base).unwrap());
+        // SAFETY: it was found there.
+        assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, sought.entry.len()) }, sought.entry);
+        assert_eq!(moved(base + 2), None, "no program begins there");
     }
 }

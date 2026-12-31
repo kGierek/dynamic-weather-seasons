@@ -385,6 +385,8 @@ pub(super) struct Odds {
     rounds: bool,
     /// How often it gets overcast there on the way.
     overcast_first: f32,
+    /// How many times as long as [`CHANGE`] has it a change takes.
+    slower: f32,
 }
 
 impl Odds {
@@ -443,7 +445,18 @@ impl Odds {
         let rounds = style == FlowStyle::Eventful && wanted.iter().all(|w| w.1.is_none());
         let overcast_first = OVERCAST_FIRST * if menu.less_clouds { 0.5 } else { 1.0 };
         let pause = florida_winter.then(|| 48 * 100 / i64::from(dry_rain));
-        Self { style, shares, there, links, set, wet_length, wet_set, pause, rounds, overcast_first }
+        Self { style, shares, there, links, set, wet_length, wet_set, pause, rounds, overcast_first, slower: 1.0 }
+    }
+
+    /// The same with changes that take so many times as long.
+    pub(super) fn slowly(self, slower: f32) -> Self {
+        Self { slower, ..self }
+    }
+
+    /// How much longer a change takes for that, on the whole, where `slow` is what it takes at the most without it: a weather is fully there for that much less, and so on for as
+    /// long as with quick changes, from when it is half there until it is half gone.
+    fn longer(&self, slow: i64) -> f32 {
+        (CHANGE[0] + slow) as f32 / 2.0 * (self.slower - 1.0)
     }
 
     /// The shares at `hour`, none quite 0.
@@ -595,15 +608,37 @@ const LOOK: i64 = 10 * MINUTE;
 /// it in a round, the most.
 const CHANGE: [i64; 2] = [30 * MINUTE, 60 * MINUTE];
 const RAIN_CHANGES: i64 = 40 * MINUTE;
+/// In the game changes take so many times as long, so that clouds, rain and fog come and go slowly ([`Odds::slowly`]).
+pub(super) const SLOWER: f32 = 2.0;
 /// Before that nothing new begins.
 const SETTLE: i64 = 20 * MINUTE;
-/// A change and settling, in hours: what a weather lasts at the least.
-const LEAST: f32 = (CHANGE[0] + CHANGE[1] + 2 * SETTLE) as f32 / 2.0 / HOUR as f32;
+/// A change and settling, in hours, with changes so many times as long: what a weather lasts at the least.
+fn least(slower: f32) -> f32 {
+    ((CHANGE[0] + CHANGE[1]) as f32 * slower + 2.0 * SETTLE as f32) / 2.0 / HOUR as f32
+}
 /// So much of a longer jump of the clock is gone through.
 const CATCH_UP: i64 = 48 * HOUR;
 
 fn hour_of(at: i64) -> f32 {
     at.rem_euclid(24 * HOUR) as f32 / HOUR as f32
+}
+
+/// A change comes on and ends over so much of its time each, and goes on evenly in between. Clouds grow the most while it is half done: with a middle much quicker than the rest
+/// they would fill the sky all at once.
+const EASES: f32 = 0.2;
+
+/// How much of a change is done after so much of its time (0.0 to 1.0).
+fn eased(p: f32) -> f32 {
+    let near = p.min(1.0 - p).max(0.0);
+    let done = if near < EASES { near * near / (2.0 * EASES) } else { near - EASES / 2.0 } / (1.0 - EASES);
+    if p < 0.5 { done } else { 1.0 - done }
+}
+
+/// The other way round: after how much of its time so much is done.
+fn when(done: f32) -> f32 {
+    let near = done.min(1.0 - done).max(0.0) * (1.0 - EASES);
+    let p = if near < EASES / 2.0 { (near * 2.0 * EASES).sqrt() } else { near + EASES / 2.0 };
+    if done < 0.5 { p } else { 1.0 - p }
 }
 
 /// How long the day and the night last in the menu, against the usual. The rounds go by the minutes somebody plays: a
@@ -679,8 +714,8 @@ pub(super) struct Chain {
     look: i64,
     /// Since the last clear sky there was something ([`Odds::is_event`]).
     event: bool,
-    /// When it was wet last.
-    wet: Option<i64>,
+    /// When the change away from what was wet last began, and when it was over.
+    wet: Option<[i64; 2]>,
     /// How bad the rain gets that is on (one of [`ALL`]), and whether it has been that bad and lets up now.
     worst: usize,
     lets_up: bool,
@@ -702,9 +737,8 @@ impl Chain {
     /// The weather goes over from the one to the other and is `done` (0.0 to 1.0) of the way.
     pub(super) fn begin(from: Family, to: Family, done: f32, now: i64, seed: u64) -> Self {
         let len = (CHANGE[0] + CHANGE[1]) / 2;
-        // How far in time that is ([`Self::done`] the other way round).
-        let gone = 0.5 - ((1.0 - 2.0 * done.clamp(0.0, 1.0)).asin() / 3.0).sin();
-        let start = now - (gone * len as f32).ceil() as i64;
+        // How far in time that is.
+        let start = now - (when(done) * len as f32).ceil() as i64;
         let mut new = Self { pace: Pace::CLOCK, from, to, start, len, foreign: false, look: now, event: to != Clear, wet: None, worst: to as usize, lets_up: wet(from as usize) && from as usize > to as usize, toward: None, brief: false, rains: 0, rained: 0.0, ripe: 0.0, bar: 1.0, dice: seed | 1 };
         // Not quite random at first.
         (0..8).for_each(|_| _ = new.roll());
@@ -716,13 +750,28 @@ impl Chain {
         self.to
     }
 
+    /// In how long it looks again whether it goes on (s of its own time).
+    #[cfg(test)]
+    pub(super) fn waits(&self, now: i64) -> i64 {
+        self.look - self.pace.of(now)
+    }
+
     /// It goes at that pace from `now` on, from where it is.
     pub(super) fn set_pace(&mut self, pace: Pace, now: i64) {
-        let by = pace.of(now) - self.pace.of(now);
+        self.put_off(pace.of(now) - self.pace.of(now));
+        self.pace = pace;
+    }
+
+    /// The clock was set from `was` to `now`: it goes on from there as it would have.
+    pub(super) fn set_clock(&mut self, was: i64, now: i64) {
+        self.put_off(self.pace.of(now) - self.pace.of(was));
+    }
+
+    /// All that it has or looks for comes so much later.
+    fn put_off(&mut self, by: i64) {
         self.start += by;
         self.look += by;
-        self.wet = self.wet.map(|at| at + by);
-        self.pace = pace;
+        self.wet = self.wet.map(|w| w.map(|at| at + by));
     }
 
     /// When the last change began.
@@ -732,8 +781,7 @@ impl Chain {
 
     /// How far the last change is, slowly at both ends.
     pub(super) fn done(&self, now: i64) -> f32 {
-        let p = ((self.pace.of(now) - self.start) as f32 / self.len as f32).clamp(0.0, 1.0);
-        p * p * (3.0 - 2.0 * p)
+        eased((self.pace.of(now) - self.start) as f32 / self.len as f32)
     }
 
     /// The last change is over now, if it was not.
@@ -748,8 +796,7 @@ impl Chain {
         let since = match self.wet {
             _ if wets(self.to) => return 0,
             _ if wets(self.from) => self.start + self.len,
-            // The change away from it began then: about when that was over.
-            Some(at) => at + (CHANGE[0] + CHANGE[1]) / 2,
+            Some([_, over]) => over,
             None => return i64::MAX,
         };
         (now - self.pace.clock(since)).max(0)
@@ -789,11 +836,14 @@ impl Chain {
             let clock = pace.clock(at);
             // It begins by the clock, and lasts as long as at the usual pace.
             let window = hurricane(clock).map(|w| { let from = pace.of(w.start); from..from + (w.end - w.start) });
+            // (Up to a hurricane it goes by the clock, and one that is not to be there any more goes soon.)
+            let hurried = window.is_some() || self.to == Hurricane || self.foreign || !odds.there[self.to as usize];
             let Some((to, len)) = self.goes_on(at, odds, window) else { continue };
+            let len = if hurried { len } else { (len as f32 * odds.slower) as i64 };
             let there = pace.clock(self.start + self.len);
             let change = Change { from: self.to, to, at: clock, len: pace.clock(at + len) - clock, held: clock - there };
             if wet(self.to as usize) || self.to == Hurricane {
-                self.wet = Some(at);
+                self.wet = Some([at, at + len]);
             }
             self.event = to != Clear && (self.event || odds.is_event(to));
             if wet(to as usize) && !wet(self.to as usize) && !odds.wet_set {
@@ -830,7 +880,7 @@ impl Chain {
         let up = (on + 1..STEPS).find(is_there).filter(|&up| !self.lets_up && up <= self.worst);
         let next = up.or_else(|| (0..on).rev().find(is_there))?;
         let stays = if self.lets_up || up.is_some() { ON_THE_WAY } else { AT_WORST[on - Shower as usize] };
-        if there < (stays * self.bar * odds.wet_length * HOUR as f32) as i64 {
+        if there < (stays * self.bar * odds.wet_length * HOUR as f32 - odds.longer(RAIN_CHANGES)) as i64 {
             return Some(None);
         }
         let next = if !wet(next) && self.roll() < fog { Fog as usize } else { next };
@@ -859,10 +909,10 @@ impl Chain {
         };
         let stays = if minutes > 0.0 {
             // Half of the change to it, and half of the one after it, are in that.
-            let changes = (CHANGE[0] + if rains.is_some() { RAIN_CHANGES } else { CHANGE[1] }) as f32 / 2.0;
-            minutes / HOUR_TAKES * if rains.is_some() { odds.wet_length } else { 1.0 } * HOUR as f32 - changes
+            let slow = if rains.is_some() { RAIN_CHANGES } else { CHANGE[1] };
+            minutes / HOUR_TAKES * if rains.is_some() { odds.wet_length } else { 1.0 } * HOUR as f32 - (CHANGE[0] + slow) as f32 / 2.0 - odds.longer(slow)
         } else {
-            (STAYS[on][0] + (STAYS[on][1] - STAYS[on][0]) * roll) * HOUR as f32
+            (STAYS[on][0] + (STAYS[on][1] - STAYS[on][0]) * roll) * HOUR as f32 - odds.longer(CHANGE[1])
         };
         if there < stays as i64 {
             return None;
@@ -962,11 +1012,15 @@ impl Chain {
             }
         }
         if let Some(pause) = odds.pause.filter(|_| !wet(on)) {
-            let waits = self.wet.is_some_and(|w| at - w < pause * HOUR);
+            let waits = self.wet.is_some_and(|[gone, _]| at - gone < pause * HOUR + odds.longer(RAIN_CHANGES) as i64);
             (0..N).filter(|&f| wet(f)).for_each(|f| to[f] *= if waits { 0.1 } else { 2.2 });
         }
+        if !wet(on) {
+            // A rain comes and goes in steps, and with slow changes it lasts longer for that: then there are fewer.
+            (0..N).filter(|&f| wet(f)).for_each(|f| to[f] *= odds.slower.powf(-0.35));
+        }
         let often: f32 = to.iter().sum();
-        self.ripe += often / (1.0 - often * LEAST).max(0.02) * LOOK as f32 / HOUR as f32;
+        self.ripe += often / (1.0 - often * least(odds.slower)).max(0.02) * LOOK as f32 / HOUR as f32;
         if self.ripe < self.bar {
             let long = longest(odds.style)[on] as f32 * if wet(on) { odds.wet_length } else { 1.0 };
             if there < (long * HOUR as f32) as i64 {
@@ -1051,7 +1105,8 @@ mod tests {
                 let (a, b) = (c.from as usize, c.to as usize);
                 // A round may begin in the middle.
                 let first = odds.rounds && seen.changes == 0;
-                seen.wrong += usize::from(!(first || may_go(odds, a, b)) || !odds.there[b] || c.held < SETTLE || !(CHANGE[0]..=CHANGE[1]).contains(&c.len));
+                let long = (CHANGE[0] as f32 * odds.slower) as i64..=(CHANGE[1] as f32 * odds.slower) as i64;
+                seen.wrong += usize::from(!(first || may_go(odds, a, b)) || !odds.there[b] || c.held < SETTLE || !long.contains(&c.len));
                 stay += (c.held + c.len) as f32 / HOUR as f32;
                 if a != b {
                     seen.longest[a] = seen.longest[a].max(stay);
@@ -1429,6 +1484,38 @@ mod tests {
     }
 
     #[test]
+    fn a_change_is_as_far_as_it_says() {
+        for i in 0..=1000 {
+            let p = i as f32 / 1000.0;
+            assert!((when(eased(p)) - p).abs() < 0.002, "{p}: {} {}", eased(p), when(eased(p)));
+            // It never goes back, and nowhere much quicker than on the whole.
+            assert!((0.0..=1.26 / 1000.0).contains(&(eased(p + 0.001) - eased(p))), "{p}");
+        }
+        assert_eq!([-1.0, 0.0, 0.5, 1.0, 2.0].map(eased), [0.0, 0.0, 0.5, 1.0, 1.0]);
+    }
+
+    /// Changes that take longer leave the weathers about as much of the time, and it rains about as often: they take of what a weather is on for, half of it before and half
+    /// after it.
+    #[test]
+    fn slow_changes_leave_the_weather_as_it_is() {
+        let mut bad = Vec::new();
+        for style in STYLES {
+            for rank in [0, 2, 5] {
+                let [quick, slow, slower] = [1.0, 2.0, 3.0].map(|by| see(&odds(style, rank, FLORIDA).slowly(by), 1500));
+                let all = |s: &Seen| ALL.into_iter().take(N).map(|f| format!("{f:?} {:.1}", s.all(f))).collect::<Vec<_>>().join(", ");
+                println!("{style:?} {rank}: {} changes: {}\n  {}: {}\n  {}: {}", quick.changes, all(&quick), slow.changes, all(&slow), slower.changes, all(&slower));
+                for s in [&slow, &slower] {
+                    assert_eq!(s.wrong, 0, "{style:?} {rank}");
+                    for f in ALL.into_iter().take(N) {
+                        if (s.all(f) - quick.all(f)).abs() >= 4.0 { bad.push(format!("{style:?} {rank} {f:?}: {} for {}", s.all(f), quick.all(f))); }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
     fn the_clock_can_jump() {
         let odds = odds(FlowStyle::Natural, 5, FLORIDA);
         let mut chain = Chain::begin(Clear, Clear, 1.0, 8 * HOUR, 11);
@@ -1449,6 +1536,16 @@ mod tests {
         for (a, p) in [(0.0, 0.0), (0.25, 0.1), (1.0, 1.0), (0.9, 0.7)] {
             let chain = Chain::begin(Few, Many, a, 1000, 1);
             assert!((chain.done(1000) - a).abs() < 0.02, "{a} {p}");
+        }
+        // Set back, it is as far as it was and goes on in the same way, at any pace.
+        for pace in [Pace::CLOCK, Pace::new((1.0, 3.0))] {
+            let mut chain = Chain::begin(Rain, Clear, 1.0, 20 * HOUR, 5);
+            chain.set_pace(pace, 20 * HOUR);
+            while chain.next(26 * HOUR, &odds, |_| None).is_some() {}
+            let (is, dry) = (chain.done(26 * HOUR), chain.look - pace.of(26 * HOUR));
+            chain.set_clock(26 * HOUR, 3 * HOUR);
+            assert_eq!((chain.done(3 * HOUR), chain.look - pace.of(3 * HOUR)), (is, dry));
+            assert!(chain.next(3 * HOUR, &odds, |_| None).is_none());
         }
         // Another season's weather goes soon, to one of its kind.
         let mut chain = Chain::begin(Overcast, Overcast, 1.0, 0, 1);

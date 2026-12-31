@@ -27,7 +27,7 @@ fn align(n: usize, a: usize) -> usize {
     n.div_ceil(a) * a
 }
 /// FNV-1a, 64-bit.
-pub(super) fn fnv1a(b: &[u8]) -> u64 {
+pub(crate) fn fnv1a(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -270,7 +270,7 @@ pub(super) fn build(patch: &Patch, src: &[u8]) -> Result<Vec<u8>, &'static str> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::patch::{FAR_FIELDS, FAR_FIELDS_BURN, FAR_GRASS, FLAKES, SNOW_PASS};
+    use super::super::patch::{FAR_FIELDS, FAR_FIELDS_BURN, FAR_GRASS, FLAKES, SKY_BLOCKS, SKY_KINDS, SKY_LAYER, SKY_NOW, SNOW_PASS};
     use super::*;
 
     #[test]
@@ -296,8 +296,9 @@ mod tests {
     /// Every jump goes to a part of the tail and every part back behind its jump, with what
     /// the jump moved aside. None is among the exports, where the program's last part begins:
     /// the driver writes them anew for the targets' formats, over a jump as well. Two of the flakes'
-    /// go on further behind, and back from there. And two of the snow pass' are no jumps: it reads all of the
-    /// ground's colour along with the material's number, which it alone had read, and has that from elsewhere then.
+    /// go on further behind, and back from there, the second by way of the tail's end. And four of the snow pass' are no jumps: it reads all of the
+    /// ground's colour along with the material's number, which it alone had read, and has that from elsewhere then; it reads the pattern of
+    /// thin snow in another way; and what it says of the light the ground throws back is not always 0.
     #[test]
     fn the_jumps_meet() {
         let far = [(&FAR_GRASS, 0x670), (&FAR_FIELDS, 0x1088), (&FAR_FIELDS_BURN, 0x10FC)];
@@ -309,28 +310,38 @@ mod tests {
             };
             let mut parts: Vec<(usize, usize)> = Vec::new();
             let others: Vec<usize> = p.edits.iter().filter(|e| to(e.0, e.1).is_none()).map(|e| e.0).collect();
-            assert_eq!(others, if p.hash == SNOW_PASS.hash { vec![0xA4, 0x12C] } else { vec![] });
+            assert_eq!(others, if p.hash == SNOW_PASS.hash { vec![0xA4, 0x12C, 0x121C, 0x1418] } else { vec![] });
             for &(at, b) in p.edits.iter().filter(|e| !others.contains(&e.0)) {
                 parts.push((to(at, b).unwrap() - p.code_size, at + b.len()));
                 assert!(b[4..].chunks(4).all(|w| w == [0, 0, 0x80, 0xBF]));
             }
             parts.sort();
             for (i, &(from, back)) in parts.iter().enumerate() {
-                let end = parts.get(i + 1).map_or(if p.hash == FLAKES.hash { KINDS } else if p.hash == SNOW_PASS.hash { SOLES } else { p.tail.len() }, |n| n.0);
+                let snow = p.hash == SNOW_PASS.hash;
+                let end = parts.get(i + 1).filter(|n| !snow || n.0 != CITY).map_or(if p.hash == FLAKES.hash { KINDS } else if snow && from != CITY { TOPS } else { p.tail.len() }, |n| n.0);
                 let goes = |end: usize| to(p.code_size + end - 4, &p.tail[end - 4..]);
                 let on = BLOOD.iter().position(|b| p.hash == FLAKES.hash && goes(end) == Some(p.code_size + b));
-                assert_eq!(goes(on.map_or(end, |i| *BLOOD.get(i + 1).unwrap_or(&p.tail.len()))), Some(back));
-                let moved = p.from_game.iter().find(|m| (from..end).contains(&m.0)).expect("moved");
+                let end_of = on.map_or(end, |i| *BLOOD.get(i + 1).unwrap_or(&SKY));
+                let last = p.tail.len() - TOGETHER;
+                let by_the_end = p.hash == FLAKES.hash && goes(end_of) == Some(p.code_size + last);
+                assert_eq!((goes(if by_the_end { p.tail.len() } else { end_of }), by_the_end), (Some(back), on == Some(1)));
+                let moved = p.from_game.iter().find(|m| (from..end).contains(&m.0));
+                if snow && from == CITY {
+                    // It takes the place of a wait for some of the reads before it, and waits for all.
+                    assert!(moved.is_none() && back == 0x12D4);
+                    continue;
+                }
+                let moved = moved.expect("moved");
                 assert!(p.edits.iter().any(|e| e.0 == moved.1 && e.1.len() >= moved.2 && e.0 + e.1.len() == back));
                 assert!(p.tail[moved.0..moved.0 + moved.2].iter().all(|b| *b == 0));
             }
         }
     }
 
-    /// Where the snow pass' tail reads the words of a print, once for each of the four that may lie on each other, and where
-    /// it works out what of a car's snow goes first.
-    const SOLES: usize = 23132;
-    const TOPS: usize = 23628;
+    /// Where the snow pass' tail works out what of a car's snow goes first.
+    const TOPS: usize = 36116;
+    /// And where it takes how far a surface may lean and how strong the snow is from the city's numbers.
+    const CITY: usize = 36560;
 
     /// The numbers of a tyre's tread and of a groove are 64 times the blue (of 31) and the green (of 63). Each of the two is
     /// rounded by itself, in each of the four points about a pixel, before it is multiplied: 1984 times the blue would not be.
@@ -347,21 +358,16 @@ mod tests {
         assert_eq!(words.windows(5).filter(|w| one(w)).count(), 8);
     }
 
-    /// Each is led there and back behind what it was, and all four are the same but for their registers: none.
+    /// The six colours of the two words of each of the four prints that may lie on each other are rounded by themselves, before they are put together.
     #[test]
     fn a_prints_words_are_rounded() {
-        let to = |at: usize| {
-            let w = u32::from_le_bytes(SNOW_PASS.tail[at..at + 4].try_into().unwrap());
-            (w >> 16 == 0xBF82).then(|| (at as i64 + 4 + i64::from(w as u16 as i16) * 4) as usize)
+        let words: Vec<u32> = SNOW_PASS.tail.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        // v_fma_f32 v, v, of, 0.5; v_cvt_u32_f32 v, v
+        let rounds = |w: &[u32], of: f32| {
+            let v = w[0] & 255;
+            w[0] >> 8 == 0xD5_4B00 && w[1] >> 9 == 240 << 9 | 255 && w[2] == of.to_bits() && w[3] & 0xFE01_FFFF == 0x7E00_0F00 | v
         };
-        let long = (TOPS - SOLES) / 4;
-        for part in (0..4).map(|n| SOLES + n * long) {
-            let from: Vec<usize> = (0..SOLES).step_by(4).filter(|&at| to(at) == Some(part)).collect();
-            assert_eq!((from.len(), to(part + long - 4)), (1, Some(from[0] + 48)));
-            assert_eq!(SNOW_PASS.tail[part..part + long - 4], SNOW_PASS.tail[SOLES..SOLES + long - 4]);
-            // Six colours: v_rndne_f32.
-            assert_eq!(SNOW_PASS.tail[part..part + long].chunks_exact(4).filter(|w| w[3] == 0x7E && w[1] & 0xFE == 0x46).count(), 6);
-        }
+        assert_eq!([31.0, 63.0].map(|of| words.windows(4).filter(|w| rounds(w, of)).count()), [16, 8]);
     }
 
     /// The part for what goes first is led to where the rule was before, and back behind that. What it takes of a record are
@@ -371,7 +377,7 @@ mod tests {
         let tail = SNOW_PASS.tail;
         let to = |at: usize| (at as i64 + 4 + i64::from(i16::from_le_bytes([tail[at], tail[at + 1]])) * 4) as usize;
         let from: Vec<usize> = (0..TOPS).step_by(4).filter(|&at| tail[at + 2..at + 4] == [0x82, 0xBF] && to(at) == TOPS).collect();
-        assert_eq!((from.len(), to(tail.len() - 4)), (1, from[0] + 36));
+        assert_eq!((from.len(), to(CITY - 4)), (1, from[0] + 36));
         assert!(tail[from[0] + 4..from[0] + 36].chunks(4).all(|w| w == [0, 0, 0x80, 0xBF]));
         // v_add_nc_u32 v45, 29 (32, 33), v44: from the record's first point, four to a block; v_mul_u32_u24 v44, 36, v39.
         let adds: Vec<u8> = tail[TOPS..].chunks_exact(4).filter(|w| w[1..] == [0x58, 0x5A, 0x4A]).map(|w| w[0] - 0x80).collect();
@@ -386,9 +392,14 @@ mod tests {
     /// leaves of it.
     const BLOOD: [usize; 2] = [204, 232];
 
+    /// Where it asks whether a drop is the sky's quad, on the way from the kinds' part, and how long the last part is,
+    /// where such lanes and the flakes come together again before the exports.
+    const SKY: usize = 248;
+    const TOGETHER: usize = 8;
+
     /// The flakes by day are what they were from the start: what was added since is only the glow's
-    /// part at the end, which takes it as many times as the colour says, other kinds of snow, and
-    /// the blood's, which leaves a white one as it is.
+    /// part at the end, which takes it as many times as the colour says, other kinds of snow, the
+    /// blood's, which leaves a white one as it is, and the question for the sky's quad, which no flake is.
     #[test]
     fn the_flakes_by_day_are_as_ever() {
         let old: Vec<u8> = FLAKES.edits.iter().filter(|e| e.0 != 0xCE4).flat_map(|e| [&(e.0 as u32).to_le_bytes(), e.1].concat()).collect();
@@ -403,27 +414,61 @@ mod tests {
         // v12, 1; v_xor_b32 v82, 1, v82).
         let part = &FLAKES.tail[KINDS..BLOOD[0]];
         assert_eq!((&FLAKES.tail[8..16], part.len()), (&[43, 0, 0x82, 0xBF, 0, 0, 0x80, 0xBF][..], 20));
-        assert_eq!((&part[..8], &part[12..]), (&[0x52, 0, 0x48, 0xD5, 0xFF, 0x18, 0x06, 0x02][..], &[0x81, 0xA4, 0xA4, 0x3A, 0xD1, 0xFF, 0x82, 0xBF][..]));
+        assert_eq!((&part[..8], &part[12..16]), (&[0x52, 0, 0x48, 0xD5, 0xFF, 0x18, 0x06, 0x02][..], &[0x81, 0xA4, 0xA4, 0x3A][..]));
+        assert_eq!(leads(BLOOD[0] - 4), SKY as i64);
         assert_eq!(part[8..12], [1, 4, 9, 10].iter().map(|k| 1u32 << k).sum::<u32>().to_le_bytes());
         // How far the colour's second number is below 0, from 0 to 1 (v_max_f32 v84, -v38, -v38 clamp):
         // 0 by 0 or more. The red is taken times 1 less two fifths of it, the others 1 less it.
-        let (much, left) = (&FLAKES.tail[BLOOD[0]..BLOOD[1]], &FLAKES.tail[BLOOD[1]..]);
+        let (much, left) = (&FLAKES.tail[BLOOD[0]..BLOOD[1]], &FLAKES.tail[BLOOD[1]..SKY]);
         assert_eq!(much[..8], [0x54, 0x80, 0x10, 0xD5, 0x26, 0x4D, 0x02, 0x60]);
         assert_eq!((&much[8..16], &much[16..20]), (&[0x56, 0, 0x4B, 0xD5, 0x54, 0xFF, 0xC9, 0x03][..], &(-0.4f32).to_le_bytes()[..]));
         assert_eq!((&much[20..24], much.len()), (&[0xF2, 0xA8, 0xA8, 0x08][..], 28));
         assert_eq!((&left[..12], left.len()), (&[0x56, 0x13, 0x12, 0x10, 0x54, 0x0F, 0x0E, 0x10, 0x54, 0x11, 0x10, 0x10][..], 16));
     }
 
+    /// Where the jump at this place of the flakes' tail leads, counted from the tail's start: less than 0 is in the program.
+    fn leads(at: usize) -> i64 {
+        let w = u32::from_le_bytes(FLAKES.tail[at..at + 4].try_into().unwrap());
+        assert!(matches!(w >> 16, 0xBF82 | 0xBF85), "no jump");
+        at as i64 + 4 + i64::from(w as u16 as i16) * 4
+    }
+
+    /// The sky's quad is told by its kinds, and a drop of any other goes on where the kinds' part went before: v_bfe_u32 v83,
+    /// which, v12, 1; v_cmp_eq_u32_e64 s[92:93], 1, v83; s_and_b64 s[14:15], exec, s[92:93]; s_cbranch_scc1 over an s_branch. At
+    /// the end the lanes of both come together (s_or_b64 exec, exec, s[92:93]) and go to the exports.
+    #[test]
+    fn only_the_kinds_of_the_sky_go_to_its_part() {
+        let part = &FLAKES.tail[SKY..];
+        assert_eq!((&part[..8], &part[8..12]), (&[0x53, 0, 0x48, 0xD5, 0xFF, 0x18, 0x06, 0x02][..], &SKY_KINDS.to_le_bytes()[..]));
+        assert_eq!(part[12..24], [0x5C, 0, 0xC2, 0xD4, 0x81, 0xA6, 0x02, 0, 0x7E, 0x5C, 0x8E, 0x87]);
+        assert_eq!((leads(SKY + 24), leads(SKY + 28)), (SKY as i64 + 32, 16));
+        let last = FLAKES.tail.len() - TOGETHER;
+        assert_eq!((&FLAKES.tail[last..last + 4], leads(last + 4)), (&[0x7E, 0x5C, 0xFE, 0x88][..], 0x21F4 - FLAKES.code_size as i64));
+    }
+
+    /// What the sky shows is read from its two records only: every buffer that is read there is the one of the kinds' numbers
+    /// of the frame (s[64:67]), by an index that is one of the two (v_mov_b32), and within the 32 numbers
+    /// or the two words behind them.
+    #[test]
+    fn the_sky_reads_its_two_records() {
+        let words: Vec<u32> = FLAKES.tail[SKY..].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let reads: Vec<(u32, u32, u32)> = words.windows(2).filter(|w| w[0] >> 26 == 0x38 && w[0] >> 13 & 1 == 1 && w[1] >> 24 == 0x80).map(|w| (w[0] & 0xFFF, w[0] >> 18 & 0x7F, w[1])).collect();
+        for &(at, op, regs) in &reads {
+            // buffer_load_dword, .._dwordx4 and .._dwordx3.
+            let many = [(12, 1), (14, 4), (15, 3)].iter().find(|o| o.0 == op).expect("a load").1;
+            assert!(regs >> 16 & 0x1F == 64 / 4 && at + 4 * many <= if many == 1 { SKY_LAYER as u32 + 4 } else { SKY_NOW as u32 });
+            let index = |record: usize| 0x7E00_0200 | (regs & 0xFF) << 17 | 0x80 + record as u32;
+            assert!(SKY_BLOCKS.iter().any(|r| words.contains(&index(*r))));
+        }
+        assert_eq!([SKY_NOW, SKY_LAYER].map(|w| reads.iter().filter(|r| r.0 == w as u32).count()), [1, 1]);
+    }
+
     /// The outline of a sole lies 7 mm to its inner side, as the soles' own tests have it, for each of the four prints
-    /// that may lie on each other (v_add_f32 v48, -0.007, v48). It was 40.5 m from 0.9.0 to 0.9.2: no print was drawn.
+    /// that may lie on each other, and once more for one that is worn out (v_add_f32 v, -0.007, v). It was 40.5 m from 0.9.0 to 0.9.2: no print was drawn.
     #[test]
     fn a_sole_is_where_its_print_is() {
-        const ADD: [u8; 4] = [0xFF, 0x60, 0x60, 0x06];
-        let by: Vec<f32> = SNOW_PASS.tail.chunks_exact(4).zip(SNOW_PASS.tail[4..].chunks_exact(4))
-            .filter(|(op, _)| *op == ADD)
-            .map(|(_, by)| f32::from_le_bytes(by.try_into().unwrap()))
-            .collect();
-        assert_eq!(by, [3.0, -0.007, -0.007, -0.007, -0.007]);
+        let words: Vec<u32> = SNOW_PASS.tail.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words.windows(2).filter(|w| w[0] & 0xFE00_01FF == 0x0600_00FF && w[1] == (-0.007f32).to_bits()).count(), 8);
     }
 
     /// How much a wheel dug out is read as the points say it: the first of 16 steps is 5 more than the block's height, the
@@ -434,6 +479,28 @@ mod tests {
         let of = |n: f32| ((n / 64.0 + 0.5) * 4.0 - 2.25).clamp(0.0, 1.0);
         assert_eq!([0.0, 4.0, 5.0, 12.0, 20.0, 31.0].map(of), [0.0, 0.0, 0.0625, 0.5, 1.0, 1.0]);
         let there = SNOW_PASS.tail.windows(12).step_by(4).filter(|w| w[1..4] == [0x80, 0x4B, 0xD5] && w[5..8] == [0xED, 0xFD, 0x03] && w[8..] == (-2.25f32).to_le_bytes());
+        assert_eq!(there.count(), 4);
+    }
+
+    /// How dark and how smooth the ground is that tracks bared is read as it is told, from the last of our words: two s_bfe_u32
+    /// (how many bits, from which on), and what a step of each is.
+    #[test]
+    fn wet_ground_is_read_as_it_is_told() {
+        let words: Vec<u32> = SNOW_PASS.tail.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let fields: Vec<usize> = (0..words.len() - 1).filter(|&i| words[i] >> 23 == 0x93C0_0000 >> 23 && words[i] as u16 == 0xFF42).collect();
+        assert_eq!(fields.iter().map(|i| words[i + 1]).collect::<Vec<_>>(), [6 << 16 | 2, 4 << 16 | 8]);
+        let next = &words[fields[1]..][..76];
+        assert_eq!([1.0 / 80.0, -1.0 / 15.0f32].map(|v: f32| next.iter().filter(|w| **w == v.to_bits()).count()), [1, 1]);
+    }
+
+    /// How dirty the snow is is read from a point's blue as the points say it: 14 for the first of 15 steps down to 0 for the last one, and nothing by
+    /// 31. Of the four points about a pixel (each one's v_fma_f32 v, v, by, 1.0 clamp).
+    #[test]
+    fn dirty_snow_is_read_as_it_is_told() {
+        let by = -31.0 / 14.5f32;
+        let of = |blue: u32| (blue as f32 / 31.0 * by + 1.0).clamp(0.0, 1.0);
+        assert!((of(0), of(31)) == (1.0, 0.0) && (0..14).all(|b| of(b) > of(b + 1)) && of(14) > 0.03 && of(15) == 0.0);
+        let there = SNOW_PASS.tail.windows(12).step_by(4).filter(|w| w[1..4] == [0x80, 0x4B, 0xD5] && w[5..8] == [0xFF, 0xC9, 0x03] && w[8..] == by.to_le_bytes());
         assert_eq!(there.count(), 4);
     }
 

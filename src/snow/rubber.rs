@@ -61,7 +61,7 @@ struct Place {
 /// What the snow at a place is like.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Snow {
-    /// Beyond the picture.
+    /// Beyond the picture, or on a road over or below the one it shows there.
     Unknown,
     /// Less of it than elsewhere.
     Thin,
@@ -85,7 +85,7 @@ impl Rubber {
     }
 
     /// Has the marks removed at all places that are covered again. `snow`: what lies at a place; `wheels`: where wheels are.
-    pub(super) fn look(&mut self, now: u64, cam: [f32; 2], snow: impl Fn([f32; 2]) -> Snow, wheels: &[[f32; 2]]) {
+    pub(super) fn look(&mut self, now: u64, cam: [f32; 2], snow: impl Fn([f32; 3]) -> Snow, wheels: &[[f32; 2]]) {
         if self.places.is_empty() || now < self.next {
             return;
         }
@@ -94,7 +94,7 @@ impl Rubber {
         let mut covered = Vec::new();
         self.places.retain(|_, p| {
             let age = now.saturating_sub(p.when);
-            let is = match snow([p.at[0], p.at[1]]) {
+            let is = match snow(p.at) {
                 _ if age < LEAST => false,
                 Snow::Whole => true,
                 // Other wheels may press the new snow there again and again.

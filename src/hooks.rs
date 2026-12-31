@@ -197,7 +197,8 @@ pub static WEATHER: Weather = Weather {
         script_mutex: 0xAAD_44E0,
         atmos_preset_mgr_ptr: 0x856_E340,
         on_mission_flag: 0x9E4_0E38,
-        clock_paused_flag: 0x7F0_28B3,
+        // What PAUSE_CLOCK sets and _IS_CLOCK_PAUSED gives back.
+        clock_paused_flag: 0x92E_0031,
         clock: 0xAB5_CDC0,
         frame_dt: 0xABB_EF4C,
         clock_time_scale: 0xAB4_9E78,

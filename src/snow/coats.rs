@@ -37,7 +37,7 @@ use std::time::Instant;
 use super::super::shed::{Falling, Losing, MOST_CARS, REACH};
 use super::super::{GATHERS, rd};
 use super::marks::{Box3, FAR, box_of, entity_of};
-use super::soles::Mark;
+use super::soles::{MARK_WORDS, Mark};
 use super::wind::Gust;
 use super::{Bubble, Line, PARTS, STEP, Sheet, Stay, WHITE, is_in, stay, stays};
 
@@ -126,8 +126,10 @@ const BACK: f32 = 60.0;
 const LOOK: u64 = 100;
 const LOOK_NEAR: u64 = 25;
 const GONE: u64 = 2000;
-/// One whose wheels were not found for this long is followed without them.
+/// One whose wheels were not found for this long is followed without them, and one that cannot be read is forgotten after that.
 const LOST: u64 = 1000;
+/// Where none was looked at for longer than this (ms), as the worker had to wait or the game stood still, that time is none in which one was not seen.
+const WAITED: u64 = 300;
 /// One first seen standing is looked at so often for a driver, as he may come a moment later.
 const ASKS: u8 = 6;
 /// Its last places are kept for this long (s): the line through them says where it is, as
@@ -137,8 +139,10 @@ const TRAIL: f32 = 0.15;
 const ELSEWHERE: f32 = 15.0;
 /// A picture is seen about so long after its looks (s), in the middle of its time.
 const SEEN: f32 = 0.018;
-/// A picture may come so much later than thought (s).
-const LATE: f32 = 0.15;
+/// A picture may come so much later than thought (s): the worker waits where the game keeps all of the processor busy. That may be for some seconds, and the vehicle
+/// the player goes with is seen all that time: it has its number wherever it can get to in the second of these, at so much more to a side (m/s2) than straight on.
+const LATE: [f32; 2] = [0.6, 3.0];
+const TURNS: f32 = 6.0;
 /// This much more about a vehicle (m), as the pictures only know blocks of 0.47 m.
 const ABOUT: f32 = 0.35;
 /// A block's size (m).
@@ -177,7 +181,7 @@ const APART: [usize; 2] = [16, 8];
 const NO_PRINTS: [u64; TILE[0] * TILE[1] / 16] = [WHITE; TILE[0] * TILE[1] / 16];
 /// Of the prints with words in its tile a vehicle has so many: the newest, as a point's green has a number for each
 /// and 0 for none. The point names a second one by its blue, which is as much more than the second of these as that
-/// one's number is more than the first's. The words are in the two rows below the tile, in the column of their
+/// one's number is more than the first's. The words are in the four rows below the tile, in the column of their
 /// number. The pass has these numbers too.
 const NAMED: usize = 63;
 const MORE: usize = 16;
@@ -262,7 +266,7 @@ struct Tile {
     blocks: Vec<u64>,
     /// The names its points have, and the words below it.
     names: Vec<u16>,
-    words: [Vec<u16>; 2],
+    words: [Vec<u16>; MARK_WORDS],
 }
 
 impl Coat {
@@ -820,6 +824,25 @@ impl Bared {
         Bared { mid, half: [self.half[0] + long, self.half[1] + wide], ..*self }
     }
 
+    /// The same, and of the player's all that he may get to by then as he turns.
+    fn gets_to(&self, from: f32, to: f32) -> Bared {
+        let is = self.over(from, to);
+        let aside = if self.his { (0.5 * TURNS * to * to).min(self.speed[0].hypot(self.speed[1]) * to) } else { 0.0 };
+        Bared { half: [is.half[0], is.half[1] + aside], ..is }
+    }
+
+    /// Whether the player's may get to this place, by how far aside that is; true of all others. (On a bend it gets as far aside as half the square of the way there, over
+    /// the bend's radius.)
+    fn may_get_to(&self, p: [f32; 2]) -> bool {
+        let fast = self.speed[0].hypot(self.speed[1]);
+        if !self.his || fast < STAYS_PUT {
+            return true;
+        }
+        let ([x, y], size) = ([0, 1].map(|i| p[i] - self.mid[i] - self.aside[i]), self.half[0].hypot(self.half[1]) + ABOUT);
+        let aside = (x * self.speed[1] - y * self.speed[0]).abs() / fast;
+        aside <= size + 0.5 * TURNS * ((x.hypot(y) + size) / fast).powi(2)
+    }
+
     /// Whether the small picture is to have it at another place now.
     pub(super) fn moves(&self) -> bool {
         self.moved && self.speed[0].hypot(self.speed[1]) > 0.3 && self.lone() == 0
@@ -1036,7 +1059,7 @@ fn drawn(prints: &[Line], apart: u8, now: u64, bubble: Bubble) -> Vec<u64> {
         let [a, b] = [l.a, l.b].map(|p| p.map(|v| whole(v * by)));
         // Where the points are far apart, no thinner than they can show.
         // Not as high as in the world: on a car none lies over another.
-        s.mark(&Line { a, b, half: l.half * by.max(1.0), z: [0; 2], tread: [0; 2], ..*l }, None);
+        s.mark(&Line { a, b, half: l.half * by.max(1.0), z: [0; 2], pass: 0, tread: [0; 2], ..*l }, None);
     }
     for (i, c) in s.cover.iter_mut().enumerate() {
         *c = (*c).max(THIN.0 + (THIN.1 * (super::grain_at((i % long) as i64, (i / long) as i64) + 1.0)) as u8);
@@ -1048,7 +1071,7 @@ fn drawn(prints: &[Line], apart: u8, now: u64, bubble: Bubble) -> Vec<u64> {
 }
 
 /// Which of these prints the points of a tile name, so far apart on the vehicle (m), and the words of all of them.
-fn named(mut marks: Vec<Mark>, apart: f32) -> (Vec<u16>, [Vec<u16>; 2]) {
+fn named(mut marks: Vec<Mark>, apart: f32) -> (Vec<u16>, [Vec<u16>; MARK_WORDS]) {
     let [long, wide] = TILE;
     // Those close to each other have numbers close to each other.
     marks.sort_by(|a, b| a.mid[0].total_cmp(&b.mid[0]));
@@ -1059,10 +1082,10 @@ fn named(mut marks: Vec<Mark>, apart: f32) -> (Vec<u16>, [Vec<u16>; 2]) {
         // The tile's first row is the vehicle's left side.
         let mid = [m.mid[0] / apart + half[0], half[1] - m.mid[1] / apart];
         let to = |v: f32, n: usize| v.clamp(0.0, n as f32 - 1.0) as usize;
-        let by = 0.2 / apart + 1.5;
+        let (by, inside) = (0.2 / apart + 1.5, m.outline());
         for y in to(mid[1] - by, wide)..=to(mid[1] + by, wide) {
             for x in to(mid[0] - by, long)..=to(mid[0] + by, long) {
-                let is = |dx: f32, dy: f32, by: f32| m.inside([(x as f32 + dx - half[0]) * apart, (half[1] - y as f32 - dy) * apart]) > -by;
+                let is = |dx: f32, dy: f32, by: f32| inside([(x as f32 + dx - half[0]) * apart, (half[1] - y as f32 - dy) * apart]) > -by;
                 if !is(0.0, 0.0, round + apart * 0.71) {
                     continue;
                 }
@@ -1100,14 +1123,23 @@ fn named(mut marks: Vec<Mark>, apart: f32) -> (Vec<u16>, [Vec<u16>; 2]) {
             *name = (one.0 as u16 + 1) << 5 | (other + MORE - one.0) as u16;
         }
     }
-    let of = |i: usize| std::iter::once(0).chain(marks.iter().map(|m| m.words([long, wide].map(|n| n as f32 * apart))[i])).collect();
-    (names, [of(0), of(1)])
+    let words: Vec<_> = marks.iter().map(|m| m.words([long, wide].map(|n| n as f32 * apart))).collect();
+    (names, std::array::from_fn(|i| std::iter::once(0).chain(words.iter().map(|w| w[i])).collect()))
 }
 
 /// Lowers a block's blue to this; notes in `was` what it was.
 fn blue(packed: &mut [u64], i: usize, to: u64, was: &mut Vec<(usize, u64)>) {
     let old = packed[i];
     if to < old & 0x1F {
+        was.push((i, old));
+        packed[i] = old & !(0x1F | 0x1F << 16) | to | to << 16;
+    }
+}
+
+/// Has a block's blue say this; notes in `was` what it was.
+fn says_now(packed: &mut [u64], i: usize, to: u64, was: &mut Vec<(usize, u64)>) {
+    let old = packed[i];
+    if to != old & 0x1F {
         was.push((i, old));
         packed[i] = old & !(0x1F | 0x1F << 16) | to | to << 16;
     }
@@ -1256,10 +1288,11 @@ impl<'a> Over<'a> {
 /// another one, as seen from the camera's height, has no part in the blocks that one is on. Where two reach into each other
 /// it is of the one it is farther inside of. Where nobody is, one that
 /// may come there up to `late` after that has it: a picture may be late, and without a number the snow would be another
-/// one for that time. Those in `whole` have all their snow, so nothing is said of them; `its` gets the blocks of `cars`,
-/// each with what is to be said of it.
-fn share<'a>(cars: &[(&'a Bared, u64)], whole: impl Iterator<Item = &'a Bared>, (from, to, late): (f32, f32, f32), corner: [f32; 2], blocks: usize, mut its: impl FnMut(usize, u64)) {
-    let one = |(c, says): (&'a Bared, Option<u64>)| (Over::new(c, from, to), says, c.reach(to + late));
+/// one for that time. The first of these is for all but the player's, whose own is the second; where both may come it is of the other one. Those in `whole` have all
+/// their snow, so nothing is said of them; `its` gets the blocks of `cars`, each with what is to be said of it.
+fn share<'a>(cars: &[(&'a Bared, u64)], whole: impl Iterator<Item = &'a Bared>, (from, to, late): (f32, f32, [f32; 2]), corner: [f32; 2], blocks: usize, mut its: impl FnMut(usize, u64)) {
+    let late = |c: &Bared| late[usize::from(c.his)];
+    let one = |(c, says): (&'a Bared, Option<u64>)| (Over::new(c, from, to), says, c.reach(to + late(c)));
     let all: Vec<(Over, Option<u64>, f32)> = cars.iter().map(|&(c, says)| (c, Some(says))).chain(whole.map(|c| (c, None))).map(one).collect();
     let close = |(a, _, far): &(Over, Option<u64>, f32), (b, _, by): &(Over, Option<u64>, f32)| (0..2).all(|i| (a.of.mid[i] - b.of.mid[i]).abs() < far + by);
     // Which one is under which, and that is seen.
@@ -1269,15 +1302,22 @@ fn share<'a>(cars: &[(&'a Bared, u64)], whole: impl Iterator<Item = &'a Bared>, 
         under.extend(more.map(|(j, b)| if a.0.of.level <= b.0.of.level { (j, i) } else { (i, j) }));
     }
     let mut beside: Vec<usize> = Vec::new();
-    for (i, c) in all.iter().enumerate() {
+    // (What is said last of a block counts: so the nearest come last, and his comes first.)
+    let his = (0..cars.len()).filter(|&i| cars[i].0.his);
+    for i in his.chain((0..cars.len()).rev().filter(|&i| !cars[i].0.his)) {
+        let c = &all[i];
         let (car, Some(says), _) = c else { break };
         beside.clear();
         beside.extend((0..all.len()).filter(|&j| j != i && all[j].1 != Some(*says) && close(c, &all[j])));
-        car.of.over(from - late * 0.25, to + late).blocks(corner, blocks, |block| {
-            if beside.is_empty() {
+        let late = late(car.of);
+        car.of.gets_to(from - late.min(LATE[0]) * 0.25, to + late).blocks(corner, blocks, |block| {
+            if beside.is_empty() && !car.of.his {
                 return its(block, *says);
             }
             let p = [corner[0] + ((block % blocks) as f32 + 0.5) * BLOCK, corner[1] + ((blocks - block / blocks) as f32 - 0.5) * BLOCK];
+            if !car.of.may_get_to(p) {
+                return;
+            }
             let own = car.on(p)[0];
             let hidden = |i: usize| under.iter().any(|u| u.0 == i && all[u.1].0.on(p)[1] >= 0.5);
             let less = |j: usize| {
@@ -1299,13 +1339,17 @@ pub(super) fn said_far(cars: &[Bared]) -> u64 {
 }
 
 /// Puts what is left on `cars` into the large picture's blocks (both their colours have the same); notes in `was` what they
-/// were. `whole`: see [`share`].
-pub(super) fn put_far(cars: &[Bared], whole: &[Bared], (from, to): (f32, f32), packed: &mut [u64], corner: [f32; 2], blocks: usize, was: &mut Vec<(usize, u64)>) {
+/// were. `whole`: see [`share`]. A block that is `beyond` says nothing of the ground there.
+pub(super) fn put_far(cars: &[Bared], whole: &[Bared], (from, to): (f32, f32), packed: &mut [u64], corner: [f32; 2], blocks: usize, was: &mut Vec<(usize, u64)>, beyond: impl Fn(usize) -> bool) {
     // One over a car would take that one's snow; from far off nobody sees which snow is on it. One with prints alone has
     // all its snow here.
     let own: Vec<(&Bared, u64)> = cars.iter().filter(|c| !c.above && c.blue < FULL).map(|c| (c, c.blue)).collect();
     let whole = cars.iter().filter(|c| !c.above && c.blue >= FULL).chain(whole);
-    share(&own, whole, (from, to, 0.0), corner, blocks, |i, to| blue(packed, i, to, was));
+    share(&own, whole, (from, to, [0.0; 2]), corner, blocks, |i, to| {
+        if !beyond(i) {
+            blue(packed, i, to, was);
+        }
+    });
 }
 
 /// Puts the numbers and the records of `cars` into the small picture; notes in `was` what
@@ -1316,7 +1360,7 @@ pub(super) fn put_all(cars: &[Bared], whole: &[Bared], (from, to): (f32, f32), p
     let own: Vec<(&Bared, u64)> = cars.iter().zip(numbers.iter().copied()).filter_map(|(c, n)| Some((c, n? as u64))).filter(|(c, _)| c.has_its_place()).collect();
     // One without a number has all its snow, too.
     let whole = whole.iter().chain(cars.iter().zip(&numbers).filter(|(c, n)| n.is_none() && c.has_its_place()).map(|(c, _)| c));
-    share(&own, whole, (from, to, LATE), corner, blocks, |i, n| blue(packed, i, n, was));
+    share(&own, whole, (from, to, LATE), corner, blocks, |i, n| says_now(packed, i, n, was));
     // The picture's first row of blocks is farther out than it is ever used.
     for (n, c) in said.iter().enumerate() {
         let w = c.words(corner);
@@ -1574,10 +1618,13 @@ pub(super) struct Coats {
     /// The bubble in which prints stay longer, now and as it was at the last look.
     pub(super) bubble: Bubble,
     was: Bubble,
-    /// When he slept last (ms).
+    /// When he slept last (ms), and when he last loaded a game.
     slept: Option<u64>,
+    loaded: Option<u64>,
     /// Those with all their snow close to one with less, as they stood at the last look.
     pub(super) whole: Vec<Bared>,
+    /// How long nothing was looked at before this round (ms), if that is long ([`Self::begins`]).
+    waited: u64,
 }
 
 /// Since when a vehicle is where it was first seen. For those on wheels [`super::marks::Marks`] alone decides, as the ground
@@ -1624,9 +1671,37 @@ fn pose_of(sides: &Box3, [right, ahead]: &[[f32; 4]; 2], at: [f32; 3]) -> Pose {
 }
 
 impl Coats {
+    /// A round of looks begins. If the last one is long ago nobody was gone meanwhile: that time counts as one look, for each such round, so that what is gone is let go of
+    /// also where all of them are late.
+    pub(super) fn begins(&mut self, now: u64) {
+        let since = self.then.map_or(0, |t| now.saturating_sub(t));
+        self.waited = if since > WAITED { since } else { 0 };
+        if self.waited > 0 {
+            self.all.values_mut().for_each(|c| c.looked += since - LOOK);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.all.clear();
         self.then = None;
+    }
+
+    /// Another game was loaded: none of the vehicles is the one it was, whatever the memory says.
+    pub(super) fn loaded(&mut self, now: u64) {
+        self.clear();
+        (self.slept, self.loaded) = (None, Some(now));
+    }
+
+    /// The game gives the wheels' set of a vehicle that is gone to the next one it makes. What was the first one's may still be in
+    /// memory as it was: so its coat would stay, and the other one, whose wheels these are now, had none and all its snow. It is let go of
+    /// here, or followed without wheels if it has less than all its snow and may be there still.
+    fn of_another(&mut self, set: usize, now: u64) {
+        let is = |c: &Coat| set != c.entity && entity_of(set).is_some_and(|entity| entity != c.entity);
+        let Some(was) = self.all.get(&set).is_some_and(is).then(|| self.all.remove(&set)).flatten() else { return };
+        let lately = self.loaded.is_some_and(|at| now.saturating_sub(at) < WAKES);
+        if was.drive.gone > 0.0 && !lately && pose(was.entity, was.id).is_some() && !self.all.values().any(|c| c.entity == was.entity) {
+            self.all.insert(was.entity, Coat { far: FAR, looked: now, ..was });
+        }
     }
 
     /// Vehicles that may have no wheels, or none that are followed, as a helicopter in the air: all
@@ -1690,6 +1765,7 @@ impl Coats {
     /// to where it was first seen, there is no more on it than fell since ([`super::marks::Marks::since`]).
     pub(super) fn look(&mut self, base: usize, set: usize, near: bool, since: Since, now: u64) {
         let came = since == Since::Came;
+        self.of_another(set, now);
         if self.all.get(&set).is_some_and(|c| now.saturating_sub(c.looked) < if near { LOOK_NEAR } else { LOOK }) {
             return;
         }
@@ -1703,7 +1779,9 @@ impl Coats {
                 known.and_then(|key| self.all.remove(&key)).inspect(|_| found = true).or_else(|| Coat::new((entity, id), box_of(base, entity)?, now))
             };
             let mut new = new();
-            if let Some(c) = new.as_mut().filter(|c| (came || since == Since::Drove && !found) && c.whole) {
+            // One whose wheels go round drives, and did not stand there before the snow.
+            let drives = || !found && since != Since::Stood && goes(set).is_some_and(|fast| fast > STANDS);
+            if let Some(c) = new.as_mut().filter(|c| c.whole && (came || since == Since::Drove && !found || drives())) {
                 c.caught(self.fell);
             }
             if let Some(c) = &mut new {
@@ -1713,14 +1791,19 @@ impl Coats {
             return;
         };
         let Some((m, at)) = pose(c.entity, c.id) else {
-            self.all.remove(&set);
+            // What cannot be read for a moment is still there, but with another number it is another one.
+            if rd::<u32>(c.entity + 0x9C).is_some_and(|id| id != c.id) || now.saturating_sub(c.looked) >= LOST {
+                self.all.remove(&set);
+            }
             return;
         };
         if came && c.whole {
             c.caught(self.fell);
         }
         let when = super::super::instant();
-        let away = now.saturating_sub(c.looked) > 1500 || (at[0] - c.at[0]).hypot(at[1] - c.at[1]) > 15.0;
+        // (So far it may have gone by itself.)
+        let far = ELSEWHERE + c.speed.map_or(0.0, |v| v[0].hypot(v[1])) * 1.5 * self.waited as f32 / 1000.0;
+        let away = now.saturating_sub(c.looked) > 1500 || (at[0] - c.at[0]).hypot(at[1] - c.at[1]) > far;
         (c.at, c.looked) = ([at[0], at[1]], now);
         // How far up its top faces: 1 as it stands, 0 on its side.
         let up = m[0][0] * m[1][1] - m[0][1] * m[1][0];
@@ -1883,6 +1966,14 @@ impl Coats {
         false
     }
 
+    /// None has prints of hands any more.
+    pub(super) fn without_hands(&mut self) {
+        for c in self.all.values_mut().filter(|c| c.prints.iter().any(Line::is_hand)) {
+            c.prints.retain(|l| !l.is_hand());
+            c.tile.looks = 0;
+        }
+    }
+
     /// Whether somebody whose middle is there may touch one that stands, or be on it.
     pub(super) fn beside(&self, at: [f32; 3]) -> bool {
         let near = |c: &Coat| c.within(at, ARMS).is_some_and(|(_, [_, _, up])| (c.sides[0][2]..c.sides[1][2] + ARMS * 2.0).contains(&up));
@@ -2017,7 +2108,7 @@ impl Coats {
         let own: Vec<usize> = out.iter().zip(own).filter(|(_, own)| *own).map(|(b, _)| b.who.entity).collect();
         self.all.values_mut().for_each(|c| c.alone = own.contains(&c.entity));
         out.retain(|b| b.own || b.his || b.record.tile != 0);
-        let reach: Vec<f32> = out.iter().map(|b| b.reach(SEEN_FAR)).collect();
+        let reach: Vec<f32> = out.iter().map(|b| b.reach(if b.his { LATE[1] + SEEN } else { SEEN_FAR.max(LATE[0]) + SEEN })).collect();
         let beside = |c: &Coat| {
             let (at, by) = (c.middle(), c.reach());
             out.iter().zip(&reach).any(|(b, far)| b.who.entity != c.entity && (0..2).all(|i| (b.mid[i] - at[i]).abs() < by + far))
@@ -2070,7 +2161,7 @@ impl Coats {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::Whose;
-    use super::super::soles::{HAND, LARGE, RIGHT, SOLE};
+    use super::super::soles::{self, HAND, RIGHT, SOLE, shoe};
     use super::*;
     use std::time::Duration;
 
@@ -2219,7 +2310,7 @@ pub(super) mod tests {
         packed[5] = 0;
         let kept = packed.clone();
         let mut was = Vec::new();
-        put_far(&[b], &[], (0.0, 0.0), &mut packed, from, blocks, &mut was);
+        put_far(&[b], &[], (0.0, 0.0), &mut packed, from, blocks, &mut was, |_| false);
         let on = |p: [f32; 2]| packed[(blocks - 1 - (p[1] / (STEP * 4.0)) as usize) * blocks + (p[0] / (STEP * 4.0)) as usize] & 0x1F;
         assert_eq!([on([10.0, 20.0]), on([11.3, 21.7]), on([8.7, 18.3])], [NONE; 3]);
         assert_eq!([on([12.5, 23.3]), on([12.0, 18.5]), on([8.0, 21.5])], [FULL; 3]);
@@ -2411,7 +2502,7 @@ pub(super) mod tests {
                 cars.iter_mut().filter(|c| c.who.entity == 2).for_each(|c| c.speed = [fast, 0.0]);
                 let (mut packed, mut far) = (vec![WHITE; blocks * blocks], vec![WHITE; blocks * blocks]);
                 put_all(&cars, &all.whole, (-0.03, 0.09), &mut packed, from, blocks, &mut Vec::new());
-                put_far(&cars, &all.whole, (-0.1, 0.32), &mut far, from, blocks, &mut Vec::new());
+                put_far(&cars, &all.whole, (-0.1, 0.32), &mut far, from, blocks, &mut Vec::new(), |_| false);
                 let own = cars.iter().find(|c| c.who.entity == 1).unwrap_or(all.whole.first().unwrap_or(&cars[0]));
                 let [part, _] = wrong(own, 0.0, &packed, from);
                 assert!(part <= 0.05, "{gone} {step}: {:.0} % of its roof", part * 100.0);
@@ -2424,6 +2515,116 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// The worker may have to wait for some seconds, and his car is seen all that time: it has its own number wherever it gets to till then, straight on, in a bend and
+    /// as it brakes. What stands by the way with all its snow keeps that, and another one that comes his way has its own number for as long as is usual.
+    #[test]
+    fn a_late_picture_still_knows_his_car() {
+        let (blocks, from) = (super::super::NEAR_SIDE / 4, [-60.0, -60.0]);
+        let number = |packed: &[u64], b: &Bared| {
+            let mut on = std::collections::BTreeMap::new();
+            b.blocks(from, blocks, |i| if within(b, i, from) { *on.entry(packed[i] & 31).or_insert(0) += 1 });
+            on
+        };
+        let mut most = 0;
+        for fast in [0.0f32, 1.0, 6.0, 14.0, 30.0] {
+            for side in [-5.5f32, -2.0, 0.0, 3.0, 5.5] {
+                let mut all = Coats { lies: 1.0, his: Some(1), ..Coats::default() };
+                all.all.insert(1, stands(1, [2.4, 1.0], [-50.0, 0.0, 0.0, 0.0, 0.0, 0.6]));
+                // A row of parked ones on either side of the street, and one that comes the other way.
+                let row: Vec<usize> = (0..14).collect();
+                all.all.extend(row.iter().map(|&n| (10 + n, stands(10 + n, [2.3, 0.95], [-46.0 + n as f32 * 7.0, if n % 2 == 0 { -5.0 } else { 6.0 }, 0.1, 0.0, 0.0, 0.6]))));
+                all.all.insert(2, stands(2, [2.4, 1.0], [20.0, 3.0, 3.1, 0.0, 0.0, 0.6]));
+                for (n, v) in [(1, fast), (2, -14.0)] {
+                    let c = all.all.get_mut(&n).unwrap();
+                    (c.drive.gone, c.left, c.speed) = (1.0, 0.0, Some([v, 0.0]));
+                }
+                let mut cars = all.seen_by([-56.0, 0.0, 3.0], false, 1.0, 1000, |c| Some(stood(&c.drive.trail.back().unwrap().1)));
+                cars.iter_mut().for_each(|c| c.speed = [if c.who.entity == 1 { fast } else { -14.0 }, 0.0]);
+                assert!(cars.iter().filter(|c| c.his).count() == 1 && cars.len() == 2);
+                let (mut packed, mut was) = (vec![WHITE; blocks * blocks], Vec::new());
+                let begun = Instant::now();
+                put_all(&cars, &all.whole, (-0.03, 0.08), &mut packed, from, blocks, &mut was);
+                most = most.max(begun.elapsed().as_micros());
+                let [his, other] = [1, 2].map(|n| *cars.iter().find(|c| c.who.entity == n).unwrap());
+                let of = |b: &Bared| number(&packed, b).into_iter().max_by_key(|n| n.1).unwrap().0;
+                let (own, others) = (of(&his), of(&other));
+                assert!(own != others && own != NOBODY && others != NOBODY);
+                for ms in (0..=2900).step_by(50) {
+                    let t = ms as f32 / 1000.0;
+                    // It turns as hard as snow lets it, or slows down.
+                    let (turn, mid) = if side == 3.0 || fast < 0.5 {
+                        let gone = if t < fast / 5.0 { fast * t - 2.5 * t * t } else { fast * fast / 10.0 };
+                        (0.0, [his.mid[0] + gone, his.mid[1]])
+                    } else {
+                        // (No car turns within less than 5 m.)
+                        let by = (side / fast).clamp(-fast / 5.0, fast / 5.0);
+                        let turn = by * t;
+                        (turn, if by == 0.0 { [his.mid[0] + fast * t, his.mid[1]] } else { [his.mid[0] + fast / by * turn.sin(), his.mid[1] + fast / by * (1.0 - turn.cos())] })
+                    };
+                    let is = Bared { mid, turn, ahead: [turn.cos(), turn.sin()], ..his };
+                    if !(0..2).all(|i| (mid[i] - from[i] - SPAN * 0.5).abs() < SPAN * 0.5 - 4.0) || all.whole.iter().any(|w| !clear(&is, w, 0.5)) || !clear(&is, &other.over(0.0, 0.7), 0.5) {
+                        continue;
+                    }
+                    let on = number(&packed, &is);
+                    assert!(on.len() == 1 && on.contains_key(&own), "{fast} m/s, {side} m/s2 to a side, after {t}: {on:?} of {own}");
+                }
+                // The other one within its time, and all that stand.
+                for t in [0.0, 0.2, 0.4, 0.6] {
+                    let on = number(&packed, &other.over(t, t));
+                    assert!(all.whole.iter().any(|w| !clear(&other.over(t, t), w, 0.5)) || on.len() == 1 && on.contains_key(&others), "{fast} {side}: {on:?} of {others} after {t}");
+                }
+                for w in &all.whole {
+                    let on = number(&packed, w);
+                    let nobodys = on.get(&NOBODY).copied().unwrap_or(0);
+                    assert!(!clear(w, &his, 0.3) || !clear(w, &other.over(-0.1, 0.7), 0.3) || nobodys == on.values().sum::<i32>(), "{fast} {side}: one that stands has {on:?}");
+                }
+                assert!(all.whole.len() >= if fast >= 14.0 { 10 } else { 1 }, "{}", all.whole.len());
+            }
+        }
+        println!("at most {most} us");
+    }
+
+    /// While nothing is looked at for a while, as the worker waits, none of them goes: each has what it had. One that could not be read for a moment is still there, too.
+    #[test]
+    fn a_wait_takes_none_away() {
+        let mut all = Coats { lies: 1.0, ..Coats::default() };
+        let mut one = stands(1, [2.4, 1.0], [0.0; 6]);
+        (one.drive.gone, one.left, one.looked) = (0.4, 0.6, 10_000);
+        all.all.insert(1, one);
+        let at = |c: &Coat| Some(stood(&c.drive.trail.back().unwrap().1));
+        all.begins(10_000);
+        assert_eq!((all.seen_by([0.0; 3], false, 1.0, 10_000, at).len(), all.waited), (1, 0));
+        // A round each 100 ms without it, then 6 s in which there was none.
+        for now in [10_100, 10_200, 16_200] {
+            all.begins(now);
+            assert_eq!(all.seen_by([0.0; 3], false, 1.0, now, at).len(), 1, "{now}");
+        }
+        // (It was last looked at 200 ms before the wait, and that is one look more.)
+        assert_eq!((all.waited, all.all[&1].drive.gone, all.all[&1].looked), (6000, 0.4, 15_900));
+        // One that is not seen in all of the rounds goes as ever.
+        (1..=19).for_each(|i| _ = (all.begins(16_200 + i * 100), all.seen_by([0.0; 3], false, 1.0, 16_200 + i * 100, at)));
+        assert!(all.all.is_empty());
+    }
+
+    /// Where every round is late, those that are still looked at stay, and those that are gone are let go of: else there would be more and more of them.
+    #[test]
+    fn what_is_gone_is_let_go_of_though_every_round_is_late() {
+        let mut all = Coats { lies: 1.0, ..Coats::default() };
+        let at = |c: &Coat| Some(stood(&c.drive.trail.back().unwrap().1));
+        let mut most = 0;
+        for round in 0..200usize {
+            let now = 10_000 + round as u64 * 400;
+            all.begins(now);
+            // Another one comes in each round, and is looked at in ten of them.
+            all.all.insert(round, Coat { looked: now, ..stands(round, [2.4, 1.0], [round as f32 * 8.0, 0.0, 0.0, 0.0, 0.0, 0.6]) });
+            all.all.iter_mut().filter(|(n, _)| **n + 10 > round).for_each(|(_, c)| c.looked = now);
+            all.seen_by([0.0; 3], false, 1.0, now, at);
+            assert!((round.saturating_sub(9)..=round).all(|n| all.all.contains_key(&n)), "{round}");
+            most = most.max(all.all.len());
+        }
+        assert!(most <= 40, "{most}");
     }
 
     /// The boxes of two that touch reach into each other, as they are larger than what is seen: neither is over the other. One
@@ -3153,6 +3354,40 @@ pub(super) mod tests {
         [entity, set]
     }
 
+    /// The set of wheels of one that is gone is another one's by now, and what was the first one's is in memory as it was: the other one has a coat
+    /// of its own and loses snow as it drives. After a load nothing is left of the first one.
+    #[test]
+    fn a_vehicle_with_the_wheels_of_another_one_has_its_own_snow() {
+        let (cam, car) = ([0.0, 0.0, 10.0], [[-1.0, -2.4, -0.6, 0.0], [1.0, 2.4, 0.8, 0.0]]);
+        for loaded in [false, true] {
+            let at = |x: f32, y: f32| leans(0.0, 0.0, 0.0, [x, y, 1.0]);
+            let ([first, set], [other, _]) = (there(11, false, car, at(-30.0, 0.0)), there(12, false, car, at(5.0, 0.0)));
+            let mut all = Coats { lies: 1.0, ..Coats::default() };
+            all.look(0, set, true, Since::Stood, 1000);
+            all.all.get_mut(&set).unwrap().drive.gone = 0.5;
+            super::super::super::there(set + 8, other | 1);
+            if loaded {
+                all.loaded(1900);
+            }
+            all.look(0, set, true, Since::Stood, 2000);
+            all.look(0, set, true, Since::Stood, 2100);
+            let c = &all.all[&set];
+            assert!(c.entity == other && c.whole && c.drive.gone == 0.0 && c.sides == car, "{loaded}");
+            assert!(all.all.get(&first).map(|c| (c.entity, c.drive.gone)) == (!loaded).then_some((first, 0.5)) && all.all.len() == 2 - usize::from(loaded), "{loaded}");
+            // It sets off, and has a record from then on.
+            for i in 1..60u64 {
+                there(12, false, car, at(5.0, i as f32 * 2.0));
+                super::super::super::REAL.set(Some(super::super::super::instant() + Duration::from_millis(100)));
+                all.look(0, set, true, Since::Stood, 2100 + i * 100);
+                all.his = Some(other);
+                let is = all.seen_by(cam, false, 1.0, 2100 + i * 100, |c| pose(c.entity, c.id));
+                assert!(is.iter().any(|b| b.who.entity == other && b.own == (i > 0)), "{loaded} {i}");
+            }
+            assert!(all.all[&set].drive.gone > 0.1, "{loaded}: {}", all.all[&set].drive.gone);
+            super::super::super::REAL.set(None);
+        }
+    }
+
     /// A helicopter on skids has a coat by itself, one with wheels only one, whoever finds it first; it
     /// is followed in the air where its wheels are not, and leaves its snow behind as a car does.
     #[test]
@@ -3705,7 +3940,7 @@ pub(super) mod tests {
             let cars = all.seen_by([0.0, 0.0, high + 4.0], false, 1.0, 1000, there);
             let packed = picture(&mut all, &cars, from, 1000);
             let mut far = vec![WHITE; packed.len()];
-            put_far(&cars, &[], (0.0, 0.0), &mut far, from, super::super::NEAR_SIDE / 4, &mut Vec::new());
+            put_far(&cars, &[], (0.0, 0.0), &mut far, from, super::super::NEAR_SIDE / 4, &mut Vec::new(), |_| false);
             let mut riders = Riders::default();
             riders.now(&cars);
             let pose = |w: &Who| all.all.values().find(|c| c.entity == w.entity).map(|c| c.drive.trail.back().unwrap().1);
@@ -4212,11 +4447,14 @@ pub(super) mod tests {
         }
     }
 
-    /// The line a shoe or a hand (`kind`) leaves there on a car, pointing so far to the left of the way that faces.
+    /// The line a shoe or a hand (`kind`) leaves there on a car, pointing so far to the left of the way that faces: at each place another shoe, or a hand that lies
+    /// another way.
     fn step(p: &Pose, at: [f32; 3], turn: f32, kind: u16, now: u64) -> Line {
         let d = [turn.cos(), turn.sin()].map(|v| v * if kind & HAND != 0 { 0.095 } else { 0.07 });
         let [a, b] = [-1.0, 1.0].map(|by: f32| world(p, [at[0] + d[0] * by, at[1] + d[1] * by, at[2]]));
-        Line { tread: [kind, 0], a: [a[0], a[1]], b: [b[0], b[1]], z: [a[2], b[2]].map(super::super::high), ..print(a, [1.0, 0.0], now) }
+        let of = (at[0] * 50.0).round() as i64;
+        let (pass, shoe) = if kind & HAND != 0 { (u64::from(soles::Pose::at([at[0], at[1]]).0), 0) } else { (0, shoe(of.rem_euclid(4) as u16, of.div_euclid(4).rem_euclid(8) as u16)) };
+        Line { pass, tread: [kind, shoe], a: [a[0], a[1]], b: [b[0], b[1]], z: [a[2], b[2]].map(super::super::high), ..print(a, [1.0, 0.0], now) }
     }
 
     /// The small picture with a colour for each point, with these in it, and what is noted to take that out again.
@@ -4240,7 +4478,7 @@ pub(super) mod tests {
         let point = |x: usize, y: usize| fine[(tile / 4 * 32 + 4 + y) * super::super::NEAR_SIDE + (tile % 4 * 64 + 896) % 1024 + x];
         let name = point(x + usize::from(x % 4 == 0 && y % 4 == 0), y);
         let (first, more) = (usize::from(name >> 5 & 63), usize::from(name & 31));
-        let one = |n: usize| Mark::read([point(n, 24), point(n, 25)], [64.0 * apart, 24.0 * apart]);
+        let one = |n: usize| Mark::read([24, 25, 26, 27].map(|row| point(n, row)), [64.0 * apart, 24.0 * apart]);
         (apart, [first, first + more - 16][..if first == 0 { 0 } else { 1 + usize::from(more != 16) }].iter().map(|n| one(*n)).collect())
     }
 
@@ -4260,7 +4498,7 @@ pub(super) mod tests {
             let mut all = Coats { lies: 1.0, ..Coats::default() };
             all.all.insert(1, stands(5, half, p));
             let side = half[1] - 0.3;
-            let steps = [([half[0] - 0.5, 0.3, 0.4], 0.4, SOLE | LARGE), ([0.25, -0.3, 0.9], -1.9, SOLE | RIGHT), ([-0.2, side, 0.9], -1.4, HAND), ([-0.6, side, 0.9], -1.7, HAND | RIGHT), ([0.5 - half[0], -side, 0.6], 3.0, SOLE | LARGE | RIGHT)];
+            let steps = [([half[0] - 0.5, 0.3, 0.4], 0.4, SOLE), ([0.25, -0.3, 0.9], -1.9, SOLE | RIGHT), ([-0.2, side, 0.9], -1.4, HAND), ([-0.6, side, 0.9], -1.7, HAND | RIGHT), ([0.5 - half[0], -side, 0.6], 3.0, SOLE | RIGHT)];
             assert!(steps.iter().all(|s| all.takes(&step(&p, s.0, s.1, s.2, 1000))));
             let own: Vec<Mark> = all.all[&1].prints.iter().filter_map(|l| Mark::of(l, 0.0)).collect();
             assert!(own.len() == 5 && own.iter().zip(&steps).all(|(m, s)| (m.mid[0] - s.0[0]).hypot(m.mid[1] - s.0[1]) < 0.02));
@@ -4306,19 +4544,19 @@ pub(super) mod tests {
         let mut all = Coats { lies: 1.0, ..Coats::default() };
         all.all.insert(1, stands(5, [2.3, 0.95], p));
         let mut him = super::super::hands::Touch::default();
-        for i in 0..20u16 {
-            // They tremble as they are read.
-            let (up, by) = (f32::from(i) * 0.036, if i % 2 == 0 { 0.012 } else { -0.012 });
-            let bones = [[0.15, 1.05, -0.4 + up], [-0.15, 1.05, -0.4 + up], [0.2 + by, 0.64, 1.04], [-0.2 + by, 0.64, 1.04], [0.0, 1.0, 0.45 + up], [0.0, 0.92, 0.95 + up]];
-            let left = him.look(&bones.map(|b| Some(world(&p, b))), |q| all.holds(q), false, 0.04, 1000 + u64::from(i) * 40, Whose::Player);
+        for i in 0..22u16 {
+            // They tremble as they are read, and let go at last.
+            let (up, by, off) = (f32::from(i) * 0.036, if i % 2 == 0 { 0.012 } else { -0.012 }, if i < 20 { 0.0 } else { 1.0 });
+            let bones = [[0.15, 1.05, -0.4 + up], [-0.15, 1.05, -0.4 + up], [0.2 + by, 0.64, 1.04 + off], [-0.2 + by, 0.64, 1.04 + off], [0.0, 1.0, 0.45 + up], [0.0, 0.92, 0.95 + up]];
+            let left = him.look(&bones.map(|b| Some(world(&p, b))), |_| None, |q| all.holds(q), false, 0.04, 1000 + u64::from(i) * 40, Whose::Player);
             assert!(left.iter().all(|l| all.takes(l)));
         }
         let own: Vec<Mark> = all.all[&1].prints.iter().filter_map(|l| Mark::of(l, 0.0)).collect();
         assert_eq!(own.len(), 2);
-        for (m, (ahead, thumb)) in own.iter().zip([(0.2, -0.07), (-0.2, 0.07)]) {
+        for (m, (ahead, thumb)) in own.iter().zip([(0.2, -1.0), (-0.2, 1.0)]) {
             assert!((m.mid[0] - ahead).abs() < 0.03 && (m.mid[1] - 0.545).abs() < 0.03, "{m:?}");
             let on = |x: f32, y: f32| m.inside([m.mid[0] + x, m.mid[1] + y]) > 0.0;
-            assert!(on(0.0, 0.05) && on(thumb, 0.013) && !on(-thumb, 0.013) && on(thumb * 0.15, -0.075) && !on(0.0, 0.11), "{m:?}");
+            assert!(on(0.0, 0.08) && !on(0.0, 0.11) && on(thumb * 0.05, 0.03) && !on(-thumb * 0.058, 0.03) && on(thumb * 0.005, -0.06) && !on(0.0, -0.12), "{m:?}");
         }
     }
 
@@ -4332,7 +4570,7 @@ pub(super) mod tests {
             all.all.insert(1, stands(5, half, p));
             for k in 0..many {
                 let [x, y] = [0.754_877_67, 0.569_840_3].map(|by: f64| (k as f64 * by).fract() as f32);
-                assert!(all.takes(&step(&p, [x * 2.6 - 1.3, y * 1.2 - 0.6, 0.9], k as f32 * 1.68, if k % 5 == 4 { HAND } else { SOLE } | k as u16 % 4 / 2 | if k % 5 != 4 && k % 2 == 0 { LARGE } else { 0 }, 1000)));
+                assert!(all.takes(&step(&p, [x * 2.6 - 1.3, y * 1.2 - 0.6, 0.9], k as f32 * 1.68, if k % 5 == 4 { HAND } else { SOLE } | k as u16 % 4 / 2, 1000)));
             }
             let cars = seen(&mut all, [100.0, 50.0], 1000);
             let (s, was) = sheet(&mut all, &cars, [100.0, 50.0], 1000);
@@ -4343,10 +4581,29 @@ pub(super) mod tests {
                 on += 1;
                 found += usize::from(said(&s.fine, 0, q).1.iter().any(|m| m.inside(q) > -0.006));
             }
-            assert!(on > own.len() * 30 && found as f32 > on as f32 * least, "{many}: {found} of {on}");
+            assert!(on > own.len() * 25 && found as f32 > on as f32 * least, "{many}: {found} of {on}");
             let thin = was.iter().filter(|w| w.0 >= super::super::NEAR_SIDE / 4 && s.packed[w.0] & 0xF800_F800 != 0xF800_F800).count();
             assert_eq!(thin > 0, many > NAMED, "{many} {thin}");
         }
+    }
+
+    /// Once hands are to leave none their prints are gone from every car, and those of shoes stay.
+    #[test]
+    fn hands_prints_can_be_taken_off() {
+        let p = [100.0, 50.0, 0.7, 0.0, 0.0, 10.0];
+        let mut all = Coats { lies: 1.0, ..Coats::default() };
+        all.all.insert(1, stands(5, [2.3, 0.95], p));
+        for (k, kind) in [SOLE, HAND, SOLE | RIGHT, HAND | RIGHT].into_iter().enumerate() {
+            assert!(all.takes(&step(&p, [k as f32 * 0.5 - 0.8, 0.2, 0.9], 0.3, kind, 1000)));
+        }
+        let names = |all: &mut Coats| {
+            let cars = seen(all, [100.0, 50.0], 1000);
+            let (s, _) = sheet(all, &cars, [100.0, 50.0], 1000);
+            [0, 1, 2, 3].map(|k| said(&s.fine, 0, [k as f32 * 0.5 - 0.8, 0.2]).1.len())
+        };
+        assert_eq!(names(&mut all), [1; 4]);
+        all.without_hands();
+        assert_eq!((all.all[&1].prints.len(), names(&mut all)), (2, [1, 0, 1, 0]));
     }
 
     /// New snow fills a print on a car in its time, a step after the other, and then it is gone.
@@ -4355,7 +4612,7 @@ pub(super) mod tests {
         let p = [100.0, 50.0, 0.7, 0.05, 0.0, 10.0];
         let mut all = Coats { lies: 1.0, ..Coats::default() };
         all.all.insert(1, stands(5, [2.3, 0.95], p));
-        assert!(all.takes(&step(&p, [0.1, 0.2, 0.95], 0.3, SOLE | LARGE, 1000)));
+        assert!(all.takes(&step(&p, [0.1, 0.2, 0.95], 0.3, SOLE, 1000)));
         let mut last = 0.0;
         for i in 0..100u64 {
             let now = 1000 + stay(Whose::Others) * i / 100;
@@ -4456,7 +4713,7 @@ pub(super) mod tests {
     /// each other and of the records.
     #[test]
     fn nobody_sees_the_tiles() {
-        use super::super::{NEAR_END, NEAR_LOOSE, NEAR_SIDE};
+        use super::super::{NEAR_DOWN, NEAR_END, NEAR_FARTHEST, NEAR_LOOSE, NEAR_SIDE};
         let mut all = Coats { lies: 1.0, ..Coats::default() };
         let cars: Vec<Bared> = (0..TILES).map(|n| Bared { record: Record { tile: n as u8 + 1, apart: 7, ..Record::default() }, ..car([0.0; 2], 0.0, Record::default()) }).collect();
         let (mut packed, mut was) = (vec![0u64; (NEAR_SIDE / 4).pow(2)], Vec::new());
@@ -4471,8 +4728,8 @@ pub(super) mod tests {
             for (x, y) in [(0, 0), (4, 0), (0, 4), (4, 4)] {
                 // Its corners from the picture's middle, and the nearest place the camera may be at.
                 let p = [i % (NEAR_SIDE / 4) * 4 + x, i / (NEAR_SIDE / 4) * 4 + y].map(|v| (v as f32 * STEP - SPAN * 0.5).abs());
-                let off = p.map(|v| v - NEAR_LOOSE);
-                assert!(p[1] > NEAR_LOOSE && off[0].hypot(off[1]) > NEAR_END + 5.0, "{p:?}");
+                let off = [p[0] - NEAR_FARTHEST[0].max(NEAR_LOOSE) - 1.9, p[1] - NEAR_DOWN - NEAR_FARTHEST[2].max(NEAR_LOOSE) - 1.9];
+                assert!(off[1] > 0.0 && off[0].hypot(off[1]) > NEAR_END, "{p:?}");
             }
         }
         // And what is used is not changed at all.
@@ -4543,13 +4800,15 @@ pub(super) mod tests {
             let (x, y) = (i % NEAR_SIDE, i / NEAR_SIDE);
             let block = y / 4 * blocks + x / 4;
             let card = unpacked(s.packed[block])[y % 4 * 4 + x % 4];
-            assert_eq!(now & 0x7FF, card & 0x7FF);
+            // (A car's number is told by a block's first point alone: the others say how dirty the snow is.)
+            let own = x % 4 == 0 && y % 4 == 0;
+            assert!((now ^ card) & 0x7E0 == 0 && (!own || now & 0x1F == card & 0x1F));
             if (s.packed[block] ^ packed[block]) & !0x1F_001F != 0 {
                 told[usize::from(numbers[block])] += 1;
                 assert_eq!(now, card);
             } else {
                 under += usize::from(s.packed[block] != packed[block] && now < 0xF800);
-                assert_eq!(now & 0xF800, fine[i] & 0xF800);
+                assert!(now & 0xF800 == fine[i] & 0xF800 && (own || now & 0x1F == NOBODY as u16));
             }
         }
         // The records, the prints, and tracks under the cars.
@@ -4637,7 +4896,7 @@ pub(super) mod tests {
             let mut run = |far: bool| {
                 let (t, mut was) = (Instant::now(), Vec::new());
                 for _ in 0..1000 {
-                    if far { put_far(&cars, &all.whole, (-0.1, 0.32), &mut packed, from, blocks, &mut was) } else { put_all(&cars, &all.whole, (-0.03, 0.07), &mut packed, from, blocks, &mut was) }
+                    if far { put_far(&cars, &all.whole, (-0.1, 0.32), &mut packed, from, blocks, &mut was, |_| false) } else { put_all(&cars, &all.whole, (-0.03, 0.07), &mut packed, from, blocks, &mut was) }
                     was.drain(..).rev().for_each(|(i, p)| packed[i] = p);
                 }
                 t.elapsed().as_nanos() / 1000
@@ -4659,7 +4918,7 @@ pub(super) mod tests {
         println!("a foot that is on none of 300 cars: {} ns", t.elapsed().as_nanos() / 1000);
         let mut packed = vec![0xFFFF_FFFFu64; (super::super::NEAR_SIDE / 4).pow(2)];
         for cars in [0, 1, 3, 15] {
-            (0..cars).for_each(|i| (0..64).for_each(|k| assert!(all.takes(&step(&pose(i), [(k % 16) as f32 * 0.28 - 2.1, (k / 16) as f32 * 0.4 - 0.6, 0.7], k as f32, SOLE | LARGE, 1000)))));
+            (0..cars).for_each(|i| (0..64).for_each(|k| assert!(all.takes(&step(&pose(i), [(k % 16) as f32 * 0.28 - 2.1, (k / 16) as f32 * 0.4 - 0.6, 0.7], k as f32, if k % 4 == 3 { HAND } else { SOLE }, 1000)))));
             let t = Instant::now();
             let seen = (0..100).map(|_| seen(&mut all, [0.0; 2], 1000)).last().unwrap();
             let found = t.elapsed().as_nanos() / 100;
@@ -4689,7 +4948,7 @@ pub(super) mod tests {
         let p = [1500.0, -900.0, 0.6, 0.0, 0.0, 3.0];
         let mut all = Coats { lies: 1.0, ..Coats::default() };
         all.all.insert(1, stands(5, [2.39, 1.0], p));
-        let steps = [([-0.95, 0.18], 0.12, SOLE | LARGE), ([-0.62, -0.1], -0.1, SOLE | LARGE | RIGHT), ([-0.22, 0.16], 0.05, SOLE | LARGE), ([-0.38, 0.47], -1.42, HAND), ([-0.7, 0.47], -1.69, HAND | RIGHT)];
+        let steps = [([-0.95, 0.18], 0.12, SOLE), ([-0.62, -0.1], -0.1, SOLE | RIGHT), ([-0.22, 0.16], 0.05, SOLE), ([-0.38, 0.47], -1.42, HAND), ([-0.7, 0.47], -1.69, HAND | RIGHT)];
         steps.iter().for_each(|s| assert!(all.takes(&step(&p, [s.0[0], s.0[1], 0.8], s.1, s.2, 1000))));
         let cars = seen(&mut all, [p[0], p[1]], 1000);
         for (name, said) in [("roof_was", false), ("roof_is", true)] {

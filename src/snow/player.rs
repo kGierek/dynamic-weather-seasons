@@ -21,6 +21,8 @@ const KIND_SEATS: usize = 0x77;
 const VEHICLE: usize = 2;
 /// In a person's state: the vehicle.
 const STATE_VEHICLE: usize = 0x898;
+/// And the one he was in last, for who is on foot.
+const STATE_LAST: usize = 0x8A8;
 /// In the seats: which one drives, and who sits in each (an id; NOBODY for none).
 const SEAT_DRIVES: usize = 0x40;
 const SEATS: usize = 0x84;
@@ -83,6 +85,11 @@ fn player(base: usize, read: Read) -> Option<(usize, usize)> {
     Some((ped, which(read, ped, usize::from(PERSON))?))
 }
 
+/// Where the player is in memory, as soon as there is one.
+pub(super) fn who(base: usize) -> Option<usize> {
+    Some(player(base, &number)?.0)
+}
+
 /// The vehicle this person is in, at the wheel or not.
 fn vehicle_of(base: usize, read: Read, ped: usize, n: usize) -> Option<usize> {
     let state = part(read, PEOPLE.map(|at| base + at), n, SLOT_STATE).filter(|&s| of(read, s, ped))?;
@@ -93,7 +100,8 @@ fn vehicle_of(base: usize, read: Read, ped: usize, n: usize) -> Option<usize> {
 /// The one he is in or was in last.
 fn last_of(base: usize, read: Read, ped: usize, n: usize) -> Option<usize> {
     let state = part(read, PEOPLE.map(|at| base + at), n, SLOT_STATE).filter(|&s| of(read, s, ped))?;
-    ptr(read, state + STATE_VEHICLE).filter(|&v| which(read, v, VEHICLE).is_some())
+    let its = |at: usize| ptr(read, state + at).filter(|&v| which(read, v, VEHICLE).is_some());
+    vehicle_of(base, read, ped, n).or_else(|| its(STATE_LAST)).or_else(|| its(STATE_VEHICLE))
 }
 
 /// Somebody who is about, and the vehicle he is in or was in last: where it is in memory, its number, and whether he is in it.
@@ -344,8 +352,11 @@ pub(super) struct Player {
     /// The vehicle he is in, or was in last as long as nobody else drives it, and its id.
     vehicle: usize,
     id: usize,
-    /// Its wheels, and those of what it pulls; 0 for none.
+    /// What it pulls, its wheels, and the wheels of what it pulls; 0 for none.
+    pulls: usize,
     wheels: [usize; 2],
+    /// He only sits in it, and somebody else is at its wheel.
+    rides: bool,
     /// The wheels of the one the game has as his last, also if he was in none since it was loaded.
     last: usize,
     next: u64,
@@ -371,11 +382,14 @@ impl Player {
         if let Some(v) = vehicle_of(base, read, ped, n) {
             (self.vehicle, self.id) = (v, read(v + 0x9C, 4).unwrap_or_default());
             let of = |v: Option<usize>| v.and_then(|v| wheels(base, read, v)).unwrap_or_default();
-            self.wheels = [of(Some(v)), of(pulled(base, read, v))];
+            let behind = pulled(base, read, v);
+            (self.pulls, self.wheels) = (behind.unwrap_or_default(), [of(Some(v)), of(behind)]);
+            self.rides = driver(base, read, v).is_some_and(|d| d != NOBODY && d != n);
         } else if self.vehicle != 0 {
+            self.rides = false;
             let still = read(self.vehicle + 0x9C, 4) == Some(self.id) && driver(base, read, self.vehicle).is_some_and(|d| d == NOBODY || d == n);
             if !still {
-                (self.vehicle, self.wheels) = (0, [0; 2]);
+                (self.vehicle, self.pulls, self.wheels) = (0, 0, [0; 2]);
             }
         }
         if !self.said[0] {
@@ -391,6 +405,11 @@ impl Player {
     /// The vehicle he is in or was in last; 0: none.
     pub(super) fn vehicle(&self) -> usize {
         self.vehicle
+    }
+
+    /// That one and what it pulls, unless somebody else drives them; 0 for none.
+    pub(super) fn drives(&self) -> [usize; 2] {
+        if self.rides { [0; 2] } else { [self.vehicle, self.pulls] }
     }
 
     /// The wheels of the one he is in or was in last, as the game has it; 0: none.
@@ -493,9 +512,44 @@ mod tests {
         m.get_in(0x7100_0000);
         m.see(&mut p);
         assert_eq!((p.whose(car), p.whose(other)), (Whose::Player, Whose::Player));
+        assert_eq!(p.drives(), [0x7100_0000, 0x7000_0000]);
         m.put(0x7200_0000 + PULLED, 8, 0);
         m.see(&mut p);
         assert_eq!((p.whose(car), p.whose(other)), (Whose::Others, Whose::Player));
+        assert_eq!(p.drives(), [0x7100_0000, 0]);
+    }
+
+    /// The tracks of a car that takes him along are his, but another drives it.
+    #[test]
+    fn one_he_only_rides_in_is_driven_by_another() {
+        let (m, mut p) = (Memory::world(), Player::default());
+        let [car, seats] = m.vehicle(0x7000_0000, 3);
+        m.get_in(0x7000_0000);
+        let mut with = |at_the_wheel: usize| {
+            m.put(seats + SEATS + 4, 4, at_the_wheel);
+            m.see(&mut p);
+            (p.whose(car), p.drives()[0])
+        };
+        assert_eq!([9 << 17 | 30, 9 << 17 | 12, NOBODY].map(&mut with), [(Whose::Player, 0), (Whose::Player, 0x7000_0000), (Whose::Player, 0x7000_0000)]);
+        with(9 << 17 | 30);
+        m.get_in(0);
+        m.see(&mut p);
+        assert_eq!((p.whose(car), p.drives()), (Whose::Others, [0; 2]), "it drives on without him");
+    }
+
+    /// The game keeps it apart from the one he is in: after a load he may stand beside it.
+    #[test]
+    fn his_last_vehicle_is_known_while_he_is_on_foot() {
+        let (m, mut p) = (Memory::world(), Player::default());
+        let ([car, _], [other, _]) = (m.vehicle(0x7000_0000, 3), m.vehicle(0x7100_0000, 4));
+        m.see(&mut p);
+        assert_eq!(p.last(), 0);
+        m.put(Memory::state() + STATE_LAST, 8, 0x7000_0000);
+        m.see(&mut p);
+        assert_eq!((p.last(), p.whose(car)), (car, Whose::Others), "he was in none since");
+        m.get_in(0x7100_0000);
+        m.see(&mut p);
+        assert_eq!((p.last(), p.whose(other)), (other, Whose::Player));
     }
 
     impl Memory {

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::super::builder::fnv1a;
 use super::rubber::Snow;
-use super::{AREA_FROM, RVA_CITY_AREA, RVA_GROUNDTEX, RVA_SNOWREND, RVA_WHITETEX, rd, wr, wr_const};
+use super::{AREA_FROM, CAM_AT, RVA_CITY_AREA, RVA_GROUNDTEX, RVA_SNOWREND, RVA_WHITETEX, rd, wr, wr_const};
 
 #[path = "feet.rs"]
 mod feet;
@@ -48,6 +48,16 @@ mod worn;
 mod layer;
 #[path = "roads.rs"]
 mod roads;
+#[path = "streets.rs"]
+mod streets;
+#[path = "ruts.rs"]
+mod ruts;
+#[path = "afar.rs"]
+mod afar;
+#[path = "paths.rs"]
+mod paths;
+#[path = "blasts.rs"]
+mod blasts;
 use coats::Bared;
 use soles::{Print, Said, Sole};
 pub(super) use wet::Ground;
@@ -97,6 +107,17 @@ const LENGTHS: [(usize, u64); 4] = [(2048, 220), (3072, 220), (4096, 280), (6144
 pub(super) const NEAR_SIDE: usize = 1024;
 const NEAR_SPAN: f32 = NEAR_SIDE as f32 * STEP;
 const NEAR_LOOSE: f32 = 6.0;
+/// The middle of the next one is as far ahead of a camera on the move as it goes in so long (s): one that comes late still has the ground up to NEAR_END then. But no
+/// farther than so many m to the east or west, to the north, and to the south: else what is written at its edges would lie where it is used behind the camera, the words
+/// of prints in its last rows sooner than the vehicles' records and tiles and the water in the first ones. (It moves on by whole pieces, so it may be half of one, 1.9 m, farther.)
+/// These rows take up its last 15 m, so it always lies by the last of these (m) farther south than that.
+const NEAR_AHEAD: f32 = 0.4;
+const NEAR_FARTHEST: [f32; 3] = [7.5, 4.25, 5.0];
+const NEAR_DOWN: f32 = 5.5;
+fn near_ahead([east, north]: [f32; 2]) -> [f32; 2] {
+    let [aside, up, down] = NEAR_FARTHEST;
+    [east.clamp(-aside, aside), north.clamp(-down, up) - NEAR_DOWN]
+}
 const EVERY: u128 = 14;
 /// The same while all that moves is farther than CALM m from his eyes, or for a print, which is still under
 /// its foot (ms).
@@ -104,8 +125,8 @@ const EVERY_CALM: u128 = 33;
 const CALM: f32 = 25.0;
 /// The same while it is where the picture is not used or as far below him, and for tracks that grow old (ms).
 const EVERY_OUT: u128 = 100;
-const NEAR_FULL: f32 = 35.0;
-const NEAR_END: f32 = 50.0;
+const NEAR_FULL: f32 = 30.0;
+const NEAR_END: f32 = 44.0;
 /// The look's two numbers for that: how fast its use ends with the distance, and from where.
 pub(super) const NEAR_LOOK: [f32; 2] = [1.0 / (NEAR_END - NEAR_FULL), 1.0 - NEAR_END / (NEAR_END - NEAR_FULL)];
 /// How long a track stays (ms), for each choice in the menu; over the second half of it
@@ -164,9 +185,8 @@ impl From<u64> for Stays {
 }
 
 /// The bubble about the camera, where all of this stays longer: how far it reaches (m), for each choice in the
-/// menu, and how long all stays in it (ms), then the same while snow falls. The small picture is used as far
-/// as the second of these.
-const RADII: [f32; 4] = [25.0, NEAR_END, 75.0, 100.0];
+/// menu, and how long all stays in it (ms), then the same while snow falls.
+const RADII: [f32; 4] = [25.0, 50.0, 75.0, 100.0];
 const STAYS_IN: [u64; 5] = [5 * 60_000, 10 * 60_000, 20 * 60_000, 30 * 60_000, FOR_GOOD];
 const STAYS_IN_SNOWING: [u64; 5] = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, FOR_GOOD];
 /// Until he leaves: so long that nothing is seen to grow old.
@@ -268,7 +288,7 @@ impl Bubble {
         let Some(all) = to.around else { return Bubble { out, worn, ..Bubble::default() } };
         let ([far, stay], times) = (all[usize::from(to.snowing)], if to.snowing { STAYS_IN_SNOWING } else { STAYS_IN });
         let stay = *times.get(usize::from(stay)).unwrap_or(&FOR_GOOD);
-        Bubble { cam, far: *RADII.get(usize::from(far)).unwrap_or(&NEAR_END), out, stays: Stays(out.0.map(|o| o.max(stay))), worn }
+        Bubble { cam, far: *RADII.get(usize::from(far)).unwrap_or(&RADII[1]), out, stays: Stays(out.0.map(|o| o.max(stay))), worn }
     }
 
     fn stay(&self, whose: Whose) -> Stay {
@@ -311,6 +331,10 @@ const LOOSE: f32 = 1.0 / 12.0;
 const AHEAD: f32 = 1.0 / 6.0;
 /// Towards the large picture's edge the tracks get thinner and end, over this part of it.
 const FADE: f32 = 0.05;
+/// Before that, from such a part of it on, snow comes to lie where the ground is bare: from the air the streets that traffic wore down
+/// would end in a line. It is as good as none at first (the first cover), and in the end all of it. (Where our pass draws they go on: see [`afar`].)
+const FADE_BARE: f32 = 0.22;
+const AS_BARE: f32 = 0.37;
 /// How the snow pass takes the cover, with the look it is given (LEVEL there): on a road
 /// there is no snow under about EDGE, all of it from 0.5 on, and between them it is thin,
 /// with the pass' own grain in it. What leans, as a lawn's rough ground, needs more.
@@ -329,6 +353,8 @@ const STEEP: f32 = 0.1;
 const PRESS: f32 = 0.25;
 /// Half the width (m) of the least that is: of a smaller paw nothing would be seen.
 const PRESS_LEAST: f32 = 0.055;
+/// A wheel is on pressed snow from the first of these on, and on nothing else from the second: that goes over within some cm at a track's edge.
+const PRESSED: [f32; 2] = [0.35, 0.65];
 /// Pressed snow is seen only where at least this much of the snow is left (of 255): elsewhere a wheel
 /// has been. Where it is pressed to more than half, so much is enough: as the new snow closes in on a bare
 /// track, what is there of it lies low.
@@ -346,13 +372,84 @@ fn levelled(blown: u8) -> u8 {
 /// not bare. It is as wide as what is pressed by more than the first of these, down to the second.
 const THINNEST: u8 = 107;
 const THINS: [f32; 2] = [0.4, 0.75];
-fn thinned(press: u8) -> u8 {
-    let deep = ((f32::from(255 - press) / 255.0 - THINS[0]) / (THINS[1] - THINS[0])).clamp(0.0, 1.0);
+const THINS_SLUSH: [f32; 2] = [0.2, 0.5];
+/// Snow with less of its cover than this (of 1) is thin for the pass.
+const THIN_THERE: f32 = 0.5;
+fn thinned(press: u8, by: [f32; 2]) -> u8 {
+    let deep = ((f32::from(255 - press) / 255.0 - by[0]) / (by[1] - by[0])).clamp(0.0, 1.0);
     255 - (f32::from(255 - THINNEST) * deep) as u8
+}
+/// The cover of a point and how it is pressed, as both are seen, where the wind left so much of the snow and so many of 15 parts of it are slush.
+fn as_seen(cover: u8, press: u8, blown: u8, slush: u8) -> (u8, u8) {
+    let level = levelled(blown);
+    let cover = if level == 255 { cover.min(thinned(press, THINS)) } else { cover };
+    if slush == 0 || press == 255 {
+        return (cover, press.max(level));
+    }
+    let soft = |t: f32| t.clamp(0.0, 1.0).powi(2) * (3.0 - 2.0 * t.clamp(0.0, 1.0));
+    let slush = f32::from(slush) / 15.0;
+    let thin = f32::from(255 - thinned(press, THINS_SLUSH)) * soft((slush - THIN_IN_SLUSH[0]) / (THIN_IN_SLUSH[1] - THIN_IN_SLUSH[0]));
+    let deep = f32::from(255 - press.max(level)) / 255.0 * (1.0 - soft(slush / FADES_IN_SLUSH));
+    (cover.min(255 - thin as u8), if deep < SEEN { 255 } else { 255 - (deep * 255.0) as u8 })
 }
 /// The large picture has no room for how the snow is pressed: a line only one vehicle rolled has this
 /// much of it (of 255), and so much is all of the snow for the pass, pressed down.
 const ONCE: u8 = 128;
+/// The snow beside what traffic bared is dirty, in so many steps. The points of the small picture say that by their blue, all but a block's first,
+/// whose blue is a car's number: it is as much less than 15 as the snow has steps. From the second of these on it is slush and takes no print, as
+/// wheels and feet go through to the ground.
+const DIRTS: u8 = 15;
+const SLUSH: u8 = 2;
+/// How much of slush a point is, beside how dirty it is: the upper half of the same byte. Where a wheel gets into it from snow that is clean its track is no
+/// dent with an edge there: that gets shallower up to the first of these parts, and between the others the track gets thin instead.
+const ALL_SLUSH: u8 = 0xF0;
+const FADES_IN_SLUSH: f32 = 0.6;
+const THIN_IN_SLUSH: [f32; 2] = [0.25, 0.75];
+/// On a street that traffic wears so much less of the snow lies loose where it is only dirty, and where all of it is slush (of 1).
+const ON_A_STREET: [f32; 2] = [0.5, 0.85];
+fn slush(much: f32) -> u8 {
+    (much.clamp(0.0, 1.0) * 15.0).round() as u8 * 16
+}
+/// Soot is dry: what an explosion threw on the snow is slush only from the first of these steps on, bit by bit up to the second. With fewer the snow takes prints as
+/// clean snow does, and with more what is trodden is as dark as all about it.
+const SOOT_DEEP: [f32; 2] = [6.0, 12.0];
+/// The large picture has no room for it but in the cover: that is the first of these for the first step and by the second less for each one more, so
+/// it is even, and what anything else leaves so much of is odd ([`less`]). The steps there are how dark snow looks with its dirt, and with less than all of
+/// it there ([`ruts::from_far`]); and these are the covers the pass gets for them (see [`afar`]).
+const DIRTY: u8 = 254;
+const DIRTIER: u8 = 4;
+const DIRT_AFAR: [u8; 8] = [181, 173, 165, 107, 99, 90, 82, 74];
+const DIRTIEST: u8 = DIRTY - (DIRT_AFAR.len() as u8 - 1) * DIRTIER;
+fn dirty(steps: u8) -> u8 {
+    if steps == 0 { 255 } else { DIRTY - (steps - 1) * DIRTIER }
+}
+fn how_dirty(cover: u8) -> Option<usize> {
+    (cover % 2 == 0 && cover >= DIRTIEST).then(|| usize::from((DIRTY - cover) / DIRTIER))
+}
+/// Thin snow is seldom as dark there as one of the picture's reds, which are far apart for covers like these: every second point, as on a chessboard, has so much more of it
+/// and the others as much less, a quarter from the one red to the next. Of a block with other snow, too, where all that is thin has the one red, that is every second block.
+const THIN_AFAR: std::ops::RangeInclusive<u8> = 48..=66;
+const BETWEEN: u8 = 2;
+fn dither(points: &mut [u8; 16], is_second: bool) {
+    let (all, n) = points.iter().filter(|p| THIN_AFAR.contains(p)).fold((0, 0), |(all, n), p| (all + u16::from(*p), n + 1));
+    if n == 0 {
+        return;
+    }
+    let mean = (n < 16).then(|| ((all + n / 2) / n) as u8);
+    for (i, p) in points.iter_mut().enumerate().filter(|(_, p)| THIN_AFAR.contains(p)) {
+        let (cover, more) = mean.map_or((*p, (i + i / 4) % 2 == 0), |mean| (mean, is_second));
+        *p = if more { cover + BETWEEN } else { cover - BETWEEN };
+    }
+}
+/// Below a roof the ground is bare and dry. The pass knows it by a cover of nothing at all, and by less than this that it is dry in part: so what is bare elsewhere
+/// has this much of it in both pictures, which is the second step of their red.
+const NOT_DRY: u8 = 13;
+/// The first of the bits of [`Sheet::dry`] that say where snow is thin or slush ([`ruts::from_far`]).
+const THIN_FAR: usize = 16;
+/// The cover of a point with so much after something that leaves so much of the snow, which is no dirt.
+fn less(had: u8, left: u8) -> u8 {
+    if left < had { left | u8::from(left >= DIRTIEST) } else { had }
+}
 /// In the large picture a track has the cover that goes with its depth: from each of these depths on, so much of what one
 /// vehicle takes. By that the pass makes it as wide and as dark there as it is near the camera, an old one, a broad one and a
 /// lane too, or it would come up as the camera comes near.
@@ -364,16 +461,26 @@ static AFAR_OF: LazyLock<[u8; 256]> = LazyLock::new(|| {
         255 - ((a[1] + (deep - a[0]) / (b[0] - a[0]) * (b[1] - a[1])).min(1.0) * 255.0) as u8
     })
 });
-/// The cover of a point in the large picture, by how the snow is pressed there, the first pass over it, and its cover.
-fn afar(press: u8, first: u16, cover: u8) -> u8 {
+/// The cover of a point in the large picture, by how the snow is pressed there, the first pass over it, and its cover; `thin`: whether that is thin snow of a street,
+/// or slush where all of it is there ([`ruts::from_far`]). In slush a track is thin snow, as near by, and it takes some of what is thin.
+fn afar(press: u8, first: u16, cover: u8, thin: bool) -> u8 {
     let of = |all: u8, part: u8| (u16::from(all) * u16::from(part) / 255) as u8;
+    let (dirt, cover, press, thin) = match how_dirty(cover) {
+        None if thin && cover % 2 == 1 => (255, cover.min(thinned(press, THINS_SLUSH)), press, true),
+        None => (255, cover, press, thin),
+        Some(d) if !thin => (DIRT_AFAR[d], 255, press, false),
+        Some(d) => match thinned(press, THINS_SLUSH) {
+            thin if f32::from(thin) < THIN_THERE * 255.0 => (DIRT_AFAR[d], thin, 255, true),
+            _ => (DIRT_AFAR[d], 255, 255, false),
+        },
+    };
     // The game's own shader goes by the cover alone and would show all of the snow with [`ONCE`]: there it is thin snow.
     if super::plain() {
         return cover.min(THINNEST + of(255 - THINNEST, of_red(first >> 11)));
     }
-    // Of pressed snow all is there with [`ONCE`]: so where some is missing it is that part of it.
-    let left = if cover < 255 { of(ONCE, cover) } else { 255 };
-    left.min(ONCE + of(255 - ONCE, AFAR_OF[usize::from(press)]))
+    // Of pressed snow all is there with [`ONCE`]: so where some is missing it is that part of it. The same goes for thin snow.
+    let left = if cover < 255 && (press < 255 || thin) { of(ONCE, cover) } else { cover };
+    left.min(ONCE + of(255 - ONCE, AFAR_OF[usize::from(press)])).min(dirt)
 }
 
 /// As a track fills up at last it is said to be shallower there: this part of what it is, by how much of its depth is left.
@@ -496,6 +603,10 @@ const ONCE_TIMES: f32 = 2.1;
 /// a tyre that slid. That one has in the second number which way it went (in 65536ths of a turn from the east on).
 const STOOD: [u16; 2] = [2, 4];
 const SCRAPED: u16 = 6;
+/// The same with a rough edge, for what an explosion leaves: all of what one like a grenade's or a larger one does ([`blasts`]), and one of the spots of
+/// a flash, smoke or a flare, with softer sides and a little soot.
+const BLAST: u16 = 8;
+const SPOT: u16 = 10;
 /// Below a vehicle that stood there as the snow came there is a shallow hollow with a thin layer, which drifted in: from the
 /// outline on it gets deeper over so many m, by the lumps of the ground sooner here than there, and over so much more at its
 /// open ends. In its middle it is so deep (of 1), and so much of the snow is missing (of 1), more or less by those with the
@@ -513,10 +624,14 @@ const BELOW: [Below; 2] = [Below { deep: 0.75, missing: 0.72, by: [0.1, 0.12] },
 const SCRAPES: [f32; 2] = [0.62, 0.4];
 const STREAKS: f32 = 0.16;
 const SCRAPED_SOFT: f32 = 0.4;
-/// What an explosion bared has a rough edge: this part of its half width in or out, by a
-/// pattern of the ground, and a rise over this many m, so that thin snow is left there.
+/// What a fire bared has a rough edge, and so have the spots of a small explosion ([`SPOT`]): this part of its half width in or out, by a
+/// pattern of the ground, and a rise over this many m, so that thin snow is left there. For such a spot that is the next one, and it has soot, too: so many
+/// steps of it at the most ([`DIRTS`]), and none so far (m) from the edge.
 const ROUGH: f32 = 0.6;
 const SOFTER: f32 = 0.8;
+const SOFTEST: f32 = 2.0;
+const SOOT: f32 = 5.0;
+const SOOT_ASIDE: f32 = 0.45;
 const GRAIN: usize = 256;
 /// The most lines kept, and squares of ground the wind blew on (10 KB each).
 const LINES: usize = 300_000;
@@ -594,9 +709,14 @@ const APART: f32 = 1.5;
 const LATER: u64 = 32;
 const LATER_MOST: u64 = 10_000;
 /// What lies this much higher (m) than something else is another road over it. A block of the pictures
-/// has one height, so where both were driven on it has the upper one's tracks alone: those below are
-/// hidden there, and if they took turns, all would flicker as cars go by.
+/// has one height, so where there is something on both it has one level's alone, whatever is newer: that
+/// of the level the camera is on ([`Level`]). If they took turns, all would flicker as cars go by.
 const LEVELS: f32 = 2.5;
+/// Whoever looks from below a road is at least so much below it with his camera as this is more than the half
+/// of the least room there; and who looks from on top of it is less than that much over it (m).
+const OVER_LEVEL: f32 = 2.5;
+/// Another level is looked for once the camera is so much higher or lower (in [`STEP_UP`]).
+const CLIMBS: u16 = 3;
 /// Beside a bench somebody lies on are the prints of his feet, in the same blocks as his own: older ones,
 /// and newer ones as he gets up. The ground has all its tracks whatever a block says, but the bench only if
 /// that is about its height. So all he leaves there has this for its tread, and its blocks have his height as
@@ -617,7 +737,9 @@ const LEFT: usize = 96;
 /// A load is told of for some time (ms): with no more than this between two of them they are the same one.
 const ONE_LOAD: u64 = 15_000;
 /// The city's rectangle as the game has it.
-const AREA: [f32; 4] = [AREA_FROM[0], AREA_FROM[1], 4608.0, 4096.0];
+pub(super) const AREA: [f32; 4] = [AREA_FROM[0], AREA_FROM[1], 4608.0, 4096.0];
+/// The first pictures are made without what traffic wore on the streets if that is not laid out within so long (ms).
+const RUTS_WAIT: u64 = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Line {
@@ -638,7 +760,7 @@ pub(super) struct Line {
     pass: u64,
     /// And how far its tyre's pattern had come at both ends (see [`FINE`]). Of what is pressed, whether
     /// somebody lies there (see [`LAIN`]) or which shoe trod there (see [`soles::SOLE`]). Of what is not, how
-    /// deep a wheel that spun dug at both ends (see [`deep`]), or what else it is (see [`STOOD`]): 0 at both for what is bare.
+    /// deep a wheel that spun dug at both ends (see [`deep`]), or what else it is (see [`STOOD`] and [`BLAST`]): 0 at both for what is bare.
     tread: [u16; 2],
 }
 
@@ -647,8 +769,10 @@ impl Line {
     fn reach(&self) -> f32 {
         let (side, wide) = if self.pressed || self.pass != 0 {
             (PRESS * 0.5, 1.0)
+        } else if self.is_blast() {
+            (0.0, blasts::MOST)
         } else if self.half < 0.0 {
-            (RISE * SOFTER, 1.0 + ROUGH)
+            (RISE * if self.is_spot() { SOFTEST } else { SOFTER }, 1.0 + ROUGH)
         } else {
             (RISE * SOFT, if self.is_dug() || self.scraped().is_some() { 1.0 + UNEVEN } else { 1.0 })
         };
@@ -678,6 +802,15 @@ impl Line {
         (self.pass == 0 && !self.pressed && self.tread[0] == SCRAPED).then(|| [turn.cos(), turn.sin()])
     }
 
+    /// Whether it is all that an explosion left ([`BLAST`]), or one of the spots of a small one ([`SPOT`]).
+    fn is_blast(&self) -> bool {
+        self.half < 0.0 && !self.pressed && self.tread[0] == BLAST
+    }
+
+    fn is_spot(&self) -> bool {
+        self.half < 0.0 && !self.pressed && self.tread[0] == SPOT
+    }
+
     /// Where something scraped over the snow that way: that is no more than pressed there, and thinner in streaks.
     fn scrape(a: [f32; 2], b: [f32; 2], z: [i16; 2], half: f32, way: [f32; 2], whose: Whose, at: u64) -> Line {
         let turn = (way[1].atan2(way[0]) / std::f32::consts::TAU * 65536.0).round() as i32 as u16;
@@ -692,6 +825,11 @@ impl Line {
     /// Whether it is that of a paw: much smaller than the points of the pictures, so it is only said, near the camera.
     fn is_paw(&self) -> bool {
         self.pressed && self.tread[0] >= soles::PAW
+    }
+
+    /// Whether it is that of a hand on a vehicle.
+    fn is_hand(&self) -> bool {
+        !self.pressed && self.tread[0] & !soles::RIGHT == soles::HAND
     }
 
     /// How much of the time it stays is over (from 1 on nothing is left of it).
@@ -752,6 +890,39 @@ fn lies_over(a: u64, b: u64) -> bool {
     b & 0xFFFF != 0 && (a & 0xFFFF) as f32 - (b & 0xFFFF) as f32 > LEVELS / STEP_UP
 }
 
+/// Of several levels over each other a picture shows the one nearer to who looks.
+struct Level {
+    /// How high that is, as the lowest bits of [`height_key`] have it. Till it is known the uppermost level counts.
+    seen: u16,
+    /// For each piece from which height on, and up to which, it is as it is drawn.
+    holds: Vec<[u16; 2]>,
+}
+
+impl Level {
+    /// Nothing there lies over something else.
+    const ALL: [u16; 2] = [0, u16::MAX];
+
+    /// How high who looks is, by the height of his camera.
+    fn of(camera: f32) -> u16 {
+        (height_key(camera - OVER_LEVEL, 0) & 0xFFFF) as u16
+    }
+
+    /// How far below the camera of who is so high ([`Self::of`]) what has this height is (m), or 0 where that is not known.
+    fn below(seen: u16, key: u64) -> f32 {
+        if seen == 0 { 0.0 } else { (f32::from(seen) - (key & 0xFFFF) as f32) * STEP_UP + OVER_LEVEL }
+    }
+
+    /// Whether of two levels the upper one counts for a piece, by the middle between them.
+    fn is_upper(&mut self, piece: usize, a: u64, b: u64) -> bool {
+        let mid = (((a & 0xFFFF) + (b & 0xFFFF)) / 2) as u16;
+        let upper = self.seen >= mid;
+        if let Some([from, to]) = self.holds.get_mut(piece) {
+            if upper { *from = mid.max(*from) } else { *to = mid.min(*to) }
+        }
+        upper
+    }
+}
+
 /// The first line of wheels at a point: how much cover it leaves there (5 bits, all the picture's red
 /// has) and which pass it is of (see [`Way`]).
 fn first_of(cover: u16, pass: u16) -> u16 {
@@ -765,15 +936,16 @@ fn of_red(red: u16) -> u8 {
 }
 
 /// What a point has: its cover, how it is pressed, the first line there, how the tyre lay, how shoes
-/// pressed it, and the groove there. And one with all the snow.
-type Point = (u8, u8, u16, u32, u8, u32);
-const UNTOUCHED: Point = (255, 255, NO_FIRST, SMOOTH, 255, NO_GROOVE);
+/// pressed it, the groove there, and how dirty it is ([`DIRTS`]). And one with all the snow.
+type Point = (u8, u8, u16, u32, u8, u32, u8);
+const UNTOUCHED: Point = (255, 255, NO_FIRST, SMOOTH, 255, NO_GROOVE, 0);
 
 /// What a line drawn only to be seen changed: points and blocks' heights.
 #[derive(Default)]
 struct Noted {
     points: Vec<(usize, Point)>,
     heights: Vec<(usize, u64)>,
+    dry: Vec<(usize, u32)>,
 }
 
 /// The picture of the snow's cover: 255 snow, 0 bare. Kept point by point, and packed as the game
@@ -809,13 +981,24 @@ pub(super) struct Sheet {
     /// The cover a helicopter's wind left there (255: it did not blow), for that one too.
     blown: Vec<u8>,
     /// How shoes pressed it, apart from all else: near the camera their prints are said in words, and nothing is
-    /// to be seen of these dents (`told`: that is being done, see [`soles`]).
+    /// to be seen of these dents (`told`: that is being done, see [`soles`]). The lowest bit is not set on a street or a pavement: where the
+    /// snow is thin there it says how much of that they left.
     sole: Vec<u8>,
     told: bool,
+    /// How thin the snow is on such ground ([`soles::thin`]).
+    thin: u32,
+    /// How dirty the snow is there ([`DIRTS`]) and how much of slush ([`ALL_SLUSH`]), for that one too, but where the game's own shader draws.
+    dirt: Vec<u8>,
     /// The blocks that are not all snow.
     marked: Vec<bool>,
+    /// Of the picture near the camera, whatever it has: the blocks that may have other points than when the hooks for wheels were told of them last
+    /// ([`super::skids`]).
+    others: Vec<bool>,
     /// How high what touched each block lies (see [`height_key`]).
     height: Vec<u64>,
+    /// Which of the points of each block are dry, if only in part, as they lie below a roof ([`NOT_DRY`]): a bit for each, row by row from the north. And from the bit
+    /// [`THIN_FAR`] on which of them are thin snow of a street, in the large picture.
+    dry: Vec<u32>,
     /// The time now, how long tracks stay, and whether it has any.
     now: u64,
     stays: Stays,
@@ -846,6 +1029,13 @@ pub(super) struct Sheet {
     /// Lines are drawn only within this (points: left, right, top, bottom).
     clip: [usize; 4],
     any: bool,
+    /// What traffic wore on the streets ([`ruts`]), as it is drawn there.
+    ruts: ruts::Drawn,
+    level: Level,
+    /// Its outer band shows the streets beyond ([`afar`]), but where the game's own shader draws, which knows of none; and what is in the band
+    /// and before it, once that is made for where the picture lies.
+    banded: bool,
+    beyond: Option<afar::Beyond>,
     /// How much the line that came last took and pressed of the snow (255: all of a point's); as good as all
     /// where that is not known, or nobody asks.
     took: u32,
@@ -859,8 +1049,13 @@ const PIECES: usize = 8;
 
 /// The least cover at a point this many from the edge: the tracks thin out there.
 fn least(i: usize, side: usize, fade: f32) -> u8 {
-    let (i, over) = (i.min(side - 1 - i) as f32, side as f32 * fade);
-    if i >= over { 0 } else { ((1.0 - i / over).powi(2) * 255.0) as u8 }
+    let (i, over, from) = (i.min(side - 1 - i) as f32, side as f32 * fade, side as f32 * FADE_BARE);
+    if fade == 0.0 || i >= from {
+        return 0;
+    }
+    let bare = (WHOLE - (WHOLE - AS_BARE) * ((i - over) / (from - over)).max(0.0)) * 255.0;
+    let ends = if i < over { (1.0 - i / over).powi(2) * 255.0 } else { 0.0 };
+    bare.max(ends) as u8
 }
 
 /// How deep the hollow below a vehicle is and how much of the snow is missing there (of 1), so far within its outline and so far
@@ -1130,9 +1325,13 @@ impl Sheet {
             shade: Vec::new(),
             blown: vec![255; if fade == 0.0 { side * side } else { 0 }],
             sole: vec![255; if fade == 0.0 { side * side } else { 0 }],
+            dirt: vec![0; if fade == 0.0 && !super::plain() { side * side } else { 0 }],
             told: false,
+            thin: thin_at(mid),
             marked: vec![false; blocks * blocks],
+            others: vec![true; if fade == 0.0 { blocks * blocks } else { 0 }],
             height: vec![0; blocks * blocks],
+            dry: vec![0; blocks * blocks],
             now,
             stays: stays.into(),
             never_bare: NEVER_BARE.load(Ordering::Relaxed),
@@ -1150,8 +1349,36 @@ impl Sheet {
             soon: now,
             clip: [0, side - 1, 0, side - 1],
             any: false,
+            ruts: ruts::Drawn::default(),
+            level: Level { seen: u16::MAX, holds: vec![Level::ALL; (parts(fade) * PIECES).pow(2)] },
+            banded: fade > 0.0 && !super::plain(),
+            beyond: None,
             took: 0,
         }
+    }
+
+    /// Who looks is so high now ([`Level::of`]; 0: not known): the pieces that have another level then are drawn anew.
+    fn see(&mut self, high: u16) {
+        if high == 0 || high.abs_diff(self.level.seen) < CLIMBS {
+            return;
+        }
+        self.level.seen = high;
+        let others = |[from, to]: [u16; 2]| high < from || high >= to && to != u16::MAX;
+        for at in (0..self.level.holds.len()).filter(|&i| others(self.level.holds[i])).collect::<Vec<_>>() {
+            (self.dues[at], self.looks[at]) = (0, 0);
+            (self.due, self.hurry) = (self.due.min(self.now), parts(self.fade).pow(2));
+        }
+    }
+
+    /// Where something is to be drawn in a block that has something on another level: whether it takes its place, or is left out.
+    fn on_another(&mut self, block: usize, key: u64) -> Option<bool> {
+        let had = self.height[block];
+        let over = lies_over(key, had);
+        if !over && !lies_over(had, key) {
+            return None;
+        }
+        let ((size, across), row) = (self.piece(), self.side / 4);
+        Some(self.level.is_upper(block / row * 4 / size * across + block % row * 4 / size, had, key) == over)
     }
 
     fn span(&self) -> f32 {
@@ -1162,8 +1389,8 @@ impl Sheet {
         [self.from[0] + self.span() * 0.5, self.from[1] + self.span() * 0.5]
     }
 
-    /// What the snow is like about a place: the worst of its nine nearest points.
-    fn snow_at(&self, p: [f32; 2]) -> Snow {
+    /// What the snow is like about a place: the worst of its nine nearest points. (The picture says nothing of a level that it does not show.)
+    fn snow_at(&self, p: [f32; 3]) -> Snow {
         const ALL: u8 = 200;
         let [x, y] = [(p[0] - self.from[0]) / STEP, (self.from[1] + self.span() - p[1]) / STEP];
         let last = self.side as f32 - 1.0;
@@ -1171,6 +1398,10 @@ impl Sheet {
             return Snow::Unknown;
         }
         let (x, y) = (x as usize, y as usize);
+        let (own, had) = (height_key(p[2], 0), self.height[y / 4 * (self.side / 4) + x / 4]);
+        if lies_over(own, had) || lies_over(had, own) {
+            return Snow::Unknown;
+        }
         let about = || (y - 1..=y + 1).flat_map(|y| (x - 1..=x + 1).map(move |x| y * self.side + x));
         if about().any(|i| self.cover[i] < ALL || self.tread[i] < DUG) {
             Snow::Thin
@@ -1191,6 +1422,29 @@ impl Sheet {
         (thin.max(dug).clamp(0.0, 1.0) * 255.0) as u8
     }
 
+    /// How much less of the snow lies loose at a point than where nobody drove (of 255): none of what is gone, and on a street that traffic wears only a
+    /// part of the rest, the less the more of it is slush.
+    fn less_there(&self, i: usize) -> u8 {
+        255 - ((1.0 - self.packed_there(i)) * f32::from(255 - self.gone_there(i))) as u8
+    }
+
+    /// How much of the snow at a point traffic packed, on a street that it wears (of 1).
+    fn packed_there(&self, i: usize) -> f32 {
+        let is = self.dirt.get(i).copied().unwrap_or(0);
+        if is == 0 { 0.0 } else { ON_A_STREET[0] + (ON_A_STREET[1] - ON_A_STREET[0]) * f32::from(is >> 4) / 15.0 }
+    }
+
+    /// How pressed what is left of the snow is at a point (of 255): all of it in a track of wheels or feet, from its edge on, and on a street that traffic wears.
+    fn pressed_there(&self, i: usize) -> u8 {
+        let deep = self.press.get(i).map_or(0.0, |p| f32::from(255 - p) / 255.0);
+        (((deep - PRESSED[0]) / (PRESSED[1] - PRESSED[0])).clamp(self.packed_there(i), 1.0) * 255.0) as u8
+    }
+
+    /// What the hooks for wheels are told of a point: how much of the snow is gone, how much less lies loose, and how pressed the rest is.
+    fn told_there(&self, i: usize) -> [u8; 3] {
+        [self.gone_there(i), self.less_there(i), self.pressed_there(i)]
+    }
+
     /// The points of a piece on its side, and how many pieces the picture has across.
     fn piece(&self) -> (usize, usize) {
         let across = parts(self.fade) * PIECES;
@@ -1200,9 +1454,9 @@ impl Sheet {
     /// It is this late, and tracks stay so long: if that is new, all is to be drawn anew.
     fn tell(&mut self, now: u64, stays: Stays) {
         self.now = now;
-        let never_bare = NEVER_BARE.load(Ordering::Relaxed);
-        if self.stays != stays || self.never_bare != never_bare {
-            (self.stays, self.never_bare, self.due, self.hurry) = (stays, never_bare, now, parts(self.fade).pow(2));
+        let (never_bare, thin) = (NEVER_BARE.load(Ordering::Relaxed), thin_at(self.mid()));
+        if self.stays != stays || self.never_bare != never_bare || self.thin != thin {
+            (self.stays, self.never_bare, self.thin, self.due, self.hurry) = (stays, never_bare, thin, now, parts(self.fade).pow(2));
             self.dues.fill(0);
         }
     }
@@ -1326,13 +1580,41 @@ impl Sheet {
         }
     }
 
-    /// Over how many m the cover rises at the side of a line half as wide as this, and up to how many
-    /// times as wide it is.
-    fn sides(&self, half: f32) -> (f32, f32) {
-        if half < 0.0 {
-            (SOFTER, 1.0 + ROUGH)
+    /// Over how many m the cover rises at the side of a line, and up to how many times as wide it is.
+    fn sides(&self, l: &Line) -> (f32, f32) {
+        if l.is_blast() {
+            (0.0, blasts::MOST)
+        } else if l.half < 0.0 {
+            (if l.is_spot() { SOFTEST } else { SOFTER }, 1.0 + ROUGH)
         } else {
-            (if half < HALF_THIN || self.fine.is_empty() { STEEP } else { SOFT }, 1.0)
+            (if l.half < HALF_THIN || self.fine.is_empty() { STEEP } else { SOFT }, 1.0)
+        }
+    }
+
+    /// Whether a block is one of those that are every second one on the map, as on a chessboard: the picture moves on by blocks.
+    fn is_second(&self, bx: usize, by: usize) -> bool {
+        let [west, south] = self.from.map(|v| (v / (STEP * 4.0)).round() as i64);
+        (west + south + (bx + by + self.side / 4) as i64) % 2 != 0
+    }
+
+    /// Whether that point of the large picture is thin snow of a street, or slush there.
+    fn is_thin(&self, x: usize, y: usize) -> bool {
+        self.dry[y / 4 * (self.side / 4) + x / 4] >> (THIN_FAR + y % 4 * 4 + x % 4) & 1 != 0
+    }
+
+    /// The cover of a point and how dirty it is, with so much of both after something that threw soot about: the large picture has no room for
+    /// how dirty it is but in the cover ([`ruts::from_far`]), and the game's own shader knows nothing of it.
+    fn sooted(&self, had: (u8, u8), [cover, dirt]: [u8; 2], plain: bool, thin: bool) -> (u8, u8) {
+        if !self.dirt.is_empty() {
+            // Slush stays slush.
+            let is = slush((f32::from(dirt) - SOOT_DEEP[0]) / (SOOT_DEEP[1] - SOOT_DEEP[0]));
+            (less(had.0, cover), (had.1 & DIRTS).max(dirt) | (had.1 & ALL_SLUSH).max(is))
+        } else if plain {
+            (less(had.0, cover), 0)
+        } else {
+            // Where a street's snow is thin half of it is told in any case. (A track there is a dent also where the soot is deep.)
+            let ([cover, _], half) = ruts::from_far([cover, 255, dirt]);
+            (had.0.min(if half && dirt > 0 && !thin { cover / 2 } else { cover }), 0)
         }
     }
 
@@ -1419,6 +1701,7 @@ impl Sheet {
                     self.blown[y * side + left..y * side + left + size].fill(255);
                     self.tread[y * side + left..y * side + left + size].fill(SMOOTH);
                     self.sole[y * side + left..y * side + left + size].fill(255);
+                    self.dirt.get_mut(y * side + left..y * side + left + size).into_iter().for_each(|d| d.fill(0));
                     self.groove[y * side + left..y * side + left + size].fill(NO_GROOVE);
                 }
                 if !self.shade.is_empty() {
@@ -1431,14 +1714,18 @@ impl Sheet {
             for by in top / 4..(top + size) / 4 {
                 let at = by * row + left / 4..by * row + (left + size) / 4;
                 self.marked[at.clone()].fill(false);
+                self.dry[at.clone()].fill(0);
                 self.height[at].fill(0);
             }
             let at = (first[1] + i / PIECES) * wide + first[0] + i % PIECES;
             (self.dues[at], self.looks[at], self.drawn[at]) = (u64::MAX, u64::MAX, self.now);
+            self.ruts.none_at(at);
+            self.level.holds[at] = Level::ALL;
         }
         if anew.contains(&false) {
             for i in (0..anew.len()).filter(|&i| anew[i]) {
                 self.clip = points(i);
+                self.wears(&found.ruts, false);
                 self.lie(&found.plots, false);
             }
             let last = [first[0] + PIECES - 1, first[1] + PIECES - 1].map(|v| v as i32);
@@ -1462,6 +1749,7 @@ impl Sheet {
             }
         } else {
             self.clip = [left, left + n - 1, top, top + n - 1];
+            self.wears(&found.ruts, false);
             self.lie(&found.plots, false);
             for l in &found.lines {
                 self.mark(l, None);
@@ -1482,11 +1770,15 @@ impl Sheet {
             for by in top / 4..=bottom / 4 {
                 for bx in left / 4..=right / 4 {
                     let i = by * row + bx;
+                    if self.banded && afar::Beyond::is_band(side, bx, by) {
+                        continue; // it says nothing of the ground there
+                    }
                     let was = self.packed[i];
                     let points = if self.marked[i] {
                         self.pack_block(bx, by)
                     } else {
                         self.packed[i] = WHITE;
+                        self.others.get_mut(i).into_iter().for_each(|o| *o = true);
                         self.spread(bx, by, false)
                     };
                     changed |= points || self.packed[i] != was;
@@ -1494,6 +1786,12 @@ impl Sheet {
             }
         }
         changed
+    }
+
+    /// Whether a small picture says how dirty the snow is just where our pass draws, which is only known once the game asks for that: the game's own
+    /// shader takes the blue for snow on what is not ground. (Of the large one [`Large::round`] sees to it.)
+    fn suits(&self) -> bool {
+        self.fine.is_empty() || self.dirt.is_empty() == super::plain()
     }
 
     /// Whether `to` is this far from its middle.
@@ -1504,8 +1802,15 @@ impl Sheet {
 
     /// Has the picture lie around `mid` with what was found there: moved on if it can be.
     fn lay(sheet: &mut Option<Sheet>, mid: [f32; 2], side: usize, fade: f32, now: u64, found: &Found) {
-        let told = |s: &mut Sheet| if let Some(by) = found.by { (s.tell(now, by.out), s.hold(by)).0 };
-        if let Some(s) = sheet.as_mut().filter(|s| s.side == side) {
+        let told = |s: &mut Sheet| {
+            if let Some(by) = found.by {
+                s.tell(now, by.out);
+                s.hold(by);
+            }
+            s.wear(found.left);
+            s.see(found.seen);
+        };
+        if let Some(s) = sheet.as_mut().filter(|s| s.side == side && s.suits()) {
             s.now = now;
             told(s);
             if s.move_to(mid, found) {
@@ -1517,6 +1822,7 @@ impl Sheet {
         let mut s = Sheet::new(mid, side, fade, stays(), now);
         told(&mut s);
         (s.looks.fill(u64::MAX), s.drawn.fill(now)).0; // all of it is drawn now
+        s.wears(&found.ruts, false);
         s.lie(&found.plots, false);
         s.draw_all(found.lines.iter().copied(), &found.swept);
         *sheet = Some(s);
@@ -1574,6 +1880,7 @@ impl Sheet {
     /// only what reaches where it did not is drawn. False if nothing of it stays.
     fn move_to(&mut self, mid: [f32; 2], found: &Found) -> bool {
         let (side, row, was, (size, across)) = (self.side, self.side / 4, self.mid(), self.piece());
+        self.beyond = None;
         // By whole pieces, east and south; then in blocks.
         let by = [mid[0] - was[0], was[1] - mid[1]].map(|v| (v / (STEP * size as f32)).round());
         if by.iter().any(|v| v.abs() >= across as f32) {
@@ -1582,6 +1889,8 @@ impl Sheet {
         shift(&mut self.dues, across, by[0] as isize, by[1] as isize, u64::MAX);
         shift(&mut self.looks, across, by[0] as isize, by[1] as isize, u64::MAX);
         shift(&mut self.drawn, across, by[0] as isize, by[1] as isize, self.now);
+        self.ruts.shift(across, by[0] as isize, by[1] as isize);
+        shift(&mut self.level.holds, across, by[0] as isize, by[1] as isize, Level::ALL);
         if self.hurry > 0 {
             self.hurry = parts(self.fade).pow(2); // those still to be drawn anew lie elsewhere now
         }
@@ -1597,7 +1906,11 @@ impl Sheet {
             shift(&mut self.deep, side, dx * 4, dy * 4, 255);
         }
         shift(&mut self.marked, row, dx, dy, false);
+        if !self.others.is_empty() {
+            shift(&mut self.others, row, dx, dy, true);
+        }
         shift(&mut self.height, row, dx, dy, 0);
+        shift(&mut self.dry, row, dx, dy, 0);
         // The strips it did not cover before (m): west to east, south to north.
         let (f, span) = (self.from, self.span());
         let strip = |from: f32, by: f32| if by > 0.0 { [from + span - by, from + span] } else { [from, from - by] };
@@ -1614,8 +1927,11 @@ impl Sheet {
                 shift(&mut self.tread, side, dx * 4, dy * 4, SMOOTH);
                 shift(&mut self.groove, side, dx * 4, dy * 4, NO_GROOVE);
                 shift(&mut self.sole, side, dx * 4, dy * 4, 255);
+                if !self.dirt.is_empty() {
+                    shift(&mut self.dirt, side, dx * 4, dy * 4, 0);
+                }
             }
-            self.lie_new([dx, dy], &found.plots);
+            self.lie_new([dx, dy], found);
             for l in lines {
                 self.draw_noting(&l, None);
             }
@@ -1623,7 +1939,7 @@ impl Sheet {
                 self.sweep(s, true);
             }
         } else {
-            self.lie_new([dx, dy], &found.plots);
+            self.lie_new([dx, dy], found);
             self.draw_all(lines, &found.swept);
         }
         true
@@ -1631,19 +1947,28 @@ impl Sheet {
 
     /// Moved on by so many blocks (east and south), it draws what the ground has where it was not before. (What is in both of
     /// the strips is drawn twice, and is the same then.)
-    fn lie_new(&mut self, by: [isize; 2], plots: &[Arc<layer::Plot>]) {
+    fn lie_new(&mut self, by: [isize; 2], found: &Found) {
         let all = [0, self.side - 1];
         let new = |by: isize| if by > 0 { [self.side - by as usize * 4, self.side - 1] } else { [0, by.unsigned_abs() * 4 - 1] };
         let strips = [(by[0] != 0).then(|| [new(by[0]), all]), (by[1] != 0).then(|| [all, new(by[1])])];
         for [x, y] in strips.into_iter().flatten() {
             self.clip = [x[0], x[1], y[0], y[1]];
-            self.lie(plots, self.fade == 0.0);
+            self.wears(&found.ruts, self.fade == 0.0);
+            self.lie(&found.plots, self.fade == 0.0);
         }
         self.clip = [0, self.side - 1, 0, self.side - 1];
     }
 
-    /// From here on it goes to the game in blocks, as the large one.
+    /// From here on it goes to the game in blocks, as the large one. So its cover says from then on how dirty the snow is, and what is bare beside that
+    /// is told as there ([`ruts::from_far`]).
     fn in_blocks(&mut self) {
+        let side = self.side;
+        for (i, dirt) in std::mem::take(&mut self.dirt).into_iter().enumerate().filter(|(_, dirt)| *dirt & DIRTS > 0) {
+            let ([cover, _], thin) = ruts::from_far([self.cover[i], 255, dirt]);
+            self.cover[i] = cover;
+            let (x, y) = (i % side, i / side);
+            self.dry[y / 4 * (side / 4) + x / 4] |= u32::from(thin) << (THIN_FAR + y % 4 * 4 + x % 4);
+        }
         self.deep = std::mem::take(&mut self.press);
         (self.fine, self.tread, self.blown, self.sole, self.groove) = Default::default();
         let row = self.side / 4;
@@ -1681,11 +2006,14 @@ impl Sheet {
         let shade = || self.shade.get(i).filter(|f| **f < 255).map_or(NO_GROOVE, |f| u32::from(*f));
         let groove = self.groove.get(i).copied().unwrap_or_else(shade);
         let press = of(if self.press.is_empty() { &self.deep } else { &self.press });
-        (self.cover[i], press, self.first[i], self.tread.get(i).copied().unwrap_or(SMOOTH), of(&self.sole), groove)
+        (self.cover[i], press, self.first[i], self.tread.get(i).copied().unwrap_or(SMOOTH), of(&self.sole), groove, self.dirt.get(i).copied().unwrap_or(0))
     }
 
-    fn set(&mut self, i: usize, (cover, press, first, tread, sole, groove): Point) {
+    fn set(&mut self, i: usize, (cover, press, first, tread, sole, groove, dirt): Point) {
         (self.cover[i], self.first[i]) = (cover, first);
+        if let Some(d) = self.dirt.get_mut(i) {
+            *d = dirt;
+        }
         if let Some(g) = self.groove.get_mut(i) {
             *g = groove;
         }
@@ -1714,7 +2042,10 @@ impl Sheet {
             }
             self.blown.get_mut(i).into_iter().for_each(|b| *b = 255);
         }
+        let dry = std::mem::take(&mut self.dry[block]);
+        was.into_iter().filter(|_| dry != 0).for_each(|was| was.dry.push((block, dry)));
         self.marked[block] = true;
+        self.others.get_mut(block).into_iter().for_each(|o| *o = true);
     }
 
     /// Marks a line in the cover only; if it changed anything, the blocks (first and last
@@ -1736,16 +2067,17 @@ impl Sheet {
         }
         let (rough, whole) = (l.half < 0.0 && !l.pressed, if rolled { l.half.max(HALF_THIN) } else { l.half.abs() });
         let (dug, below_one, scraped) = (l.is_dug(), l.stood(), l.scraped());
+        let (spot, plain) = (l.is_spot(), super::plain());
         let late = (age as f32 / stay as f32 * 2.0 - 1.0).max(0.0);
         let shallow = below_one.is_some() || scraped.is_some();
-        let (soft, wide) = self.sides(l.half);
+        let (soft, wide) = self.sides(l);
         let wide = if dug || shallow { 1.0 + UNEVEN } else { wide };
         // A softer side reaches farther out where more cover is needed, on a lawn: there it is to end as
         // a steep one does, with nothing left.
         let more = if rough { 0.0 } else { (soft - STEEP) * 0.3 };
         let body = bodies::Part::of(l);
         let half = if l.pressed { whole.max(PRESS_LEAST) } else { whole * (1.0 - late * 1.1) - late * more };
-        let half = if rolled || dug || shallow { whole } else { half };
+        let half = if rolled || dug || shallow || l.is_blast() { whole } else { half };
         let [from, by, all] = COVERED_AGAIN;
         // Of a wheel's line how far that is at both its ends.
         let lates = if rolled && l.at != 0 { times.map(|t| life.late(t, self.now)) } else { [0.0; 2] };
@@ -1757,6 +2089,7 @@ impl Sheet {
         let reach = if l.pressed { half + PRESS * 0.5 + body.map_or(0.0, |_| bodies::Part::MOST) } else { half * wide + RISE * soft } / STEP;
         let reach = if rolled || dug { reach.max((half * wide + PRESS * 0.5) / STEP) } else { reach };
         let reach = if round { reach.max(GROOVE_MOST / STEP) } else { reach };
+        let reach = if l.is_sole() { reach.max(soles::DENTED / STEP - 0.5) } else { reach };
         // Where this picture lies in the pattern of the ground.
         let grain = [self.from[0], self.from[1] + self.span()].map(|v| (v / STEP).round() as i64);
         let [west, east, north, south] = self.clip.map(|v| v as f32);
@@ -1778,9 +2111,12 @@ impl Sheet {
         if round && !self.press.is_empty() {
             self.groove_till = self.groove_till.max(self.now + life.fresh.0[0].max(life.fresh.0[1]) + life.worn[0].max(life.worn[1]));
         }
-        // The heights, a little farther out than its edge; whether something lies over it or below it.
+        let blast = blasts::Blast::of(l, late);
+        // The heights, a little farther out than its edge; whether it is left out below or over something, or is in its place.
         let (mut below, mut above) = (false, false);
-        let (far, near) = (reach + ROUND, half.max(0.0) * wide / STEP + ROUND - 1.5);
+        // (Of an explosion that is as far as its hole goes: the soot beyond takes the place of nothing on another level.)
+        let near_by = if blast.is_some() { 1.0 } else { wide };
+        let (far, near) = (reach + ROUND, half.max(0.0) * near_by / STEP + ROUND - 1.5);
         let (x0, x1) = (a[0].min(b[0]) - far, a[0].max(b[0]) + far);
         let (y0, y1) = (a[1].min(b[1]) - far, a[1].max(b[1]) + far);
         let (cols, rows) = ([column(x0) / 4, column(x1) / 4], [line(y0) / 4, line(y1) / 4]);
@@ -1799,15 +2135,17 @@ impl Sheet {
                 let block = by * (side / 4) + bx;
                 let (z, had) = (z[0] + (z[1] - z[0]) * t, self.height[block]);
                 let key = if lain { his_key(z, at) } else { height_key(z, if off < half2 { at } else { 0 }) };
-                if lies_over(had, key) {
-                    below = true;
-                    continue;
-                }
-                if lies_over(key, had) {
-                    self.clear(block, was.as_deref_mut());
-                    (above, changed) = (true, true);
-                } else if key <= had {
-                    continue;
+                match self.on_another(block, key) {
+                    Some(over) if !over || blast.is_some() && off >= half2 => {
+                        below = true;
+                        continue;
+                    }
+                    Some(_) => {
+                        self.clear(block, was.as_deref_mut());
+                        (above, changed) = (true, true);
+                    }
+                    None if key <= had => continue,
+                    None => (),
                 }
                 if green(key) != green(had) {
                     self.marked[block] = true;
@@ -1837,6 +2175,7 @@ impl Sheet {
         let most = body.map_or(1.0, |b| b.deep).min(deepest(half));
         let filled = |late: f32| most / deepest(half) * (1.0 - late.powf(FILLS) * (1.0 - (SEEN / most).min(1.0)));
         let (left_of_it, lefts, seen) = (filled(late), lates.map(filled), lates.map(|late| 1.0 - late.powf(FILLS)));
+        let firm = if self.thin > 0 && l.is_sole() { Sole::of(l, late.powf(FILLS)).map(|s| s.firm(self.begins())) } else { None };
         for y in top..=bottom {
             // Where this row is within reach of the line drawn on both ways.
             let (mut u, mut v) = (x0, x1);
@@ -1861,8 +2200,11 @@ impl Sheet {
                 if had.0 == 0 && (had.1 == 0 || self.press.is_empty()) {
                     continue; // nothing is left to take or to press
                 }
-                if below && lies_over(self.height[y / 4 * (side / 4) + x / 4], height_key(z[0] + (z[1] - z[0]) * t, 0)) {
-                    continue;
+                if below {
+                    let (had, own) = (self.height[y / 4 * (side / 4) + x / 4], height_key(z[0] + (z[1] - z[0]) * t, 0));
+                    if lies_over(had, own) || lies_over(own, had) {
+                        continue;
+                    }
                 }
                 if l.is_paw() {
                     continue; // it only says how high the ground is there
@@ -1876,7 +2218,12 @@ impl Sheet {
                     });
                     let deep = pressed_at(off - half, left_of_it);
                     if l.is_sole() {
-                        to.4 = to.4.min(deep);
+                        let at = [(along - 0.5) * long, (p[0] * d[1] - p[1] * d[0]) / long].map(|v| v * STEP);
+                        let left = match firm.filter(|_| to.4 & 1 == 0) {
+                            Some(firm) => soles::through(l.tread[1], at, firm, self.thin),
+                            None => soles::dent_of(l, at, 1.0 - late.powf(FILLS)),
+                        };
+                        to.4 = to.4.min(left & !1 | to.4 & 1);
                     } else {
                         if lain && deep < 255 && to.3 == SMOOTH {
                             to.3 = UNDER_HIM | u32::from(to.1);
@@ -1911,7 +2258,7 @@ impl Sheet {
                     let filled = if late > 0.0 { (late * DUG_AGAIN + COVERED_BY * grain_at(on[0], on[1])).clamp(0.0, 1.0) } else { 0.0 };
                     let gone = self.gone(deep, on) * (1.0 - filled);
                     if self.press.is_empty() {
-                        to.0 = to.0.min(thin(gone * (1.0 - EDGE - off / soft).clamp(0.0, 1.0)));
+                        to.0 = less(to.0, thin(gone * (1.0 - EDGE - off / soft).clamp(0.0, 1.0)));
                     } else {
                         // It is a hollow in any case.
                         to.1 = to.1.min(pressed_at(off, left_of_it * (deep / DIGS).min(1.0)));
@@ -1937,7 +2284,7 @@ impl Sheet {
                     };
                     let (deep, missing) = (deep * (1.0 - filled), missing * (1.0 - filled));
                     if self.press.is_empty() {
-                        to.0 = to.0.min(thin(missing));
+                        to.0 = less(to.0, thin(missing));
                     } else {
                         to.1 = to.1.min(255 - (deep * 255.0) as u8);
                         // Where something scraped, some of it is gone in any case: so no tyre's pattern is left there.
@@ -1946,9 +2293,17 @@ impl Sheet {
                             n => DUG - n,
                         });
                     }
+                } else if let Some(blast) = &blast {
+                    (to.0, to.6) = self.sooted((to.0, to.6), blast.at([grain[0] + x as i64, grain[1] - 1 - y as i64]), plain, self.is_thin(x, y));
                 } else {
                     let half = if rough { half * (1.0 + ROUGH * grain_at(grain[0] + x as i64, grain[1] - y as i64)) } else { half };
-                    to.0 = to.0.min(cover_at((off - half) / soft));
+                    let cover = cover_at((off - half) / soft);
+                    if spot {
+                        let soot = SOOT * (1.0 - late) * (1.0 - (off - half) / SOOT_ASIDE).clamp(0.0, 1.0);
+                        (to.0, to.6) = self.sooted((to.0, to.6), [cover, soot.round() as u8], plain, self.is_thin(x, y));
+                    } else {
+                        to.0 = less(to.0, cover);
+                    }
                 }
                 if self.press.is_empty() && !rolled {
                     to.1 = had.1; // nothing is kept of it, so it is no change
@@ -2010,19 +2365,23 @@ impl Sheet {
             let (y, to) = (y as usize, (at[0] - west) as isize);
             s.row(ty, tx(x0)..tx(x1) + 1, now, stay, |x, v, when, z| {
                 let x = (x as isize + to) as usize;
-                let (i, block) = (y * side as usize + x, y / 4 * row + x / 4);
-                // Where wheels bared more, it still says that it blew there, to what they pressed.
-                let (cover, blown) = (v < self.cover[i], self.blown.get(i).is_some_and(|b| v < *b));
-                if cover || blown {
-                    let (key, had) = (height_key(z, when), self.height[block]);
-                    if lies_over(had, key) {
-                        return;
-                    }
-                    if lies_over(key, had) {
+                if v == 255 {
+                    return;
+                }
+                let (i, block, key) = (y * side as usize + x, y / 4 * row + x / 4, height_key(z, when));
+                // (Before anything is compared with what is there: on another level that does not count.)
+                match self.on_another(block, key) {
+                    Some(false) => return,
+                    Some(true) => {
                         self.clear(block, None);
                         self.height[block] = key;
                     }
-                    self.cover[i] = v.min(self.cover[i]);
+                    None => (),
+                }
+                // Where wheels bared more, it still says that it blew there, to what they pressed.
+                let (cover, blown) = (v < self.cover[i], self.blown.get(i).is_some_and(|b| v < *b));
+                if cover || blown {
+                    self.cover[i] = less(self.cover[i], v);
                     if blown {
                         self.blown[i] = v;
                     }
@@ -2048,33 +2407,65 @@ impl Sheet {
         any
     }
 
-    /// Packs a block; towards the picture's edge its tracks thin out, and the outermost
+    /// Packs a block; towards the picture's edge, or the band there, its tracks thin out, and the outermost
     /// points are snow: beyond the picture they are repeated. As [`Self::spread`] says.
     fn pack_block(&mut self, bx: usize, by: usize) -> bool {
         let (side, fade) = (self.side, self.fade);
-        let mut points = [0; 16];
+        let outer = self.banded && afar::Beyond::is_outer(side, bx, by);
+        if outer && (self.beyond.is_none() || afar::Beyond::is_band(side, bx, by)) {
+            return false; // [`Sheet::show`] does it
+        }
+        let (mut points, dry) = ([0; 16], self.dry[by * (side / 4) + bx]);
         for (y, to) in points.chunks_exact_mut(4).enumerate() {
             let at = (by * 4 + y) * side + bx * 4;
             to.copy_from_slice(&self.cover[at..at + 4]);
             if self.fine.is_empty() {
                 // No room for what is only pressed: there it is a little less snow.
                 let deep = self.deep.get(at..at + 4).unwrap_or_default();
-                for (i, (to, deep)) in to.iter_mut().zip(deep).enumerate().filter(|(_, (_, deep))| **deep < 255) {
-                    *to = afar(*deep, self.first[at + i], *to);
+                for (i, (to, deep)) in to.iter_mut().zip(deep).enumerate() {
+                    let thin = dry >> (THIN_FAR + y * 4 + i) & 1 != 0;
+                    if *deep < 255 || thin || how_dirty(*to).is_some() {
+                        *to = afar(*deep, self.first[at + i], *to, thin);
+                    }
                 }
             }
         }
+        if dry >> THIN_FAR != 0 && self.fine.is_empty() && !super::plain() {
+            dither(&mut points, self.is_second(bx, by));
+        }
         let height = green(self.height[by * (side / 4) + bx]);
         let height = self.shaded(bx, by, &mut points).unwrap_or(height);
+        if let Some(beyond) = self.beyond.as_ref().filter(|_| outer) {
+            beyond.blend(bx, by, &mut points, height == NO_HEIGHT);
+        }
         // By its point nearest to the edge: most blocks are too far from it.
-        if [bx, by].iter().any(|b| least((b * 4).min(side - 4 - b * 4), side, fade) > 0) {
+        if !self.banded && [bx, by].iter().any(|b| least((b * 4).min(side - 4 - b * 4), side, fade) > 0) {
             for (i, p) in points.iter_mut().enumerate() {
                 *p = (*p).max(least(bx * 4 + i % 4, side, fade)).max(least(by * 4 + i / 4, side, fade));
             }
         }
         let i = by * (side / 4) + bx;
+        points.iter_mut().enumerate().filter(|(k, _)| dry >> k & 1 == 0).for_each(|(_, p)| *p = (*p).max(NOT_DRY));
         self.packed[i] = pack(points, height);
+        self.others.get_mut(i).into_iter().for_each(|o| *o = true);
         self.spread(bx, by, false)
+    }
+
+    /// Puts into its outer part what that shows of the streets beyond.
+    fn show(&mut self, beyond: afar::Beyond) {
+        let side = self.side;
+        for (bx, by) in afar::Beyond::outer(side).filter(|(bx, by)| afar::Beyond::is_band(side, *bx, *by)) {
+            self.packed[by * (side / 4) + bx] = beyond.block(bx, by);
+        }
+        self.beyond = Some(beyond);
+        for (bx, by) in afar::Beyond::outer(side).filter(|(bx, by)| !afar::Beyond::is_band(side, *bx, *by)) {
+            let i = by * (side / 4) + bx;
+            if self.marked[i] {
+                self.pack_block(bx, by);
+            } else {
+                self.packed[i] = WHITE;
+            }
+        }
     }
 
     /// Puts the shade of grooves into a block of the large picture. Where nothing else is it has no height then: by that the
@@ -2099,7 +2490,7 @@ impl Sheet {
     /// pressed much of it.
     fn has_groove(&self, at: usize) -> bool {
         let there = |at: usize| {
-            let (cover, press) = self.seen(at, self.press[at].min(if self.told { 255 } else { self.sole[at] }));
+            let (cover, press) = self.seen(at, self.press[at], !self.told);
             cover >= LEFT_THERE && red_of(press) >= GROOVE_OVER && self.tread[at] >= DUG && self.blown[at] >= BLEW
         };
         self.groove[at] != NO_GROOVE && there(at)
@@ -2140,11 +2531,12 @@ impl Sheet {
         } else {
             let mut points = [0; 16];
             points.chunks_exact_mut(4).enumerate().for_each(|(y, to)| to.copy_from_slice(&self.cover[line(y)]));
-            let (mut colours, key) = ([0; 16], self.height[by * (self.side / 4) + bx]);
+            let block = by * (self.side / 4) + bx;
+            let (mut colours, key, dry) = ([0; 16], self.height[block], self.dry[block]);
             let grooves = self.groove_till > self.now;
             for (i, c) in colours.iter_mut().enumerate() {
                 let of = line(i / 4).start + i % 4;
-                let (cover, press) = self.seen(of, self.press[of].min(if self.told { 255 } else { self.sole[of] }));
+                let (cover, press) = self.seen(of, self.press[of], !self.told);
                 let how = red(press);
                 *c = if let Some(says) = self.grooved(of) {
                     // The block's first point keeps its height and its car's number, and is pressed as little as any.
@@ -2166,7 +2558,13 @@ impl Sheet {
                 } else {
                     // The first two, and about somebody who lies those below them, say other things.
                     let blew = if self.blown[of] < BLEW && i > 1 && (i / 2 != 2 || key & HIS == 0) { 32 << 5 } else { 0 };
-                    red(cover) | packed as u16 & 0x1F | (packed as u16 & 0x7E0).wrapping_add(blew) & 0x7E0
+                    let blue = match self.dirt.get(of).map(|dirt| dirt & DIRTS) {
+                        Some(0) if i > 0 => coats::NOBODY as u16,
+                        Some(dirt) if i > 0 => u16::from(DIRTS - dirt),
+                        _ => packed as u16 & 0x1F,
+                    };
+                    let cover = if dry >> i & 1 != 0 { cover } else { cover.max(NOT_DRY) };
+                    red(cover) | blue | (packed as u16 & 0x7E0).wrapping_add(blew) & 0x7E0
                 };
             }
             if key & HIS != 0 {
@@ -2182,11 +2580,33 @@ impl Sheet {
         })
     }
 
+    /// Whether the snow is so dirty at a point of the small picture that it takes no print ([`SLUSH`], [`SOOT_DEEP`]).
+    fn is_slush(&self, at: usize) -> bool {
+        self.dirt.get(at).is_some_and(|d| *d > ALL_SLUSH / 2)
+    }
+
     /// The cover a point of the small picture is to have, and how the snow there is pressed (`press`: by what
-    /// lies on it), with what the wind left of both.
-    fn seen(&self, at: usize, press: u8) -> (u8, u8) {
-        let level = levelled(self.blown[at]);
-        (if level == 255 { self.cover[at].min(thinned(press)) } else { self.cover[at] }, press.max(level))
+    /// lies on it, `shoes`: and by those), with what the wind left of both.
+    fn seen(&self, at: usize, press: u8, shoes: bool) -> (u8, u8) {
+        let (cover, press) = if shoes { self.trodden_at(at, press) } else { (self.cover[at], press) };
+        as_seen(cover, press, self.blown[at], self.dirt.get(at).map_or(0, |d| d / 16))
+    }
+
+    /// What shoes left of its cover, and how it is pressed with that: thin snow on hard ground they took, all else they pressed. (Not where it is pressed and as
+    /// good as all is left: a point says only one of both.)
+    fn trodden_at(&self, at: usize, press: u8) -> (u8, u8) {
+        let (cover, sole) = (self.cover[at], self.sole[at]);
+        match sole & 1 == 0 && self.thin > 0 {
+            false => (cover, press.min(sole)),
+            true if press < 255 && sole >= LEFT_DEEP => (cover, press),
+            true => (cover.min(sole | 1), press),
+        }
+    }
+
+    /// Where its points begin, at the north-west, from the middle of the map (points, east and north): the words of prints say places from there.
+    fn begins(&self) -> [f64; 2] {
+        let [x, y] = self.from.map(|v| f64::from(v) / f64::from(STEP));
+        [x, y + self.side as f64]
     }
 
     /// In a block about somebody who lies some greens say more than its height, which the pass only needs
@@ -2199,13 +2619,14 @@ impl Sheet {
         let (blue, none) = (colours.map(|c| c & 0x1F), block & 0x1F);
         let of = |i: usize| at + i / 4 * self.side + i % 4;
         // Others may have pressed it as far.
-        let others = |i: usize| (self.tread[of(i)] as u8).min(self.sole[of(i)]);
+        let pressed = |i: usize| self.tread[of(i)] as u8;
+        let others = |i: usize| self.trodden_at(of(i), pressed(i)).1;
         let his = |i: usize| {
             let (press, tread) = (self.press[of(i)], self.tread[of(i)]);
             blue[i] == if i == 0 { coats::pressed(none) } else { coats::EVEN } && under_him(tread) && red(press) < red(others(i))
         };
         let says = |i: usize| {
-            let (cover, press) = self.seen(of(i), others(i));
+            let (cover, press) = self.seen(of(i), pressed(i), true);
             match (red(press) >> 11, red(cover) >> 11) {
                 (how, _) if how < 31 && (cover >= LEFT_THERE || press < 128) => 13 + (how * 15 + 15) / 31,
                 (_, 31) => 28,
@@ -2217,7 +2638,7 @@ impl Sheet {
             let above = i / 2 == 2 && his(i - 4);
             if his(i) {
                 colours[i] = with(colours[i], says(i) + if above { 30 } else { 0 });
-            } else if above && blue[i] == none {
+            } else if above && !(coats::EVEN..coats::NOBODY as u16).contains(&blue[i]) {
                 colours[i] = with(colours[i], says(i - 4) + 30);
             }
         }
@@ -2237,25 +2658,41 @@ impl Sheet {
     fn say(&mut self, all: &Said) -> Vec<(usize, u16)> {
         let (side, row) = (self.side, self.side / 4);
         let block = |i: usize| i / side / 4 * row + i % side / 4;
-        // Where the wind left thin snow, and about somebody who lies, the points have other things to say: a print
-        // there is the dent that is seen farther off, as a whole.
-        let taken = |i: usize| self.blown[i] < BLEW || self.height[block(i)] & HIS != 0;
-        let (dents, told): (Vec<&Print>, Vec<_>) = all.prints.iter().partition(|p| p.names.iter().any(|n| taken(n.0)));
-        let was: Vec<(usize, u8)> = dents.iter().flat_map(|p| &p.dent).map(|&i| (i, self.press[i])).collect();
-        was.iter().for_each(|&(i, press)| self.press[i] = press.min(self.sole[i]));
+        // Where the wind left thin snow, in slush, and about somebody who lies, the points have other things to say: a print
+        // there is the dent that is seen farther off, as a whole. (In slush its names would leave none that say how dirty it is.)
+        let taken = |i: usize| self.blown[i] < BLEW || self.is_slush(i) || self.height[block(i)] & HIS != 0;
+        let (dents, told): (Vec<&Print>, Vec<_>) = all.prints.iter().partition(|p| p.names.is_empty() || p.names.iter().map(|n| n.0).chain(p.dent.iter().copied()).any(taken));
+        let was: Vec<(usize, (u8, u8))> = dents.iter().flat_map(|p| &p.dent).map(|&i| (i, (self.cover[i], self.press[i]))).collect();
+        was.iter().for_each(|&(i, (_, press))| (self.cover[i], self.press[i]) = self.trodden_at(i, press));
         self.told = true;
         all.blocks.iter().for_each(|&i| _ = self.spread(i % row, i / row, false));
         self.told = false;
-        was.into_iter().rev().for_each(|(i, press)| self.press[i] = press);
+        was.into_iter().rev().for_each(|(i, had)| (self.cover[i], self.press[i]) = had);
         let pressed = |c: u16| (coats::EVEN..coats::NOBODY as u16).contains(&(c & 31));
         let lies_by = |b: usize| (0..9).any(|k| self.height.get((b + k / 3 * row + k % 3).wrapping_sub(row + 1)).is_some_and(|h| h & HIS != 0));
-        for &(i, name, under) in told.iter().flat_map(|p| &p.names) {
+        let is_name = |c: u16| c & !0x7E0 == 31 << 11 | coats::EVEN;
+        let mut put = |&(i, name, under): &(usize, u16, bool)| {
             // Not where much of the snow is gone, or pressed by others: what is not to be seen of that goes. Nor
             // below a block's first two, if they are pressed, beside who lies: there it would be for these.
-            let goes = red_of(if under && !pressed(self.fine[i]) { LEFT_DEEP } else { LEFT_THERE });
+            let goes = red_of(match pressed(self.fine[i]) {
+                false if under => LEFT_DEEP,
+                _ => LEFT_THERE,
+            });
             let theirs = i % 4 < 2 && i / side % 4 == 1 && pressed(self.fine[i - side]) && lies_by(block(i));
-            if self.fine[i] >> 11 > goes && !theirs {
+            let is_to = self.fine[i] >> 11 > goes && !theirs && !is_name(self.fine[i]);
+            if is_to {
                 self.fine[i] = name;
+            }
+            is_to
+        };
+        // Where one cannot say it others do.
+        let lacks: Vec<&&Print> = told.iter().filter(|p| p.names.iter().filter(|n| !put(n)).count() > 0).collect();
+        lacks.iter().flat_map(|p| &p.others).for_each(|n| _ = put(n));
+        for &i in told.iter().flat_map(|p| &p.about) {
+            // (Nor a block's first two beside who lies: then those below would be for these.)
+            let first = i % 4 < 2 && i / side % 4 == 0;
+            if self.fine[i] & !0x7E0 == 31 << 11 | coats::NOBODY as u16 && !(first && lies_by(block(i))) {
+                self.fine[i] = self.fine[i] & 0x7E0 | soles::PRESSED;
             }
         }
         all.words.iter().map(|&(i, word)| (i, std::mem::replace(&mut self.fine[i], word))).collect()
@@ -2296,6 +2733,7 @@ impl Sheet {
             self.height[at] = h;
             blocks.insert((at % row, at / row));
         }
+        was.dry.into_iter().rev().for_each(|(at, dry)| self.dry[at] = dry);
         for (at, had) in was.points.into_iter().rev() {
             self.set(at, had);
             blocks.insert((at % self.side / 4, at / self.side / 4));
@@ -2306,20 +2744,32 @@ impl Sheet {
     }
 }
 
+/// A number that goes by these three and looks like chance.
+fn mixed(x: u32, y: u32, seed: u32) -> u32 {
+    let mut n = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
+    n = (n ^ n >> 15).wrapping_mul(0x2C1B_3C6D);
+    n = (n ^ n >> 12).wrapping_mul(0x297A_2D39);
+    n ^ n >> 15
+}
+
+/// The same as one from -1 to 1.
+fn chance(x: u32, y: u32, seed: u32) -> f32 {
+    (mixed(x, y, seed) & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+/// What the pattern of something at a place goes by: another one some mm farther on.
+fn seed_of(at: [f32; 2]) -> u32 {
+    mixed(at[0].to_bits(), at[1].to_bits(), 0)
+}
+
 /// A pattern of soft lumps of this size, -1 to 1, that repeats after `whole` (both ways).
 fn lumps(at: [usize; 2], whole: [usize; 2], size: [usize; 2], seed: u32) -> f32 {
-    let chance = |x: usize, y: usize| {
-        let mut n = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
-        n = (n ^ n >> 15).wrapping_mul(0x2C1B_3C6D);
-        n = (n ^ n >> 12).wrapping_mul(0x297A_2D39);
-        ((n ^ n >> 15) & 0xFFFF) as f32 / 32767.5 - 1.0
-    };
     let ease = |i: usize| {
         let t = (at[i] % size[i]) as f32 / size[i] as f32;
         t * t * (3.0 - 2.0 * t)
     };
     let (u, v) = (ease(0), ease(1));
-    let on = |i: usize, j: usize| chance((at[0] / size[0] + i) % (whole[0] / size[0]), (at[1] / size[1] + j) % (whole[1] / size[1]));
+    let on = |i: usize, j: usize| chance(((at[0] / size[0] + i) % (whole[0] / size[0])) as u32, ((at[1] / size[1] + j) % (whole[1] / size[1])) as u32, seed);
     (on(0, 0) * (1.0 - u) + on(1, 0) * u) * (1.0 - v) + (on(0, 1) * (1.0 - u) + on(1, 1) * u) * v
 }
 
@@ -2521,9 +2971,10 @@ struct Wheel {
     /// Where it was found anew lately, and when: over the last TRAIL s and WAY m at least; and when it was looked at.
     trail: VecDeque<([f32; 2], Instant)>,
     looked: Option<Instant>,
-    /// How far (m) it came since its track began for no reason (any more: there was one), when it was where its line
-    /// began, by the time out of the bubble, and when it came to where it is.
+    /// How much it came of the way over which its track begins for no reason (from 1 on all, or there was one) and how long that is (m),
+    /// when it was where its line began, by the time out of the bubble, and when it came to where it is.
     begun: f32,
+    over: f32,
     since: i64,
     came: u64,
 }
@@ -2541,15 +2992,15 @@ struct Goes {
 
 impl Wheel {
     fn new(at: [f32; 2], z: i16, seen: u64, half: f32) -> Wheel {
-        Wheel { from: at, at, z: [z; 2], seen, half, whose: Whose::Others, pass: 0, tread: [0; 2], comes: 0.0, took: 0, asks: 0, spins: 0, slides: false, deep: 0.0, deep_at: seen, strip: None, groove: None, stands: (at, seen), told: (0.0, 0), toward: [0.0; 2], within: [0.0; 2], trail: VecDeque::new(), looked: None, begun: f32::MAX, since: seen as i64, came: seen }
+        Wheel { from: at, at, z: [z; 2], seen, half, whose: Whose::Others, pass: 0, tread: [0; 2], comes: 0.0, took: 0, asks: 0, spins: 0, slides: false, deep: 0.0, deep_at: seen, strip: None, groove: None, stands: (at, seen), told: (0.0, 0), toward: [0.0; 2], within: [0.0; 2], trail: VecDeque::new(), looked: None, begun: f32::MAX, over: worn::FADES, since: seen as i64, came: seen }
     }
 
-    /// The game put its vehicle there, and it came only so far (m) since: its track begins bit by bit.
-    fn appears(self, begun: f32, now: u64) -> Wheel {
-        if begun < worn::FADES { Wheel { begun: 0.0, since: now as i64 - Life::now(self.whose).begins(0.0), ..self } } else { self }
+    /// The game put its vehicle there, and it came only such a part of the way since `over` which its track begins bit by bit (m).
+    fn appears(self, begun: f32, over: f32, now: u64) -> Wheel {
+        if begun < 1.0 { Wheel { begun, over, since: now as i64 - Life::now(self.whose).begins(begun), ..self } } else { self }
     }
 
-    /// Its line between two of its places, by when it was at the first and how far (m) it had come at the second.
+    /// Its line between two of its places, by when it was at the first and how much of that way it had come at the second.
     fn timed(&self, l: Line, from: i64, begun: f32) -> Line {
         let to = l.at as i64 - Life::now(self.whose).begins(begun);
         l.timed([from, to].map(|at| worn::Time { inside: false, at }))
@@ -2563,10 +3014,10 @@ impl Wheel {
         let tread = [self.tread[1], way.tread(to)];
         self.comes = f32::from(tread[1].wrapping_sub(tread[0]) as i16) / (to[0] - self.at[0]).hypot(to[1] - self.at[1]).max(0.01);
         let l = Line { a: self.at, b: to, at: now, half: self.half, z: [self.z[1], z], whose: self.whose, pressed: false, pass, tread };
-        if self.begun >= worn::FADES {
+        if self.begun >= 1.0 {
             return l;
         }
-        self.timed(l, now as i64 - Life::now(self.whose).begins(self.begun), self.begun + (to[0] - self.at[0]).hypot(to[1] - self.at[1]))
+        self.timed(l, now as i64 - Life::now(self.whose).begins(self.begun), self.begun + (to[0] - self.at[0]).hypot(to[1] - self.at[1]) / self.over)
     }
 
     fn look(&mut self, at: [f32; 2], when: Instant) {
@@ -2628,7 +3079,7 @@ impl Wheel {
     /// (Its tyre's pattern is only seen where no other is.)
     fn over_into(&self, s: &Sheet, at: [f32; 2], turn: f32, now: u64) -> Option<Line> {
         // (One whose track only begins to be there has nothing to go over with.)
-        let b = if self.pass == 0 || self.deep > 0.0 || self.begun < worn::FADES { None } else { s.goes_on(at, turn, self.half) }?;
+        let b = if self.pass == 0 || self.deep > 0.0 || self.begun < 1.0 { None } else { s.goes_on(at, turn, self.half) }?;
         let tread = [self.tread[1], self.tread[1].wrapping_add((GOES_OVER / TREAD * FINE) as u16)];
         Some(Line { a: at, b, at: now, half: self.half, z: [self.z[1]; 2], whose: self.whose, pressed: false, pass: 15 << 11 | self.pass & (SINGLE | 0x7FF), tread })
     }
@@ -2681,7 +3132,7 @@ impl Wheel {
         if ends || long == 0.0 {
             self.since = now as i64 - Life::now(self.whose).begins(self.begun);
         }
-        self.begun += far;
+        self.begun += far / self.over;
         if ends {
             (self.from, self.z[0], self.tread[0]) = (self.at, self.z[1], self.tread[1]);
         }
@@ -2863,6 +3314,10 @@ struct Found {
     lines: Vec<Line>,
     /// What lay there for long: it is part of the ground.
     plots: Vec<Arc<layer::Plot>>,
+    /// What traffic wore there before, and how much of the snow that left.
+    ruts: Vec<Arc<ruts::Plot>>,
+    left: ruts::Left,
+    seen: u16,
     swept: Vec<Arc<Swept>>,
     /// While the bubble is on, by which times their own are.
     by: Option<Bubble>,
@@ -2887,6 +3342,9 @@ struct Store {
     /// What wheels left as part of the ground, where the lines begin that wheels are rolling now, and when to look next how long
     /// lines have been there ([`Store::settle`]).
     layer: layer::Layer,
+    ruts: ruts::Ruts,
+    /// How high who looks is ([`Level::of`]; 0: not known).
+    seen: u16,
     live: Vec<[f32; 2]>,
     next_count: u64,
     /// The lines that look another way since the large picture was told last.
@@ -2916,13 +3374,14 @@ impl Store {
         self.bubble.line(l) && self.squares.get(&Store::square(l.b)).is_some_and(|v| v.len() > CROWD)
     }
 
-    /// The prints of shoes no farther than that (m) from a place, the newest of each square first.
+    /// The prints of shoes no farther than that (m) from a place, the newest of each square first, and then those that are laid out on pavements.
     fn soles(&self, mid: [f32; 2], by: f32, now: u64) -> Vec<Sole> {
         let [lo, hi] = [-by, by].map(|by| Store::square(mid.map(|v| v + by)));
         let all = (lo[0]..=hi[0]).flat_map(|x| (lo[1]..=hi[1]).filter_map(move |y| self.squares.get(&[x, y])));
         all.flat_map(|v| v.iter().rev())
             .filter(|l| l.is_sole() && (l.b[0] - mid[0]).powi(2) + (l.b[1] - mid[1]).powi(2) < by * by)
-            .filter_map(|l| Sole::of(l, l.filled(now, self.bubble.stay(l.whose))))
+            .filter_map(|l| Some(Sole::of(l, l.filled(now, self.bubble.stay(l.whose)))?.below(Level::below(self.seen, height_key(f32::from(l.z[0]) / PARTS, 0))).on(self.ruts.is_paved([0, 1].map(|i| (l.a[i] + l.b[i]) * 0.5)))))
+            .chain(self.ruts.soles(mid, by, self.seen))
             .collect()
     }
 
@@ -3017,7 +3476,7 @@ impl Store {
     /// Takes what the large picture does not have yet.
     fn take_fresh(&mut self) -> Found {
         let swept = self.fresh_swept.drain().filter_map(|at| self.swept.get(&at).cloned()).collect();
-        Found { lines: std::mem::take(&mut self.fresh), plots: Vec::new(), swept, by: self.by(), others: std::mem::take(&mut self.others) }
+        Found { lines: std::mem::take(&mut self.fresh), swept, by: self.by(), others: std::mem::take(&mut self.others), left: self.ruts.left, seen: self.seen, ..Found::default() }
     }
 
     /// The lines that may reach a square of the ground from its south-west corner, or up to SLACK m beside
@@ -3030,7 +3489,8 @@ impl Store {
                 out.extend(self.squares.get(&[x, y]).into_iter().flatten().filter(|l| l.reaches(from.map(|v| v - SLACK), span + SLACK * 2.0)));
             }
         }
-        Found { lines: out, plots: self.layer.around(from, span), swept: self.swept.values().filter(|s| s.near(from, span)).cloned().collect(), by: self.by(), others: Vec::new() }
+        let swept = self.swept.values().filter(|s| s.near(from, span)).cloned().collect();
+        Found { lines: out, plots: self.layer.around(from, span), ruts: self.ruts.around(from, span), left: self.ruts.left, seen: self.seen, swept, by: self.by(), others: Vec::new() }
     }
 
     /// Without the old ones; of too many, the oldest go, of those there are more of.
@@ -3129,9 +3589,19 @@ struct Far {
     now: usize,
     when: Option<Instant>,
     old: Old,
+    /// Streets are worn; that is laid out, or what lies below roofs; and it still is being done, so the first picture waits for it.
+    ruts: bool,
+    laid: bool,
+    waits: bool,
 }
 
 struct Shared {
+    /// The roads about, for [`ruts_thread`], whether it has laid out all of them, and whether it has let go of them and needs them once more.
+    roads: Mutex<Option<Vec<roads::Road>>>,
+    laid: AtomicBool,
+    again: AtomicBool,
+    /// The streets beyond the large picture.
+    streets: Mutex<Option<Arc<afar::Streets>>>,
     lines: Mutex<Store>,
     /// The vehicles with less snow on them, and those beside them that have all of it.
     cars: Mutex<[Vec<Bared>; 2]>,
@@ -3140,33 +3610,58 @@ struct Shared {
 
 /// The large picture, on a thread of its own: it takes long to draw and to hand over.
 fn far_thread(shared: &Shared) {
-    let mut sheet: Option<Sheet> = None;
-    let mut last: Option<Instant> = None;
-    let mut dirty = false;
-    let (mut offs, mut said) = (0, 0);
+    let mut large = Large::default();
+    super::pace::comes(super::pace::Comes::Soon);
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        super::pace::round("the large picture", 700);
+        super::pace::to(super::pace::SLEEPS);
+        std::thread::sleep(Duration::from_millis(20));
+        super::pace::to("waiting for the lines");
+        large.round(shared);
+    }
+}
+
+/// What that thread keeps of it.
+#[derive(Default)]
+struct Large {
+    sheet: Option<Sheet>,
+    /// When it was made last, and whether it is another one since.
+    last: Option<Instant>,
+    dirty: bool,
+    /// How often it went off by then ([`Far::offs`]), and what it says of the vehicles.
+    offs: u32,
+    said: u64,
+    /// The streets beyond as they are shown, how far, by how much snow is left there and by how strong it is.
+    shown: Option<(Option<Arc<afar::Streets>>, f32, ruts::Left, usize)>,
+}
+
+impl Large {
+    fn round(&mut self, shared: &Shared) {
+        let Large { sheet, last, dirty, offs, said, shown } = self;
         let now = super::time();
-        let (base, length, cam, going, known, when) = {
+        let (base, length, cam, going, known, when, ruts) = {
             let mut f = held(&shared.far);
             let (base, done) = (f.base, f.old.done());
             if !done.is_empty() {
                 // Not while the other thread may wait.
                 drop(f);
                 done.into_iter().for_each(|tex| free(base, tex));
-                continue;
+                return;
             }
-            if f.offs != offs {
-                (offs, sheet) = (f.offs, None);
+            if f.offs != *offs {
+                (*offs, *sheet) = (f.offs, None);
             }
             // With many not let go of yet (no frames drawn), none is added.
-            if !f.on || f.old.len() > MOST_FAR {
-                continue;
+            if !f.on || f.old.len() > MOST_FAR || f.waits && sheet.is_none() {
+                return;
             }
-            (base, f.length.min(f.largest), f.cam, f.going, f.known, f.when)
+            (base, f.length.min(f.largest), f.cam, f.going, f.known, f.when, f.ruts)
         };
+        if sheet.as_ref().is_some_and(|s| s.banded == super::plain()) {
+            *sheet = None;
+        }
         if known > when {
-            (dirty, last) = (true, None);
+            (*dirty, *last) = (true, None);
         }
         let (side, every) = LENGTHS[length];
         let to = [cam[0] + going[0], cam[1] + going[1]];
@@ -3174,37 +3669,63 @@ fn far_thread(shared: &Shared) {
             let span = side as f32 * STEP;
             // Moved on, it takes only those from where it was not: the fresh ones come after.
             let found = held(&shared.lines).around([to[0] - span * 0.5, to[1] - span * 0.5], span);
-            Sheet::lay(&mut sheet, to, side, FADE, now, &found);
-            dirty = true;
-            last = None;
+            super::pace::to("moving on");
+            super::pace::soon(true, || Sheet::lay(sheet, to, side, FADE, now, &found));
+            super::pace::to("waiting for the lines");
+            (*dirty, *last) = (true, None);
         }
-        let fresh = held(&shared.lines).take_fresh();
-        let Some(s) = &mut sheet else { continue };
+        let (fresh, laid) = {
+            let mut lines = held(&shared.lines);
+            (lines.take_fresh(), lines.ruts.take(1))
+        };
+        let Some(s) = sheet else { return };
+        super::pace::to("drawing");
         // The times of what it is given now are by these.
         s.tell(now, fresh.by.map_or_else(stays, |b| b.out));
         s.hold(fresh.by.unwrap_or_default());
+        s.wear(fresh.left);
+        s.see(fresh.seen);
+        laid.into_iter().for_each(|(from, span)| s.laid(from, span));
         for l in &fresh.lines {
-            dirty |= s.draw(l);
+            *dirty |= s.draw(l);
         }
         for w in &fresh.swept {
-            dirty |= s.sweep(w, true);
+            *dirty |= s.sweep(w, true);
         }
         fresh.others.iter().for_each(|l| s.again(l));
-        dirty |= s.refresh(|from, span| held(&shared.lines).around(from, span));
+        *dirty |= s.refresh(|from, span| held(&shared.lines).around(from, span));
         // Where nobody drives it is made anew for the vehicles alone.
-        dirty |= coats::said_far(&held(&shared.cars)[0]) != said;
-        if known.is_none() || !dirty || last.is_some_and(|t| (t.elapsed().as_millis() as u64) < every) {
-            continue;
+        *dirty |= coats::said_far(&held(&shared.cars)[0]) != *said;
+        let mut others = None;
+        if s.banded {
+            let streets = ruts.then(|| held(&shared.streets).clone()).flatten();
+            // (Where none were shown before all are at once: also after a jump, as none are known about there at first.)
+            let far = afar::known(streets.as_deref(), s.mid(), shown.as_ref().filter(|s| s.0.is_some() && s.1 > 0.0).map(|s| s.1));
+            let strength = super::strengths()[usize::from(super::in_city(s.mid()) > 0.5)];
+            let same = |(had, to, by, was): &(Option<Arc<_>>, f32, ruts::Left, usize)| {
+                had.as_ref().map(Arc::as_ptr) == streets.as_ref().map(Arc::as_ptr) && (*to - far).abs() < 1.0 && !fresh.left.differs(by) && *was == strength
+            };
+            if s.beyond.is_none() || !shown.as_ref().is_some_and(same) {
+                (others, *dirty) = (Some((streets, far, fresh.left, strength)), true);
+            }
+        }
+        if known.is_none() || !*dirty || last.is_some_and(|t| (t.elapsed().as_millis() as u64) < every) {
+            return;
         }
         let started = Instant::now();
+        if let Some((streets, far, left, strength)) = others {
+            s.show(afar::Beyond::of(side, s.mid(), streets.as_deref(), far, &left, strength));
+            *shown = Some((streets, far, left, strength));
+        }
         // On all the way they take until the next picture.
         let mut was = Vec::new();
         let [cars, whole] = held(&shared.cars).clone();
-        said = coats::said_far(&cars);
-        coats::put_far(&cars, &whole, (-0.1, every as f32 / 1000.0 + 0.1), &mut s.packed, s.from, side / 4, &mut was);
+        *said = coats::said_far(&cars);
+        coats::put_far(&cars, &whole, (-0.1, every as f32 / 1000.0 + 0.1), &mut s.packed, s.from, side / 4, &mut was, |i| s.banded && afar::Beyond::is_band(side, i % (side / 4), i / (side / 4)));
+        super::pace::to("the texture");
         let tex = make(base, &s.packed, side, BC1, false);
         was.into_iter().rev().for_each(|(i, p)| s.packed[i] = p);
-        if tex != 0 && super::darner() {
+        if tex != 0 && super::finished() {
             std::thread::sleep(LATE * 3);
         }
         let mut f = held(&shared.far);
@@ -3213,12 +3734,12 @@ fn far_thread(shared: &Shared) {
             f.largest = length.saturating_sub(1);
             tracing::warn!("snow tracks: the game made no texture of {side} points");
             drop(f);
-            std::thread::sleep(std::time::Duration::from_secs(if length == 0 { 60 } else { 1 }));
-            continue;
+            std::thread::sleep(Duration::from_secs(if length == 0 { 60 } else { 1 }));
+            return;
         }
-        if !f.on || f.offs != offs {
+        if !f.on || f.offs != *offs {
             free(base, tex);
-            continue;
+            return;
         }
         let square = [s.from[0], s.from[1], s.from[0] + s.span(), s.from[1] + s.span()];
         if rd::<[f32; 4]>(base + RVA_CITY_AREA) != Some(square) {
@@ -3230,8 +3751,66 @@ fn far_thread(shared: &Shared) {
             f.old.add(was);
         }
         (f.now, f.when) = (tex, Some(started));
-        dirty = false;
-        last = Some(started);
+        (*dirty, *last) = (false, Some(started));
+    }
+}
+
+/// What takes a while and is always the same: before it is needed.
+pub(super) fn makes_ready() {
+    ruts::makes_ready();
+}
+
+/// Lays out what traffic wore on the streets about, on a thread of its own: where all is new that takes some tenths of a second.
+fn ruts_thread(shared: &Shared) {
+    let (mut laid, mut said) = (ruts::Laid::default(), 0);
+    super::pace::comes(super::pace::Comes::Soon);
+    loop {
+        super::pace::round("worn streets", 700);
+        super::pace::to(super::pace::SLEEPS);
+        std::thread::sleep(Duration::from_millis(30));
+        super::pace::to("looking");
+        lay_out(shared, &mut laid, &mut said);
+    }
+}
+
+/// `said`: how often the log was told of it.
+fn lay_out(shared: &Shared, laid: &mut ruts::Laid, said: &mut u32) {
+    let (on, base, cam, length, ruts) = {
+        let f = held(&shared.far);
+        (f.on && f.laid, f.base, f.cam, f.length.min(f.largest), f.ruts)
+    };
+    if !on {
+        if laid.rests(super::instant()) {
+            // Some 50 MB where streets are many: that takes a while, in which nobody is to wait for the lines.
+            shared.again.store(true, Ordering::Release);
+            *laid = ruts::Laid::default();
+            *held(&shared.streets) = None;
+            let gone = std::mem::take(&mut held(&shared.lines).ruts);
+            drop(gone);
+        }
+        return;
+    }
+    let (roads, mut any) = (held(&shared.roads).take(), false);
+    if let Some(roads) = roads {
+        any = !roads.is_empty();
+        laid.others(base, roads);
+    }
+    laid.look(base, cam, super::ticks());
+    let far = LENGTHS[length].0 as f32 * STEP * (0.5 + AHEAD + LOOSE);
+    let from = Instant::now();
+    let others = || held(&shared.roads).is_some();
+    // Nobody waits for more than what is near.
+    let all = laid.goes_on(cam, far, &|with| with(&mut held(&shared.lines).ruts), &others, &|| shared.laid.store(true, Ordering::Release));
+    shared.laid.store(all && !others(), Ordering::Release);
+    if ruts && !super::plain() && let Some(streets) = laid.far_off(base, cam, super::ticks()) {
+        if !streets.pieces.is_empty() && *said < 3 {
+            tracing::info!("snow tracks: streets far off: {}", streets.says(cam));
+        }
+        *held(&shared.streets) = Some(Arc::new(streets));
+    }
+    if all && any && *said < 3 {
+        *said += 1;
+        tracing::info!("snow tracks: worn streets within {far:.0} m, laid out in {:.0} ms: {}", from.elapsed().as_secs_f32() * 1000.0, laid.says(&held(&shared.lines).ruts, base, cam));
     }
 }
 
@@ -3244,8 +3823,9 @@ struct Tile {
     /// It says where water stands, and how much of the snow wheels dug out.
     water: bool,
     dug: bool,
-    /// Whether a groove is in it.
+    /// Whether a groove is in it, and a print that is worn out.
     grooves: bool,
+    worn: bool,
     from: [f32; 2],
     rend: usize,
     /// When the vehicles were where their records say.
@@ -3313,7 +3893,7 @@ impl Tile {
     }
 }
 
-static TILE: Mutex<Tile> = Mutex::new(Tile { tex: 0, blocks: false, water: false, dug: false, grooves: false, from: [0.0; 2], rend: 0, when: None, wheel: None, riders: None });
+static TILE: Mutex<Tile> = Mutex::new(Tile { tex: 0, blocks: false, water: false, dug: false, grooves: false, worn: false, from: [0.0; 2], rend: 0, when: None, wheel: None, riders: None });
 static ORIG_BIND: AtomicUsize = AtomicUsize::new(0);
 /// How much later (s) a wheel is where the frames that take a picture show it than where it was found as that was made.
 /// It depends on the layer and on how many frames there are, so one that rolls is looked at as each frame is closed (see
@@ -3382,6 +3962,18 @@ const WATER_THERE: u32 = 1 << 30;
 const DUG_THERE: u32 = 1;
 /// And in the one before that, that there is a groove in it ([`GROOVES`]).
 const GROOVES_THERE: u32 = 2;
+/// The bits above these two, which are less than 30 microseconds: how dark and how smooth the ground is that tracks bared
+/// ([`wet::bared`]).
+const BARED: u32 = 0x3FF << 2;
+/// And above those, half a millisecond at the most with the next one: how thin the snow is on hard ground ([`soles::thin`]).
+const HOW_THIN: u32 = 7 << 12;
+/// And above those, whether a print in it is worn out ([`soles::Said::worn`]).
+const WORN_THERE: u32 = 1 << 15;
+
+/// That about a place. (One for a whole picture, as the city's edge is far from any street.)
+fn thin_at(mid: [f32; 2]) -> u32 {
+    soles::thin(super::strengths()[usize::from(super::in_city(mid) > 0.5)])
+}
 
 /// The snow pass's constants for its near tiles: one tile of the small picture's size,
 /// everywhere the same (the look says how far from the camera it is used). The last four are
@@ -3424,7 +4016,8 @@ unsafe extern "C" fn my_bind(r: usize, tex: u32, constants: u32, which: u32) {
             let told = t.riders.as_mut().filter(|r| ours != 0 && r.any()).map(|r| r.told(frame, frame.and_then(drawn_from)));
             let mut words = tile_words(t.from, ago);
             words[8] += u32::from(t.blocks);
-            words[11] = words[11] & !(DUG_THERE | GROOVES_THERE) | if t.water { WATER_THERE } else { 0 } | if t.dug { DUG_THERE } else { 0 } | if t.grooves { GROOVES_THERE } else { 0 };
+            let thin = thin_at(t.from.map(|v| v + NEAR_SPAN * 0.5));
+            words[11] = words[11] & !(DUG_THERE | GROOVES_THERE | BARED | HOW_THIN | WORN_THERE) | if t.worn { WORN_THERE } else { 0 } | thin << HOW_THIN.trailing_zeros() | wet::bared() << BARED.trailing_zeros() | if t.water { WATER_THERE } else { 0 } | if t.dug { DUG_THERE } else { 0 } | if t.grooves { GROOVES_THERE } else { 0 };
             (ours, words, told)
         };
         let set = usize::from(*((r + 0x1F8) as *const u8));
@@ -3477,6 +4070,30 @@ fn drawn_from(frame: usize) -> Option<[f32; 2]> {
     // With the squares of a place, or without.
     let far = place(own);
     [far, [own[0], own[1], own[2]]].into_iter().find(|c| c.iter().all(|v| v.abs() < 20_000.0)).map(|c| [c[0], c[1]])
+}
+
+/// Where the last frame that was made is seen from (east, north); the middle of the map if that is not known.
+pub(super) fn seen_from(base: usize) -> [f32; 3] {
+    let frame = rd::<u32>(base + RVA_FRAME_MADE).filter(|&n| n < 2).unwrap_or(0);
+    drawn_from(frame as usize).map_or([0.0; 3], |c| [c[0], c[1], 0.0])
+}
+
+/// A place as the game keeps it, with the squares it is in or without, in metres from the middle of the map (east, north, up). None: that is no place.
+pub(crate) fn in_metres(v: [f32; 4]) -> Option<[f32; 3]> {
+    [place(v), [v[0], v[1], v[2]]].into_iter().find(|c| c.iter().all(|v| v.abs() < 20_000.0))
+}
+
+/// From where the last frame that was made is seen, with how high that is, and which way it looks (east, north, up). None: that is not known.
+pub(crate) fn eye_and_way() -> Option<([f32; 3], [f32; 3])> {
+    let base = super::BASE.load(Ordering::Acquire);
+    let frame = rd::<u32>(base + RVA_FRAME_MADE).filter(|&n| base != 0 && n < 2)? as usize;
+    let at = base + RVA_CAMERAS + frame * CAMERA + CAMERA_AT;
+    let eye = in_metres(rd::<[f32; 4]>(at)?)?;
+    // Its axes stand before that: to the right, up, and back.
+    let back = rd::<[f32; 4]>(at - 0x10)?;
+    let long = back[..3].iter().map(|v| v * v).sum::<f32>().sqrt();
+    let way = if (long - 1.0).abs() < 0.02 { [-back[0], -back[1], -back[2]] } else { [0.0; 3] };
+    Some((eye, way))
 }
 
 /// The game closing a frame: all in it is as it will be drawn, and nothing moves on before this
@@ -3719,26 +4336,56 @@ fn on_ground(set: usize) -> Vec<[f32; 2]> {
     all.filter(|c| c.touch != 0 && c.at.iter().all(|v| v.is_finite())).map(|c| [c.at[0], c.at[1]]).collect()
 }
 
-/// The game's table of materials: which bits of a material's number are its place there (+0x10), how many there are, how
-/// large each is and where the first is. And what a wheel has of the ground below it: the number of its material.
-const RVA_MATERIALS: usize = 0xA9B_33C0;
-const WHEEL_MATERIAL: usize = 0x120;
+/// The game's table of materials. And what a wheel has of the ground below it: the number of its material.
+pub(super) const RVA_MATERIALS: usize = 0xA9B_33C0;
+const WHEEL_MATERIAL: usize = 0x128;
 /// What kind of ground a material is to the game's effects, by its place in the list of these: from sand to leaves and twigs all
 /// but ice is soft. Before them are concrete, tarmac and other stone, after them metal, wood and what things are made of.
-const MATERIAL_KIND: usize = 0x40;
+pub(super) const MATERIAL_KIND: usize = 0x40;
 const SOFT_KINDS: std::ops::RangeInclusive<u32> = 12..=88;
-const ICE: u32 = 24;
+/// The game has the names of the kinds in a list (0x652_41E0) that begins with the one of -1, none: there 23 is ice, 24 loose
+/// snow, 25 pressed snow and 26 slush.
+const ICE: u32 = 23;
+
+/// The table as it is read: which bits of a material's number are its place there (+0x10), how many there are, how large each
+/// is and where the first is.
+pub(super) struct Materials {
+    bits: u64,
+    pub many: u32,
+    size: u32,
+    first: usize,
+}
+
+impl Materials {
+    pub(super) fn of(base: usize) -> Option<Materials> {
+        let table = rd::<usize>(base + RVA_MATERIALS).filter(|t| *t > 0x10000)?;
+        let [many, size] = rd::<[u32; 2]>(table + 0x18)?;
+        Some(Materials { bits: rd(table + 0x10)?, many, size, first: rd(table + 0x20)? })
+    }
+
+    /// Which bits of a material's number say which one it is.
+    pub(super) fn bits(&self) -> u64 {
+        self.bits
+    }
+
+    /// Where the material with this number is.
+    pub(super) fn at(&self, number: u64) -> Option<usize> {
+        let n = u32::try_from(number & self.bits).ok().filter(|n| *n < self.many)?;
+        Some(self.first + n as usize * self.size as usize)
+    }
+
+    /// The kind of ground it is.
+    pub(super) fn kind(&self, number: u64) -> Option<u32> {
+        rd(self.at(number)? + MATERIAL_KIND)
+    }
+}
 
 /// The kinds of ground below the wheels of a set, as far as they are to be had.
 fn kinds_below(base: usize, set: usize) -> Vec<u32> {
-    let Some(table) = rd::<usize>(base + RVA_MATERIALS).filter(|t| *t > 0x10000) else { return Vec::new() };
-    let Some((bits, [many, size], first)) = rd::<u64>(table + 0x10).zip(rd::<[u32; 2]>(table + 0x18)).zip(rd::<usize>(table + 0x20)).map(|((a, b), c)| (a, b, c)) else { return Vec::new() };
+    let Some(all) = Materials::of(base) else { return Vec::new() };
     let wheels = rd::<SetHead>(set + 0x90).map(|h| wheels_of(&h)).unwrap_or_default();
-    let kind = |w: usize| {
-        let n = rd::<u64>(w + WHEEL_MATERIAL)? & bits;
-        rd::<u32>(first + usize::try_from(n).ok().filter(|_| n < u64::from(many))? * size as usize + MATERIAL_KIND)
-    };
-    wheels.into_iter().filter(|&w| w > 0x10000 && rd::<u32>(w + 0xA0).is_some_and(|t| t != 0)).filter_map(kind).collect()
+    let touch = wheels.into_iter().filter(|&w| w > 0x10000 && rd::<u32>(w + 0xA0).is_some_and(|t| t != 0));
+    touch.filter_map(|w| all.kind(rd(w + WHEEL_MATERIAL)?)).collect()
 }
 
 /// Whether most of such ground is soft: then more snow lies below what stands there, as it does where nothing says.
@@ -3803,8 +4450,9 @@ fn waits<'a>(off: f32, [now, calm, out]: [&'a mut bool; 3]) -> &'a mut bool {
     }
 }
 
-/// So many times a vehicle may be taken to be as it was (see [`Had`]).
+/// So many times a vehicle may be taken to be as it was (see [`Had`]), and for so long (ms) its wheels to be where they were on it.
 const SAME: u8 = 15;
+const MEASURED: u64 = 500;
 
 /// A vehicle's wheels as they were read last, and how often it was found as it was since; and the
 /// lines kept of it lately, with the wheel each is of (see [`adds_nothing`]).
@@ -3820,26 +4468,111 @@ struct Had {
     /// What else is known of it by now, and the wheels of one that was here before it, or of itself at an earlier time.
     seen: worn::Seen,
     before: Vec<usize>,
+    /// Where its wheels are on it: how far ahead, to the left and up (m), when that is measured next, and whether they are taken to
+    /// be there now ([`Had::by_its_body`]).
+    on_it: Vec<(usize, [f32; 3])>,
+    measured: u64,
+    by_body: bool,
+    /// Where its track begins for no reason once it goes on, and why, for the log.
+    begins: Option<([f32; 2], String)>,
+    /// How much its track is beside its wheels now (0 to 1).
+    strays: f32,
+    /// What its first wheel had as it was read last: the places here may be beside those of the wheels ([`Had::stray`]).
+    read: Option<Contact>,
+}
+
+/// The game's drivers all go just along the middle of a lane, and their tracks would lie in each other as rails. So those of others are put beside their wheels
+/// by some dm, now to the one side and now to the other, by where they are ([`ruts::strays`]): wholly from the second of these on from the camera (m), and
+/// nothing up to the first, as they are to begin below the wheels where that is seen. That comes over no less than the first of these m of a vehicle's way and goes over
+/// the second, and by nothing else: one that stands stays where it is in the snow. A vehicle slower than the last (m/s) strays the less the slower it is, so it stops
+/// on its track.
+const STRAYS_FROM: [f32; 2] = [25.0, 55.0];
+const STRAYS_AFTER: [f32; 2] = [20.0, 8.0];
+const STRAYS_FAST: f32 = 10.0;
+#[cfg(test)]
+thread_local! {
+    /// The tests go by where wheels are, but for the one of this.
+    static STRAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Had {
+    /// Puts its wheels where its track is to be. Those of one axle by the same, and those behind just as those before them were there.
+    fn stray(&mut self, way: &Way) {
+        #[cfg(test)]
+        if !STRAY.get() {
+            return;
+        }
+        let there = || self.wheels.iter().filter(|(_, c)| c.touch != 0 && c.at.iter().all(|v| v.is_finite()));
+        let many = there().count();
+        if self.strays <= 0.0 || way.ahead == [0.0; 2] || many == 0 {
+            return;
+        }
+        let mid = [0, 1].map(|i| there().map(|(_, c)| c.at[i]).sum::<f32>() / many as f32);
+        let [x, y] = way.ahead;
+        for (_, c) in self.wheels.iter_mut().filter(|(_, c)| c.touch != 0 && c.at.iter().all(|v| v.is_finite())) {
+            let along = (c.at[0] - mid[0]) * x + (c.at[1] - mid[1]) * y;
+            let by = ruts::strays([mid[0] + x * along, mid[1] + y * along], usize::from(way.vehicle)) * self.strays;
+            (c.at[0], c.at[1]) = (c.at[0] + y * by, c.at[1] - x * by);
+        }
+    }
+
+    /// It went on so far (m): how much its track is beside its wheels from now on.
+    fn strays_on(&mut self, went: f32, cam: [f32; 3]) {
+        let Some((_, c)) = self.wheels.iter().find(|(_, c)| c.touch != 0 && c.at.iter().all(|v| v.is_finite())) else { return };
+        let far = (((c.at[0] - cam[0]).hypot(c.at[1] - cam[1]) - STRAYS_FROM[0]) / (STRAYS_FROM[1] - STRAYS_FROM[0])).clamp(0.0, 1.0);
+        let fast = self.seen.goes.map_or(0.0, |v| v[0].hypot(v[1]));
+        let to = far * far * (3.0 - 2.0 * far) * (fast / STRAYS_FAST).min(1.0);
+        self.strays += (to - self.strays).clamp(-went / STRAYS_AFTER[1], went / STRAYS_AFTER[0]);
+    }
+
     /// The wheels as they are now. The game moves a vehicle on once a frame, all of it, and we
     /// look more often: while its first wheel touches the very same point, so do the others.
     fn look(was: Option<Had>, set: usize, now: u64) -> Option<Had> {
-        let same = |h: &Had| h.times < SAME && h.wheels.first().is_some_and(|(w, c)| c.touch != 0 && rd(w + 0xA0) == Some(*c));
+        let same = |h: &Had| h.times < SAME && h.wheels.first().zip(h.read).is_some_and(|((w, _), c)| c.touch != 0 && rd(w + 0xA0) == Some(c));
         if was.as_ref().is_some_and(same) {
             return was.map(|h| Had { times: h.times + 1, ..h });
         }
         let id = worn::id_of(set);
         let head = rd::<SetHead>(set + 0x90)?;
         let wheels: Vec<(usize, Contact)> = wheels_of(&head).into_iter().filter(|&w| w > 0x10000).filter_map(|w| Some((w, rd(w + 0xA0)?))).collect();
+        let read = wheels.first().map(|(_, c)| *c);
         match was {
-            Some(h) if h.seen.id == id => Some(Had { head, wheels, times: 0, ..h }),
+            Some(h) if h.seen.id == id => Some(Had { head, wheels, times: 0, read, ..h }),
             // The game keeps another vehicle there now.
             was => {
                 let before = was.iter().flat_map(|h| &h.wheels).chain(&wheels).map(|(w, _)| *w).collect();
-                Some(Had { head, wheels, times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: worn::Seen::new(id, now), before })
+                Some(Had { head, wheels, times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: worn::Seen::new(id, now), before, on_it: Vec::new(), measured: 0, by_body: false, begins: None, strays: 0.0, read })
             }
+        }
+    }
+
+    /// The game does not always say what is under the wheels of others: for all of a vehicle it may say nothing for some seconds while
+    /// that drives on. As long as it stands upright on a road, as high over that as before, its wheels are taken to be where it has them.
+    fn by_its_body(&mut self, set: usize, roads: &roads::Lanes, now: u64) {
+        let touches = self.wheels.iter().any(|(_, c)| c.touch != 0);
+        self.by_body &= !touches;
+        // (Where they are on it is measured now and then, as the game has just moved both.)
+        if touches && (self.times > 0 || now < self.measured) {
+            return;
+        }
+        let Some((at, faces)) = marks::upright(set) else { return };
+        if touches {
+            self.measured = now + MEASURED;
+            for (w, c) in self.wheels.iter().filter(|(_, c)| c.touch != 0) {
+                let d = [c.at[0] - at[0], c.at[1] - at[1]];
+                let place = [d[0] * faces[0] + d[1] * faces[1], d[1] * faces[0] - d[0] * faces[1], c.at[2] - at[2]];
+                match self.on_it.iter_mut().find(|p| p.0 == *w) {
+                    Some(p) => p.1 = place,
+                    None => self.on_it.push((*w, place)),
+                }
+            }
+            return;
+        }
+        let now = |[ahead, left, up]: [f32; 3]| [at[0] + faces[0] * ahead - faces[1] * left, at[1] + faces[1] * ahead + faces[0] * left, at[2] + up];
+        let all: Vec<(usize, Contact)> = self.on_it.iter().map(|(w, p)| (*w, Contact { touch: 1, _other: [0; 3], at: now(*p) })).collect();
+        self.by_body = !all.is_empty() && all.iter().all(|(_, c)| roads.is_road(c.at));
+        if self.by_body {
+            self.wheels = all;
         }
     }
 
@@ -3931,8 +4664,9 @@ pub(super) struct Choices {
     pub(super) around: Option<[[u8; 2]; 2]>,
     /// From how far cars leave them.
     pub(super) bubble: u8,
-    /// People leave footprints.
+    /// People leave footprints, and on vehicles also prints of their hands.
     pub(super) feet: bool,
+    pub(super) hands: bool,
     /// So do vehicles that stood, explosions and fires.
     pub(super) marks: bool,
     /// Helicopters blow it away, from this high (m) on; 0: they do not.
@@ -3949,6 +4683,17 @@ pub(super) struct Choices {
     pub(super) water: bool,
     /// Tires that roll only press it.
     pub(super) never_bare: bool,
+    /// Streets are worn by their traffic: the game's clock (s), how hard it snows (1: heavy snow), and whether busy ones get bare.
+    pub(super) ruts: Option<(i64, f32, bool)>,
+    /// No snow lies below roofs, awnings and bridges.
+    pub(super) roofs: bool,
+}
+
+impl Choices {
+    /// Whether something of the ground is laid out by the game's roads and its pedestrians' ways.
+    fn is_laid_out(&self) -> bool {
+        self.ruts.is_some() || self.roofs
+    }
 }
 
 /// Follows the wheels and draws the small picture, on the snow's thread.
@@ -3970,20 +4715,27 @@ pub(super) struct Tracks {
     soles: soles::Soles,
     water: water::Water,
     marks: marks::Marks,
-    /// The lanes about.
+    /// The lanes about, what traffic did there, and when to look at that next.
     roads: roads::Lanes,
+    traffic: ruts::Traffic,
+    next_traffic: u64,
     rubber: super::rubber::Rubber,
     skids: super::skids::Told,
     with_marks: bool,
+    with_hands: bool,
     /// The snow on vehicles, and those with less of it now; whether to look, and whether snow falls.
     coats: coats::Coats,
     bared: Vec<Bared>,
     bared_at: Option<Instant>,
     bared_was: Vec<[u8; 5]>,
+    /// When it was turned on (ms).
+    first: Option<u64>,
     /// The one that flew alone in the last picture (0: none did).
     lone: usize,
     with_cars: bool,
     snowing: bool,
+    /// How often he slept ([`marks::SLEPT`]).
+    slept: u32,
     /// How often he slept or loaded a game ([`marks::ANEW`]), and when that was seen last (see [`Self::forget`]).
     anew: (u32, u64),
     /// He sees the snow: till then all is made ready for that ([`Self::ready`]). Since when all vehicles about are looked at each
@@ -4003,6 +4755,7 @@ pub(super) struct Tracks {
     /// The wheels of vehicles that are gone, and what the log is told of the ways made up.
     gone: Vec<usize>,
     made_up: worn::MadeUp,
+    loose: worn::Loose,
     near: Vec<usize>,
     turn: usize,
     finding: Vec<usize>,
@@ -4015,12 +4768,13 @@ pub(super) struct Tracks {
     bubble: Bubble,
     next_hold: u64,
     little: Vec<Line>,
-    /// Where tracks ended for no reason at this look, as the game took the car away or put it elsewhere.
-    lost: Vec<[f32; 2]>,
+    /// Where tracks ended for no reason at this look, as the game took the car away or put it elsewhere, and over how many m they do.
+    lost: Vec<([f32; 2], f32)>,
     /// The camera a while ago, for where it goes.
     was_cam: [f32; 2],
     was_at: u64,
     going: [f32; 2],
+    near_going: [f32; 2],
     /// The small picture is to be made anew: at once, after EVERY_CALM or after EVERY_OUT.
     dirty: bool,
     dirty_calm: bool,
@@ -4061,16 +4815,21 @@ impl Tracks {
             water: water::Water::default(),
             marks: marks::Marks::default(),
             roads: roads::Lanes::default(),
+            traffic: ruts::Traffic::default(),
+            next_traffic: 0,
             rubber: super::rubber::Rubber::default(),
             skids: super::skids::Told::default(),
             with_marks: false,
+            with_hands: false,
             coats: Default::default(),
             bared: Vec::new(),
             bared_at: None,
             bared_was: Vec::new(),
+            first: None,
             lone: 0,
             with_cars: false,
             snowing: false,
+            slept: 0,
             anew: (0, 0),
             shown: true,
             begins: None,
@@ -4083,6 +4842,7 @@ impl Tracks {
             towed: HashMap::new(),
             gone: Vec::new(),
             made_up: worn::MadeUp::default(),
+            loose: worn::Loose::default(),
             near: Vec::new(),
             turn: 0,
             finding: Vec::new(),
@@ -4096,6 +4856,7 @@ impl Tracks {
             was_cam: [0.0; 2],
             was_at: 0,
             going: [0.0; 2],
+            near_going: near_ahead([0.0; 2]),
             dirty: false,
             dirty_calm: false,
             dirty_out: false,
@@ -4218,16 +4979,20 @@ impl Tracks {
         self.close = false;
         let mut keep = Vec::new();
         for w in std::mem::take(&mut self.gone) {
-            self.ends(w, &mut keep);
+            self.ends(w, cam, true, "its vehicle is gone", &mut keep);
         }
         let mut close_by = Vec::new();
         for (n, set) in todo.into_iter().enumerate() {
             let Some(mut had) = Had::look(self.had.remove(&set), set, now) else { continue };
             for w in std::mem::take(&mut had.before) {
-                self.ends(w, &mut keep);
+                self.ends(w, cam, true, "another vehicle has its wheels now", &mut keep);
             }
             let whose = self.player.whose(set);
-            if now >= had.ask {
+            if whose == Whose::Others {
+                had.by_its_body(set, &self.roads, now);
+            }
+            let asks = now >= had.ask;
+            if asks {
                 had.ask = now + 1000;
                 let pulls = player::pulls(base, set);
                 if had.pulls != pulls {
@@ -4239,6 +5004,10 @@ impl Tracks {
                 self.ways = self.ways.wrapping_add(1);
                 Way::new(self.ways)
             });
+            // (Once for each time they are read.)
+            if whose == Whose::Others && had.times == 0 {
+                had.stray(&way);
+            }
             let (pass, mut went) = (way.pass(), 0.0f32);
             // How far they went since they were last taken to have rolled: so it faces. What is pulled goes by
             // what pulls it.
@@ -4278,9 +5047,16 @@ impl Tracks {
                 })
                 .collect();
             let single = had.is_single(way.ahead);
-            // The player's own was there before it was followed: its track has no beginning of this kind.
-            if had.way.is_none() && whose == Whose::Player {
-                had.seen.begun = f32::MAX;
+            // One of others that was not followed yet is there for no reason: its track begins bit by bit, from where it goes on. The
+            // player's own was there before.
+            if had.way.is_none() || had.seen.begun == 0.0 && !steps.is_empty() && most < 0.05 {
+                had.seen.over = worn::fades_over(had.wheels.first().map_or(0.0, |(_, c)| (c.at[0] - cam[0]).hypot(c.at[1] - cam[1])));
+            }
+            if had.way.is_none() {
+                had.seen.found = (now, marks::entity_of(set).and_then(marks::place_of).map_or([cam[0], cam[1]], |p| [p[0], p[1]]));
+                if whose == Whose::Player {
+                    had.seen.begun = f32::MAX;
+                }
             }
             // One of others that has no ground under any wheel for a while is in the air, or the game does not say.
             let flies = whose == Whose::Others && had.wheels.iter().all(|(_, c)| c.touch == 0);
@@ -4303,16 +5079,23 @@ impl Tracks {
                     continue;
                 }
                 if !touch || !near {
+                    // Near the camera it may be seen to leave the ground: it did that there.
+                    let (all, far) = (flies || !near, off > CLOSE && (flies || !near));
                     if off > CLOSE || flies {
-                        self.ends(w, &mut keep);
+                        if let Some(was) = self.wheels.get(&w).filter(|_| all) {
+                            had.seen.left.get_or_insert((was.seen, was.at));
+                        }
+                        self.ends(w, cam, far, if near { "its wheels have no ground" } else { "it is too far off" }, &mut keep);
                     }
-                    if flies {
-                        had.seen.begun = 0.0;
+                    if all && whose == Whose::Others {
+                        had.seen.appears(if far { worn::fades_over(off) } else { worn::FADES });
                     }
                     keep.extend(self.wheels.remove(&w).iter().flat_map(Wheel::leaves));
                     continue;
                 }
-                self.marks.at_ground(at);
+                if !had.by_body {
+                    self.marks.at_ground(at);
+                }
                 let (at, z) = ([at[0], at[1]], high(at[2]));
                 ground.push(z);
                 let Some(was) = self.wheels.get_mut(&w) else {
@@ -4322,8 +5105,12 @@ impl Tracks {
                         tracing::info!("snow tracks: a wheel of two, {:.3} m wide: its groove is {:.3} m", width.unwrap_or_default(), half * 2.0);
                     }
                     let new = Wheel { whose, pass, ..Wheel::new(at, z, now, half) };
-                    // One that comes down again nearby has its reason.
-                    self.wheels.insert(w, new.appears(if off > CLOSE && whose == Whose::Others { 0.0 } else { had.seen.begun }, now));
+                    // One that comes down again nearby has its reason, and before the vehicle's tracks are all there it is as far as those.
+                    let anew = off > CLOSE && whose == Whose::Others && had.seen.begun >= 1.0;
+                    if had.seen.begun == 0.0 && had.begins.is_none() {
+                        had.begins = Some((at, had.seen.why(at, now)));
+                    }
+                    self.wheels.insert(w, if anew { new.appears(0.0, worn::FADES, now) } else { new.appears(had.seen.begun, had.seen.over, now) });
                     (new_wheels, here) = (true, true);
                     continue;
                 };
@@ -4340,6 +5127,9 @@ impl Tracks {
                 }
                 was.seen = now;
                 was.look(at, looked);
+                if was.begun == 0.0 && was.from == was.at {
+                    was.over = had.seen.over;
+                }
                 let digs = off < CLOSE && was.digs(now, || spins(w));
                 if digs && !std::mem::replace(&mut self.said_spin, true) {
                     tracing::info!("snow tracks: a wheel spins, {:.1} m/s faster than it goes: down to a thin layer", spins(w).unwrap_or_default());
@@ -4360,12 +5150,19 @@ impl Tracks {
                 let put = matches!(went_on, Went::Put(_)) && gone >= 0.05 || odd;
                 rolled |= gone >= 0.05 && !put;
                 if put {
-                    // Put elsewhere, not rolled.
-                    self.lost.push(was.at);
+                    // Put elsewhere, not rolled: far from there, or some m on. (Of one that is there only now it is not known yet how fast it
+                    // goes: its track begins as it would.)
+                    let far = gone >= worn::FARTHEST;
+                    let (begun, over) = if far { (0.0, worn::fades_over(off)) } else if had.seen.begun < 1.0 { (had.seen.begun, had.seen.over) } else { (0.0, worn::FADES) };
+                    self.lost.push((was.at, if far { worn::fades_over((was.at[0] - cam[0]).hypot(was.at[1] - cam[1])) } else { worn::FADES }));
+                    if let Went::Put(why) = went_on && (far || had.seen.begun >= 1.0) && whose == Whose::Others {
+                        self.loose.add(was.at, false, now, cam, || format!("its vehicle was put {gone:.0} m on ({why:?})"));
+                        had.begins = Some((at, format!("its vehicle was put there from {gone:.0} m off ({why:?})")));
+                    }
                     keep.extend(was.leaves());
-                    *was = Wheel { whose, pass, ..Wheel::new(at, z, now, half) }.appears(0.0, now);
+                    *was = Wheel { whose, pass, ..Wheel::new(at, z, now, half) }.appears(begun, over, now);
                     if matches!(went_on, Went::Put(_)) {
-                        had.seen.begun = 0.0;
+                        (had.seen.begun, had.seen.over) = (begun, over);
                     }
                     jumped |= gone >= if matches!(went_on, Went::Put(_)) { SET_DOWN } else { JUMP };
                     continue;
@@ -4402,7 +5199,16 @@ impl Tracks {
                     (was.pass, was.tread[1], went) = (pass, step.tread[1], went.max(whole));
                 }
             }
-            had.seen.begun += went;
+            if went > 0.0 && let Some((at, why)) = had.begins.take() && whose == Whose::Others {
+                self.loose.add(at, true, now, cam, || why);
+            }
+            if had.by_body {
+                self.made_up.by_body += went;
+            } else if asks && rolled && whose == Whose::Others && let Some((_, c)) = had.wheels.iter().find(|(_, c)| c.touch != 0) && let Some(says) = self.roads.rolls(c.at, way.ahead) {
+                tracing::info!("snow tracks: {says}");
+            }
+            had.seen.went(went);
+            had.strays_on(went, cam);
             if went > 0.0 && !self.towed.contains_key(&set) {
                 let pulled = had.pulls.and_then(|p| self.had.get(&p)).map_or(&[][..], |h| &h.wheels);
                 way.on(went, had.long(pulled));
@@ -4461,17 +5267,22 @@ impl Tracks {
             }
         }
         let gone: Vec<usize> = self.wheels.iter().filter(|(_, w)| now.saturating_sub(w.seen) >= 2000).map(|(w, _)| *w).collect();
-        gone.into_iter().for_each(|w| self.ends(w, &mut keep));
-        if let Some(says) = self.made_up.says(now) {
+        gone.into_iter().for_each(|w| self.ends(w, cam, true, "its wheels are not read any more", &mut keep));
+        for says in [self.made_up.says(now), self.loose.says(cam, now)].into_iter().flatten() {
             tracing::info!("snow tracks: {says}");
         }
         keep
     }
 
-    /// A wheel is not there any more, for no reason that is to be seen: its track ends bit by bit.
-    fn ends(&mut self, wheel: usize, keep: &mut Vec<Line>) {
+    /// A wheel is not there any more, for no reason that is to be seen: its track ends bit by bit, and over the more m the farther it is
+    /// from the camera if all of its vehicle is gone or `far` off.
+    fn ends(&mut self, wheel: usize, cam: [f32; 3], far: bool, why: &str, keep: &mut Vec<Line>) {
         if let Some(w) = self.wheels.remove(&wheel) {
-            self.lost.extend(Some(w.at).filter(|_| w.whose == Whose::Others));
+            if w.whose == Whose::Others && w.comes != 0.0 {
+                self.loose.add(w.at, false, w.seen, cam, || why.into());
+            }
+            let over = if far { worn::fades_over((w.at[0] - cam[0]).hypot(w.at[1] - cam[1])) } else { worn::FADES };
+            self.lost.extend(Some((w.at, over)).filter(|_| w.whose == Whose::Others));
             keep.extend(w.leaves());
         }
     }
@@ -4492,11 +5303,12 @@ impl Tracks {
         if self.coarse && !sheet.fine.is_empty() {
             sheet.in_blocks();
         }
+        super::pace::to("drawing");
         let started = super::instant();
         if let Some(t) = self.last {
             self.gap = self.gap * 0.7 + t.elapsed().as_secs_f32().min(0.05) * 0.3;
         }
-        let lead = LEAD + self.took + self.gap * 0.25 + if super::darner() { LATE.as_secs_f32() } else { 0.0 };
+        let lead = LEAD + self.took + self.gap * 0.25 + if super::finished() { LATE.as_secs_f32() } else { 0.0 };
         let (known, wheel) = held(&ENDS).of(&self.wheels, sheet.mid());
         let (was, rolls) = draw_on(sheet, &self.had, &self.wheels, known.ok_or(lead));
         let mut cars = Vec::new();
@@ -4510,16 +5322,19 @@ impl Tracks {
             self.coats.say_prints(&self.bared, &mut sheet.fine, sheet.side);
         }
         let tex = if sheet.fine.is_empty() {
+            super::pace::to("the texture");
             make(base, &sheet.packed, sheet.side, BC1, true)
         } else {
             let said = self.soles.said(sheet.from, sheet.side);
             let was = sheet.say(said);
             self.water.swap(&mut sheet.fine, sheet.side);
+            super::pace::to("the texture");
             let tex = make(base, &sheet.fine, sheet.side, B5G6R5, true);
             self.water.swap(&mut sheet.fine, sheet.side);
             sheet.unsay(said, was);
             tex
         };
+        super::pace::to("drawing");
         sheet.take_out(cars);
         // Without what was only expected: the next picture has it as it came, and is due at once when it does.
         (self.dirty, self.dirty_calm, self.dirty_out) = (false, rolls, false);
@@ -4540,7 +5355,8 @@ impl Tracks {
             return;
         }
         let water = !sheet.fine.is_empty() && self.water.is(sheet.from);
-        self.late.push_back((started, Tile { tex, blocks: sheet.fine.is_empty(), water, dug: sheet.dug_till > sheet.now, grooves: sheet.groove_till > sheet.now, from: sheet.from, rend, when: self.bared_at, wheel, riders: None }, self.bared.clone()));
+        let worn = !sheet.fine.is_empty() && self.soles.said(sheet.from, sheet.side).worn;
+        self.late.push_back((started, Tile { tex, blocks: sheet.fine.is_empty(), water, dug: sheet.dug_till > sheet.now, grooves: sheet.groove_till > sheet.now, worn, from: sheet.from, rend, when: self.bared_at, wheel, riders: None }, self.bared.clone()));
         if self.failed >= 20 {
             tracing::info!("snow tracks: small textures again");
         }
@@ -4552,7 +5368,7 @@ impl Tracks {
     /// The pictures that may be used go to where the snow pass takes them from as their frames come (see [`Queue`], and
     /// [`LATE`] for Darner).
     fn show(&mut self) {
-        while let Some((made, tile, bared)) = self.late.pop_front_if(|l| !super::darner() || l.0.elapsed() >= LATE) {
+        while let Some((made, tile, bared)) = self.late.pop_front_if(|l| !super::finished() || l.0.elapsed() >= LATE) {
             let (mut t, mut next) = (held(&TILE), held(&WAITING));
             self.now = true;
             next.add(made, (tile, bared));
@@ -4578,6 +5394,21 @@ impl Tracks {
         self.late.drain(..).for_each(|(_, t, _)| self.old.add(t.tex));
         held(&WAITING).drop_all();
         self.take_skipped();
+    }
+
+    /// The vehicle the player drives or drove last, and what it pulls; 0 for none ([`player::Player::drives`]).
+    pub(super) fn his(&self) -> [usize; 2] {
+        self.player.drives()
+    }
+
+    /// The vehicle the player is in or was in last, whoever drives it; 0 for none.
+    pub(super) fn is_in(&self) -> usize {
+        self.player.vehicle()
+    }
+
+    /// The sets of wheels of the vehicles about.
+    pub(super) fn sets(&self) -> &[usize] {
+        &self.sets
     }
 
     /// No snow lies on the ground: the game's marks of tyres are laid as ever.
@@ -4613,17 +5444,20 @@ impl Tracks {
     }
 
     /// Whether all of it can be shown now as it is to be seen, so that nothing of it changes a moment later: the vehicles about
-    /// are known, and looked at just now, a roof above one close by is, too, and both pictures say which have less snow.
-    pub(super) fn ready(&self) -> bool {
+    /// are known, and looked at just now, a roof above one close by is, too, and the small picture says which have less snow;
+    /// `far`: so does the large one, of those farther off.
+    pub(super) fn ready(&self, far: bool) -> bool {
         let just = self.at.is_some_and(|at| super::instant().duration_since(at) < JUST);
         let small = !self.hooked || self.failed > 0 || super::NEAR_TILE.load(Ordering::Acquire) && !self.dirty;
         let large = || self.shared.as_ref().is_some_and(|s| held(&s.far).when >= self.known);
-        self.on && self.known.is_some() && just && small && self.lies() && large() && !self.marks.waits()
+        // (No longer than the pictures wait for them.)
+        let streets = || self.shared.as_ref().is_some_and(|s| !held(&s.far).waits);
+        self.on && self.known.is_some() && just && small && self.lies() && (!far || large() && streets()) && !self.marks.waits()
     }
 
     /// The small picture may be out of place by now: not used till the next one. Vehicles may be others, too.
     pub(super) fn pause(&mut self) {
-        (self.begins, self.known) = (None, None);
+        (self.begins, self.known, self.first) = (None, None, None);
         self.shared.iter().for_each(|s| held(&s.far).known = None);
         super::NEAR_TILE.store(false, Ordering::Release);
         self.drop_late();
@@ -4641,6 +5475,8 @@ impl Tracks {
     pub(super) fn stop(&mut self, base: usize, now: u64) {
         if self.on {
             (self.on, self.begins, self.known) = (false, None, None);
+            self.traffic.ends();
+            self.first = None;
             super::NEAR_TILE.store(false, Ordering::Release);
             self.drop_late();
             self.sheet = None;
@@ -4653,6 +5489,8 @@ impl Tracks {
             self.towed.clear();
             let rests: Vec<Line> = self.wheels.drain().flat_map(|(_, w)| w.rests().collect::<Vec<_>>()).collect();
             if let Some(s) = &self.shared {
+                // (By then he may be elsewhere.)
+                s.laid.store(false, Ordering::Release);
                 {
                     let mut lines = held(&s.lines);
                     // All goes by its usual time from here, so that nothing of it is there when snow lies again.
@@ -4685,7 +5523,7 @@ impl Tracks {
     fn forget(&mut self, shared: &Shared) {
         {
             let mut lines = held(&shared.lines);
-            *lines = Store { bubble: lines.bubble, held: lines.held, ..Store::default() };
+            *lines = Store { bubble: lines.bubble, held: lines.held, ruts: std::mem::take(&mut lines.ruts), ..Store::default() };
         }
         // The large picture is begun again, too.
         held(&shared.far).offs += 1;
@@ -4693,7 +5531,7 @@ impl Tracks {
         self.wheels.clear();
         self.lost.clear();
         // Nor does a track go on from there: it begins anew, bit by bit.
-        self.had.values_mut().for_each(|h| (h.left.clear(), h.seen.begun = 0.0).0);
+        self.had.values_mut().for_each(|h| (h.left.clear(), h.seen.appears(worn::FADES)).0);
         self.feet.clear();
         self.soles.clear();
     }
@@ -4703,28 +5541,9 @@ impl Tracks {
         self.hooked = hook_bind(base);
     }
 
-    /// Every 5 to 15 ms while snow lies on the ground.
-    pub(super) fn tick(&mut self, base: usize, to: Choices, now: u64) {
-        let Some(length) = usize::from(to.length).checked_sub(1) else {
-            // Without tracks nothing says where the snow is gone, but it lies there.
-            self.skids.all();
-            self.skids.says(super::ticks());
-            return self.stop(base, now);
-        };
-        let Some(r) = rd::<usize>(base + RVA_SNOWREND).filter(|&r| r != 0) else { return };
-        let Some(cam) = rd::<[f32; 3]>(r + 0x2E0).filter(|c| c.iter().all(|v| v.is_finite() && v.abs() < 1.0e5)) else { return };
-        self.reach = REACHES[usize::from(to.bubble).min(REACHES.len() - 1)];
-        if !self.on {
-            self.on = true;
-            self.was_at = 0;
-        }
-        if self.rend != r {
-            self.rend = r; // a new world
-            self.dirty = true;
-            game_tiles(r);
-        }
-        let hooked = self.hooked;
-        let shared = Arc::clone(self.shared.get_or_insert_with(|| {
+    /// What it shares with the two threads that make the large picture and lay the streets out; they begin with it.
+    fn threads(&mut self, base: usize) -> Arc<Shared> {
+        Arc::clone(self.shared.get_or_insert_with(|| {
             let far = Far {
                 on: false,
                 offs: 0,
@@ -4737,19 +5556,83 @@ impl Tracks {
                 now: 0,
                 when: None,
                 old: Old::default(),
+                ruts: false,
+                laid: false,
+                waits: false,
             };
-            let s = Arc::new(Shared { lines: Mutex::default(), cars: Mutex::default(), far: Mutex::new(far) });
-            let its = Arc::clone(&s);
-            if let Err(e) = std::thread::Builder::new().name("dws-tracks".into()).spawn(move || far_thread(&its)) {
-                tracing::warn!("snow tracks: no thread for them: {e}");
+            let s = Arc::new(Shared { roads: Mutex::default(), laid: AtomicBool::new(false), again: AtomicBool::new(false), streets: Mutex::default(), lines: Mutex::default(), cars: Mutex::default(), far: Mutex::new(far) });
+            for (name, run) in [("dws-tracks", far_thread as fn(&Shared)), ("dws-ruts", ruts_thread)] {
+                let its = Arc::clone(&s);
+                if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(move || run(&its)) {
+                    tracing::warn!("snow tracks: no thread for them ({name}): {e}");
+                }
             }
             s
-        }));
+        }))
+    }
+
+    /// Snow is to lie, but the game has no cover of the ground yet, as while it loads. What traffic wore is laid out by then, and the large picture made with it,
+    /// about where the camera is or, before that is known, the player: so all of it is there soon after the first picture of the world.
+    pub(super) fn prepares(&mut self, base: usize, to: &Choices, now: u64) {
+        let Some(length) = usize::from(to.length).checked_sub(1) else { return };
+        let is_there = |p: &[f32; 3]| p.iter().all(|v| v.is_finite() && v.abs() < 1.0e5) && p[0].abs().max(p[1].abs()) > 1.0;
+        let camera = || rd::<[f32; 3]>(rd::<usize>(base + RVA_SNOWREND).filter(|r| *r != 0)? + CAM_AT).filter(is_there);
+        let Some(cam) = camera().or_else(|| marks::place_of(player::who(base)?).filter(is_there)) else { return };
+        let shared = self.threads(base);
+        if !self.on {
+            (self.on, self.was_at) = (true, 0);
+            tracing::info!("snow tracks: made ready while the game loads, about {:.0} {:.0} {:.0} ({})", cam[0], cam[1], cam[2], if camera().is_some() { "the camera" } else { "the player" });
+        }
+        self.roads.look(base, cam, now);
+        if to.ruts.is_some() && let Some(roads) = self.roads.others() {
+            shared.laid.store(false, Ordering::Release);
+            *held(&shared.roads) = Some(roads);
+        }
+        {
+            let mut lines = held(&shared.lines);
+            let left = to.ruts.map_or_else(Default::default, |(clock, snows, bare)| ruts::Traffic::default().goes_on(clock, snows, [bare, wet::shows()]));
+            (lines.seen, lines.ruts.left) = (Level::of(cam[2]), left.roofs(to.roofs));
+        }
+        let mut f = held(&shared.far);
+        (f.on, f.base, f.length, f.cam, f.going) = (true, base, length.min(LENGTHS.len() - 1), [cam[0], cam[1]], [0.0; 2]);
+        (f.ruts, f.laid, f.waits) = (to.ruts.is_some(), to.is_laid_out(), to.is_laid_out() && !shared.laid.load(Ordering::Acquire));
+    }
+
+    /// Every 5 to 15 ms while snow lies on the ground.
+    pub(super) fn tick(&mut self, base: usize, to: Choices, now: u64) {
+        let Some(length) = usize::from(to.length).checked_sub(1) else {
+            // Without tracks nothing says where the snow is gone, but it lies there, and is slippery for the player's vehicle.
+            self.player.look(base, now);
+            self.skids.all();
+            self.skids.says(super::ticks());
+            return self.stop(base, now);
+        };
+        let Some(r) = rd::<usize>(base + RVA_SNOWREND).filter(|&r| r != 0) else { return };
+        let Some(cam) = rd::<[f32; 3]>(r + CAM_AT).filter(|c| c.iter().all(|v| v.is_finite() && v.abs() < 1.0e5)) else { return };
+        self.reach = REACHES[usize::from(to.bubble).min(REACHES.len() - 1)];
+        if !self.on {
+            self.on = true;
+            self.was_at = 0;
+        }
+        if self.rend != r {
+            self.rend = r; // a new world
+            self.dirty = true;
+            game_tiles(r);
+        }
+        let hooked = self.hooked;
+        super::pace::to("lines");
+        let shared = self.threads(base);
         // It is told of again and again for a while: that is one load.
         let anew = marks::ANEW.load(Ordering::Relaxed);
         if anew != self.anew.0 {
+            let slept = marks::SLEPT.load(Ordering::Relaxed);
+            let by_night = std::mem::replace(&mut self.slept, slept) != slept;
             if self.anew.1 == 0 || now.saturating_sub(self.anew.1) > ONE_LOAD {
                 self.forget(&shared);
+                // (Over a night the vehicles stay the same: see [`marks::Marks::slept_now`].)
+                if !by_night {
+                    self.coats.loaded(now);
+                }
                 self.rubber.all_covered(cam);
             }
             self.anew = (anew, now);
@@ -4779,24 +5662,54 @@ impl Tracks {
             let by = [cam[0] - self.was_cam[0], cam[1] - self.was_cam[1]];
             let speed = by[0].hypot(by[1]) / passed as f32 * 1000.0;
             let ahead = LENGTHS[length.min(LENGTHS.len() - 1)].0 as f32 * STEP * AHEAD;
-            let part = if passed < 2000 && (3.0..150.0).contains(&speed) { (speed / 15.0).min(1.0) * ahead / by[0].hypot(by[1]) } else { 0.0 };
-            self.going = [by[0] * part, by[1] * part];
+            let part = |far: f32| if passed < 2000 && (3.0..150.0).contains(&speed) { far / by[0].hypot(by[1]) } else { 0.0 };
+            self.going = by.map(|v| v * part((speed / 15.0).min(1.0) * ahead));
+            self.near_going = near_ahead(by.map(|v| v * part(speed * NEAR_AHEAD)));
             (self.was_cam, self.was_at) = ([cam[0], cam[1]], now);
         }
+        if now >= self.next_traffic || to.ruts.is_none() {
+            self.next_traffic = now + 500;
+            let left = to.ruts.map_or_else(Default::default, |(clock, snows, bare)| self.traffic.goes_on(clock, snows, [bare, wet::shows()]));
+            held(&shared.lines).ruts.left = left.roofs(to.roofs);
+        }
+        held(&shared.lines).seen = Level::of(cam[2]);
+        super::pace::to("roads");
+        self.roads.look(base, cam, now);
+        if to.ruts.is_some() && shared.again.swap(false, Ordering::AcqRel) {
+            self.roads.again();
+        }
+        if to.ruts.is_some() && let Some(roads) = self.roads.others() {
+            shared.laid.store(false, Ordering::Release);
+            *held(&shared.roads) = Some(roads);
+        }
+        // The first pictures have what traffic wore from the start on.
+        let first = *self.first.get_or_insert(now);
+        let not_laid = to.is_laid_out() && now.saturating_sub(first) < RUTS_WAIT && !shared.laid.load(Ordering::Acquire);
         {
             let mut f = held(&shared.far);
             (f.on, f.base, f.length, f.cam, f.going) = (true, base, length.min(LENGTHS.len() - 1), [cam[0], cam[1]], self.going);
+            (f.ruts, f.laid, f.waits) = (to.ruts.is_some(), to.is_laid_out(), not_laid);
         }
         let mid = [cam[0], cam[1]];
-        if hooked && self.sheet.as_ref().is_none_or(|s| s.off(mid, NEAR_LOOSE)) {
-            let mut found = held(&shared.lines).around([mid[0] - NEAR_SPAN * 0.5, mid[1] - NEAR_SPAN * 0.5], NEAR_SPAN);
+        super::pace::to("moving on");
+        let its = [0, 1].map(|i| mid[i] + self.near_going[i]);
+        if hooked && self.sheet.as_ref().map_or(!not_laid, |s| s.off(its, NEAR_LOOSE) || !s.suits()) {
+            let mut found = held(&shared.lines).around(its.map(|v| v - NEAR_SPAN * 0.5), NEAR_SPAN);
             found.lines.extend(self.wheels.values().flat_map(Wheel::rests).chain(self.marks.under()));
-            Sheet::lay(&mut self.sheet, mid, NEAR_SIDE, 0.0, now, &found);
+            Sheet::lay(&mut self.sheet, its, NEAR_SIDE, 0.0, now, &found);
             self.dirty = true;
         }
+        super::pace::to("growing old");
         if let Some(s) = &mut self.sheet {
             s.tell(now, stays);
             s.hold(bubble);
+            let (left, laid, seen) = {
+                let mut lines = held(&shared.lines);
+                (lines.ruts.left, lines.ruts.take(0), lines.seen)
+            };
+            s.wear(left);
+            s.see(seen);
+            laid.into_iter().for_each(|(from, span)| s.laid(from, span));
             let (wheels, marks) = (&self.wheels, &self.marks);
             self.dirty_out |= s.refresh(|from, span| {
                 let mut found = held(&shared.lines).around(from, span);
@@ -4804,6 +5717,7 @@ impl Tracks {
                 found
             });
         }
+        super::pace::to("water");
         if let Some(s) = &self.sheet {
             self.dirty_out |= self.water.look(base, to.water && hooked && !self.coarse && !super::plain(), (s.from, NEAR_SPAN), cam[2], now);
         }
@@ -4813,19 +5727,25 @@ impl Tracks {
             self.dries = now + 500;
             wet::dry(base);
         }
+        super::pace::to("wheels");
+        self.coats.begins(now);
         let mut keep = self.follow(base, cam, now);
+        super::pace::to("marks of tyres");
         self.rubber.lies(true, cam, super::ticks());
-        if let Some(s) = &self.sheet {
+        if let Some(s) = &mut self.sheet {
             let wheels: Vec<[f32; 2]> = self.wheels.values().map(|w| w.at).collect();
             self.rubber.look(now, mid, |p| s.snow_at(p), &wheels);
             // Marks of tyres are laid only where the picture has no snow, and go once it has some there again.
             let long = self.bubble.stays.longest().max(stays.longest());
             self.skids.laid().for_each(|p| self.rubber.slid(p, long, now));
-            self.skids.tell(super::ticks(), s.from.map(|v| (v / STEP).round() as i64), &s.marked, |i| s.gone_there(i));
+            let mut others = std::mem::take(&mut s.others);
+            self.skids.tell(super::ticks(), s.from.map(|v| (v / STEP).round() as i64), &s.marked, &mut others, |i| s.told_there(i));
+            s.others = others;
         } else {
             self.skids.all();
         }
         self.skids.says(super::ticks());
+        super::pace::to("vehicles");
         if to.cars || to.wind > 0.0 {
             // Helicopters, and what else has no wheels.
             let found = self.marks.find(base, cam, self.player.vehicle(), now);
@@ -4865,11 +5785,12 @@ impl Tracks {
         if self.known.is_some() {
             held(&shared.far).known = self.known; // the first large picture has them, too
         }
+        super::pace::to("feet");
         let mut trod = false;
         if to.feet {
             let (coats, marks) = (&self.coats, &self.marks);
             let mut prints = self.feet.follow(base, cam, now, self.player.ped, |p| to.cars && coats.beside(p), |p| coats.holds(p), |p, z| marks.ground_near(p, z, 0));
-            for l in &self.feet.touched {
+            for l in self.feet.touched.iter().filter(|l| to.hands || !l.is_hand()) {
                 self.coats.takes(l);
             }
             // What was on a car is not on the ground.
@@ -4887,6 +5808,9 @@ impl Tracks {
                 self.marks.at_ground(*p);
             }
         }
+        if std::mem::replace(&mut self.with_hands, to.hands) && !to.hands {
+            self.coats.without_hands();
+        }
         self.with_marks = to.marks;
         if to.marks {
             let melted = self.marks.melt(base, cam, now);
@@ -4903,6 +5827,7 @@ impl Tracks {
                 self.dirty_calm |= swept.iter().fold(false, |any, w| s.sweep(w, true) | any);
             }
         }
+        super::pace::to("new lines");
         if !keep.is_empty() || !self.lost.is_empty() || now >= self.next_prune {
             let mut lines = held(&shared.lines);
             for l in keep {
@@ -4912,8 +5837,8 @@ impl Tracks {
                     lines.add(l);
                 }
             }
-            for p in self.lost.drain(..) {
-                let others = lines.ends(p, now);
+            for (p, over) in self.lost.drain(..) {
+                let others = lines.ends(p, over, now);
                 if let Some(s) = &mut self.sheet {
                     others.iter().for_each(|l| s.again(l));
                 }
@@ -4939,6 +5864,7 @@ impl Tracks {
         if hooked && may && self.wants(since) {
             self.hand_over(base, r);
         }
+        super::pace::to("old textures");
         self.let_go(base, now);
     }
 }
@@ -4980,7 +5906,7 @@ fn make<T>(base: usize, picture: &[T], side: usize, kind: u8, tile: bool) -> usi
             desc.0[0xD] |= 0x80;
         }
         let tex = make(0x3EB2_F795_D1A8_1BC6, desc.0.as_ptr(), 0, 2, &fill, 8, 0, &zero, 0, 0);
-        if tex != 0 && super::darner() {
+        if tex != 0 && super::finished() {
             tell(base, tex);
             later(base, tex, fill.bytes);
         }
@@ -5109,6 +6035,51 @@ mod tests {
         s.cover[y * SIDE + x]
     }
 
+    /// The tracks of traffic do not lie in each other: each is beside its wheels by some dm, to both sides, and without a bend that is seen. Its wheels stay as
+    /// far apart, and those behind go just where the ones before them went. Near the camera, as a vehicle is first seen and as it stops it is below its wheels, and
+    /// from the one to the other it goes over some m of its way alone.
+    #[test]
+    fn tracks_of_traffic_lie_beside_each_other() {
+        STRAY.set(true);
+        let at = |x: f32, y: f32| Contact { touch: 1, _other: [0; 3], at: [x, y, 0.0] };
+        let one = |x: f32, much: f32| {
+            let wheels = [[1.4, 0.8], [1.4, -0.8], [-1.35, 0.8], [-1.35, -0.8]].map(|p| at(x + p[0], p[1])).into_iter().enumerate().collect();
+            Had { head: SetHead { _other: 0, count: 4, list: 0 }, wheels, times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new(), on_it: Vec::new(), measured: 0, by_body: false, begins: None, strays: much, read: None }
+        };
+        let off = |n: u32, x: f32, much: f32| {
+            let mut had = one(x, much);
+            had.stray(&Way { ahead: [1.0, 0.0], ..Way::new(n) });
+            let y = |i: usize| had.wheels[i].1.at[1];
+            assert!((y(0) - y(1) - 1.6).abs() < 1e-4 && (y(2) - y(3) - 1.6).abs() < 1e-4 && (0..4).all(|i| (had.wheels[i].1.at[0] - x - [1.4, 1.4, -1.35, -1.35][i]).abs() < 1e-4));
+            [y(0) - 0.8, y(2) - 0.8]
+        };
+        let mut all = Vec::new();
+        for n in 0..12 {
+            let of: Vec<[f32; 2]> = (0..1200).map(|i| off(n, i as f32 * 0.25, 1.0)).collect();
+            assert!(of.array_windows().all(|[a, b]| (a[0] - b[0]).abs() < 0.04) && of.iter().all(|v| v[0].abs() < 0.451), "{n}");
+            assert!((11..1200).all(|i| (of[i - 11][0] - of[i][1]).abs() < 0.01), "{n}");
+            assert!((0..1200).step_by(40).all(|i| off(n, i as f32 * 0.25, 0.0) == [0.0; 2]));
+            all.push(of.into_iter().map(|v| v[0]).collect::<Vec<f32>>());
+        }
+        STRAY.set(false);
+        let much = |v: &[f32]| (v.iter().map(|v| v * v).sum::<f32>() / v.len() as f32).sqrt();
+        assert!(all.iter().all(|of| (0.08..0.4).contains(&much(of)) && of.iter().any(|v| *v > 0.05) && of.iter().any(|v| *v < -0.05)));
+        // At one place they are spread over some dm.
+        let there = |i: usize| all.iter().map(|of| of[i]).fold([f32::MAX, f32::MIN], |[lo, hi], v| [lo.min(v), hi.max(v)]);
+        assert!((0..1200).step_by(100).all(|i| { let [lo, hi] = there(i); hi - lo > 0.25 }));
+        // So much of that is there after so many steps of 1 m each at such a speed, so far from the camera.
+        let mut had = one(0.0, 0.0);
+        let mut goes = |many: usize, fast: f32, cam: f32| {
+            had.seen.goes = Some([fast, 0.0]);
+            (0..many).for_each(|_| had.strays_on(1.0, [0.0, cam, 0.0]));
+            (had.strays * 100.0).round() / 100.0
+        };
+        assert_eq!([goes(10, 15.0, 80.0), goes(10, 15.0, 80.0), goes(4, 15.0, 20.0), goes(20, 15.0, 20.0), goes(20, 5.0, 80.0), goes(20, 0.0, 80.0)], [0.5, 1.0, 0.5, 0.0, 0.5, 0.0]);
+        // It stands: nothing changes, wherever the camera is.
+        goes(20, 15.0, 80.0);
+        assert!([0.0, 30.0, 80.0].iter().all(|cam| { had.strays_on(0.0, [0.0, *cam, 0.0]); had.strays == 1.0 }));
+    }
+
     #[test]
     fn the_threads_own_values_are_found_with_and_without_a_layers_call() {
         assert_eq!(own_by(OWN, 0x1000), Some(None));
@@ -5142,6 +6113,15 @@ mod tests {
     }
 
     #[test]
+    fn ice_is_hard_ground_and_snow_is_soft() {
+        // As the game numbers them: tarmac, brittle sandstone, sand, ice, loose and pressed snow, slush, metal.
+        let soft = [3, 11, 12, 23, 24, 25, 26, 89].map(|kind| is_soft(&[kind; 4]));
+        assert_eq!(soft, [false, false, true, false, true, true, true, false]);
+        // Two wheels of four are enough for it, and it is so where nothing says.
+        assert!(is_soft(&[3, 3, 24, 24]) && !is_soft(&[3, 3, 3, 24]) && is_soft(&[]));
+    }
+
+    #[test]
     fn a_wheel_bares_its_line_and_no_more() {
         let mut s = Sheet::new([1000.0, -2000.0], SIDE, FADE, 180_000, 0);
         assert!(s.draw(&Line { a: [1000.0, -2000.0], b: [1010.0, -1995.0], at: 0, half: HALF, z: [0; 2], whose: Others, pressed: false, pass: 0, tread: [0; 2] }));
@@ -5171,12 +6151,25 @@ mod tests {
     /// Every block packed from its points one by one, with a division, as the format has it.
     fn packed_anew(s: &Sheet) -> Vec<u64> {
         let (side, row) = (s.side, s.side / 4);
+        // (What is not dry below a roof has some cover in any case.)
         let one = |n: usize| {
+            // Nothing before the streets beyond are known.
+            if s.banded && afar::Beyond::is_outer(side, n % row, n / row) {
+                return WHITE;
+            }
+            let at = |i: usize| (n % row * 4 + i % 4, n / row * 4 + i / 4);
+            let mut points: [u8; 16] = std::array::from_fn(|i| {
+                let (x, y) = at(i);
+                let (i, thin) = (y * side + x, s.is_thin(x, y));
+                s.deep.get(i).filter(|d| **d < 255 || thin || how_dirty(s.cover[i]).is_some()).map_or(s.cover[i], |d| afar(*d, s.first[i], s.cover[i], thin))
+            });
+            if s.dry[n] >> THIN_FAR != 0 && s.fine.is_empty() {
+                dither(&mut points, s.is_second(n % row, n / row));
+            }
             let points: [u8; 16] = std::array::from_fn(|i| {
-                let (x, y) = (n % row * 4 + i % 4, n / row * 4 + i / 4);
-                let i = y * side + x;
-                let cover = s.deep.get(i).filter(|d| **d < 255).map_or(s.cover[i], |d| afar(*d, s.first[i], s.cover[i]));
-                cover.max(least(x, side, s.fade)).max(least(y, side, s.fade))
+                let ((x, y), cover) = (at(i), points[i]);
+                let cover = if s.banded { cover } else { cover.max(least(x, side, s.fade)).max(least(y, side, s.fade)) };
+                if s.dry[n] >> i & 1 != 0 { cover } else { cover.max(NOT_DRY) }
             });
             let (most, least) = (*points.iter().max().unwrap(), *points.iter().min().unwrap());
             let red = |v: u8| (u64::from(v) * 31 + 127) / 255 << 11 | green(s.height[n]) << 5 | 0x1F;
@@ -5194,14 +6187,15 @@ mod tests {
         let one = |i: usize| {
             let (x, y, blown) = (i % s.side % 4, i / s.side % 4, s.blown[i]);
             let pressed = s.press[i].min(s.sole[i]);
-            let press = pressed.max(levelled(blown));
-            let cover = if blown <= LEVELS_OUT { s.cover[i].min(thinned(pressed)) } else { s.cover[i] };
+            let (dirt, slush) = (s.dirt.get(i).copied().unwrap_or(0) % 16, s.dirt.get(i).copied().unwrap_or(0) / 16);
+            let blue = if x + y == 0 || s.dirt.is_empty() { of(i) & 31 } else if dirt > 0 { 15 - u16::from(dirt) } else { 31 };
+            let (cover, press) = as_seen(s.cover[i], pressed, blown, slush);
             match five(press) {
                 how if how < 31 && cover >= if press < 128 { LEFT_DEEP } else { LEFT_THERE } => {
                     let gone = if s.tread[i] < DUG && x + y * 4 > 1 { 20 - s.tread[i] as u16 } else { 0 };
                     how * 0x800 + if x + y == 0 { (of(i) & 0x7E0) + (of(i) & 31).wrapping_add(16) % 32 } else if s.tread[i] == SMOOTH || s.tread[i] < DUG { ((of(i) >> 5) + gone) % 64 * 32 + 15 } else { s.tread[i] as u16 & 0x7FF }
                 }
-                _ => five(cover) * 0x800 + if blown < BLEW && (x > 1 || y > 0) { of(i) & 31 | ((of(i) >> 5) + 32) % 64 * 32 } else { of(i) },
+                _ => five(if s.dry[i / s.side / 4 * (s.side / 4) + i % s.side / 4] >> (y * 4 + x) & 1 != 0 { cover } else { cover.max(NOT_DRY) }) * 0x800 + if blown < BLEW && (x > 1 || y > 0) { blue | ((of(i) >> 5) + 32) % 64 * 32 } else { blue | of(i) & 0x7E0 },
             }
         };
         (0..s.fine.len()).map(one).collect()
@@ -5329,14 +6323,18 @@ mod tests {
     #[test]
     fn the_packed_picture_follows_the_drawing_and_thins_out() {
         let mut s = Sheet::new([0.0, 0.0], SIDE, FADE, 180_000, 0);
+        s.banded = false; // as where the game's own shader draws
         s.draw(&Line { a: [-400.0, 1.0], b: [400.0, 1.0], at: 0, half: HALF, z: [0; 2], whose: Others, pressed: false, pass: 0, tread: [0; 2] });
         let row = ((s.from[1] + SPAN - 1.0) / STEP) as usize;
         let at = |x: f32| {
             let x = ((x - s.from[0]) / STEP) as usize;
             unpack(s.packed[row / 4 * BLOCKS + x / 4])[row % 4 * 4 + x % 4]
         };
-        assert!(at(0.0) < 7 && at(-150.0) < 7);
-        assert!((7..20).contains(&at(SPAN * (0.5 - FADE * 0.35))));
+        assert!(at(0.0) < 7 && at(-SPAN * (0.5 - FADE_BARE) + 2.0) < 7);
+        // Where it is bare it gets some snow long before the track ends.
+        let thin: Vec<u32> = (0..=8).map(|i| at(SPAN * (0.5 - FADE_BARE + 0.01 + (FADE_BARE - FADE - 0.01) * i as f32 / 8.0))).collect();
+        assert!(thin.is_sorted() && (11..=12).contains(&thin[0]) && thin.contains(&14) && thin[8] == 15, "{thin:?}");
+        assert!((15..20).contains(&at(SPAN * (0.5 - FADE * 0.35))));
         assert!(at(SPAN * 0.5 - 0.5) >= 24);
     }
 
@@ -5396,7 +6394,7 @@ mod tests {
     /// way it faces) at a speed (m/s): all its wheels rolled, and what is kept of them.
     fn drive(way: impl Fn(f32) -> ([f32; 2], f32), long: f32, speed: f32, from: u64, whose: Whose, stays: Stays) -> [Vec<Line>; 2] {
         const WHEELS: [[f32; 2]; 4] = [[2.7, 0.8], [2.7, -0.8], [0.0, 0.8], [0.0, -0.8]];
-        let mut had = Had { head: SetHead { _other: 0, count: 4, list: 0 }, wheels: (0..4).map(|w| (w, Contact { touch: 1, _other: [0; 3], at: [0.0; 3] })).collect(), times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new() };
+        let mut had = Had { head: SetHead { _other: 0, count: 4, list: 0 }, wheels: (0..4).map(|w| (w, Contact { touch: 1, _other: [0; 3], at: [0.0; 3] })).collect(), times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new(), on_it: Vec::new(), measured: 0, by_body: false, begins: None, strays: 0.0, read: None };
         let mut rolling: HashMap<usize, Wheel> = HashMap::new();
         let mut its = Way::new((from / 500) as u32);
         let (mut all, mut kept) = (Vec::new(), Vec::new());
@@ -5647,7 +6645,7 @@ mod tests {
                 for (y, your) in yours.choices.iter().enumerate() {
                     // The two of the other weather say nothing.
                     let mut to = Choices {
-                        shown: true, length: 1, stay: 3, stay_snowing: 3, yours: 2, yours_snowing: 2, bare: 1, around: None, bubble: 0, never_bare: false, feet: false,
+                        shown: true, length: 1, stay: 3, stay_snowing: 3, yours: 2, yours_snowing: 2, bare: 1, around: None, bubble: 0, never_bare: false, ruts: None, roofs: false, feet: false, hands: false,
                         marks: false, wind: 0.0, cars: false, lies: 0.0, fell: 0.0, snowing, water: false,
                     };
                     *(if snowing { &mut to.stay_snowing } else { &mut to.stay }) = o as u8;
@@ -5856,7 +6854,7 @@ mod tests {
                     // Without the bubble another usual time is seen at once, as ever.
                     let to = Choices {
                         shown: true, length: 1, stay: 1, stay_snowing: if on { 1 } else { 3 }, yours: 0, yours_snowing: 0, bare: 0, around: on.then_some([[of(t, 2, 17.0) as u8 % 3, of(t, 3, 23.0) as u8 % 5], [1, of(t, 4, 19.0) as u8 % 5]]),
-                        bubble: 0, never_bare: false, feet: false, marks: false, wind: 0.0, cars: false, lies: 0.0, fell: 0.0, snowing, water: false,
+                        bubble: 0, never_bare: false, ruts: None, roofs: false, feet: false, hands: true, marks: false, wind: 0.0, cars: false, lies: 0.0, fell: 0.0, snowing, water: false,
                     };
                     let cam = [(t * 0.21 + turn as f32).sin() * 40.0, 0.0];
                     Bubble { cam, ..Bubble::chosen(&to, cam, Stays::chosen(&to)) }
@@ -6181,7 +7179,7 @@ mod tests {
                 for (t, time) in set::CHOICES[stay].choices.iter().enumerate() {
                     let its = [r as u8, t as u8];
                     let to = Choices {
-                        shown: true, length: 1, stay: 0, stay_snowing: 1, yours: usual, yours_snowing: usual, bare: 1, around: Some(if snowing { [[9; 2], its] } else { [its, [9; 2]] }), bubble: 0, never_bare: false, feet: false,
+                        shown: true, length: 1, stay: 0, stay_snowing: 1, yours: usual, yours_snowing: usual, bare: 1, around: Some(if snowing { [[9; 2], its] } else { [its, [9; 2]] }), bubble: 0, never_bare: false, ruts: None, roofs: false, feet: false, hands: false,
                         marks: false, wind: 0.0, cars: false, lies: 0.0, fell: 0.0, snowing, water: false,
                     };
                     let (out, long) = (Stays::chosen(&to), number(time).map_or(FOR_GOOD, |m| m as u64 * 60_000));
@@ -6470,7 +7468,12 @@ mod tests {
         had.iter().for_each(|&(i, p)| beside.packed[i] = p & !0x1F_001F | 3 << 16 | 3);
         beside.put(&had);
         let first = |i: usize| i % 128 % 4 == 0 && i / 128 % 4 == 0;
-        assert!(beside.fine.iter().zip(&was).enumerate().all(|(i, (c, was))| c & 0x1F == if !is_pressed(*was) { 3 } else if first(i) { 19 } else { 15 } && c >> 5 == was >> 5));
+        assert!(beside.fine.iter().zip(&was).enumerate().all(|(i, (c, was))| c & 0x1F == match (is_pressed(*was), first(i)) {
+            (false, true) => 3,
+            (false, _) => 31,
+            (_, true) => 19,
+            _ => 15,
+        } && c >> 5 == was >> 5));
         beside.take_out(had);
         assert!(beside.fine == was);
         for (side, fade) in [(2048, FADE), (128, 0.0)] {
@@ -6588,6 +7591,34 @@ mod tests {
         assert!(ring(&s, 3.2) < 0.9);
         let (s, _) = under_a_helicopter(16_000, 15_000, |t| ([0.0; 2], if t < 2.0 || t > 14.0 { 1.0 } else { 0.0 }, 4.0), |_, _| ());
         assert!(ring(&s, 3.2) < 0.6);
+    }
+
+    /// Of what the wind bared on the level that is seen no point is missing where something was drawn on another one before.
+    #[test]
+    fn the_wind_goes_by_its_own_level() {
+        let mut store = Store::default();
+        (0..40).for_each(|i| _ = store.blow(&wind::Gust { by: 0, mid: [0.0; 2], z: 0.0, wind: 0.6, passed: 0.05, now: 1000 + i * 50 }, 60_000));
+        // On a road above it there is a wheel's line at each metre, and another wind.
+        let mut above = Store::default();
+        (0..80).for_each(|i| _ = above.blow(&wind::Gust { by: 0, mid: [3.0, 1.0], z: 10.0, wind: 1.0, passed: 0.05, now: 1000 + i * 25 }, 60_000));
+        for (side, fade) in [(NEAR_SIDE, 0.0), (2048, FADE)] {
+            let drawn = |both: bool| {
+                let mut s = Sheet::new([0.0; 2], side, fade, 60_000, 4000);
+                s.see(Level::of(2.0));
+                for y in (-20..20).filter(|_| both) {
+                    s.draw(&Line { a: [-30.0, y as f32], b: [30.0, y as f32 + 0.5], at: 3500, half: HALF, z: [high(10.0); 2], whose: Others, pressed: false, pass: 0, tread: [0; 2] });
+                }
+                above.swept.values().filter(|_| both).for_each(|w| _ = s.sweep(w, true));
+                store.swept.values().for_each(|w| _ = s.sweep(w, true));
+                s
+            };
+            let (alone, both, row) = (drawn(false), drawn(true), side / 4);
+            let its = |s: &Sheet, i: usize| (0..16).map(|k| (i / row * 4 + k / 4) * side + i % row * 4 + k % 4).map(|k| (s.point(k), s.blown.get(k).copied())).collect::<Vec<_>>();
+            let blown: Vec<usize> = (0..row * row).filter(|&i| (0..16).any(|k| alone.cover[(i / row * 4 + k / 4) * side + i % row * 4 + k % 4] < 255)).collect();
+            assert!(blown.len() > 1000 && both.marked.iter().filter(|m| **m).count() > blown.len());
+            let wrong = blown.iter().filter(|&&i| its(&alone, i) != its(&both, i) || alone.packed[i] != both.packed[i]).count();
+            assert_eq!(wrong, 0, "{side}");
+        }
     }
 
     /// The wind levels the dents in the snow: where it left thin snow a track is a line that is thinner yet,
@@ -6837,7 +7868,7 @@ mod tests {
         assert!((1..31).all(|n| !same_pass(Way::new(n).pass(), Way::new(n + 1).pass())));
         assert!(same_pass(3 << 6 | 63, 3 << 6) && same_pass(3 << 6, 3 << 6 | 63) && !same_pass(3 << 6 | 63, 4 << 6));
         let at = |x: f32| (1, Contact { touch: 1, _other: [0; 3], at: [x, 0.0, 0.0] });
-        let had = Had { head: SetHead { _other: 0, count: 2, list: 0 }, wheels: vec![at(0.0), at(-3.5)], times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new() };
+        let had = Had { head: SetHead { _other: 0, count: 2, list: 0 }, wheels: vec![at(0.0), at(-3.5)], times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new(), on_it: Vec::new(), measured: 0, by_body: false, begins: None, strays: 0.0, read: None };
         assert_eq!([had.long(&[]), had.long(&[at(-9.0), at(-14.0)])], [3.5, 14.0]);
     }
 
@@ -7009,7 +8040,7 @@ mod tests {
             let mut t = a_car(never);
             goes_on(&mut t, &a_burnout(0.0), 0.0, 7.0);
             let (s, mut told) = (t.sheet.as_ref().unwrap(), Told::default());
-            told.tell(1000, s.from.map(|v| (v / STEP).round() as i64), &s.marked, |i| s.gone_there(i));
+            told.tell(1000, s.from.map(|v| (v / STEP).round() as i64), &s.marked, &mut vec![true; s.marked.len()], |i| s.told_there(i));
             let along: Vec<f32> = (0..150).map(|i| laid_at([i as f32 * 0.1 - 9.0, 0.8])).collect();
             assert!(along[..30].iter().all(|v| *v == 0.0) && along[125..].iter().all(|v| *v == 0.0), "{never}: {along:?}");
             assert!(along[50..60].iter().sum::<f32>() > 8.0, "{never}: {along:?}");
@@ -7063,6 +8094,35 @@ mod tests {
             let mut kept = goes_on(&mut t, &way, 0.0, 2.6);
             kept.extend(t.wheels.values().flat_map(Wheel::rests));
             write(name, &kept, 0.0);
+        }
+    }
+
+    /// Both pictures of what explosions leave, as before and as now, for the pass: grenades, flashes, a car, and one with tracks over it.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn blasts_to_look_at() {
+        use blasts::tests::{as_spots, one};
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        let all = [([0.0, 0.0], 2.1), ([20.0, 0.5], 2.1), ([-25.3, 1.1], 3.5), ([33.2, 14.1], 2.1), ([-25.0, 25.0], 2.1), ([0.3, 20.0], 0.6), ([20.0, 20.7], 0.6), ([12.4, -8.3], 0.6)];
+        for (name, now) in [("blasts_before", false), ("blasts_now", true)] {
+            for (part, late) in [("", 0.0), ("_later", 0.7)] {
+                let mut store = Store::default();
+                let when = SINCE - (stay(Nobody) as f64 * late) as u64;
+                for (at, size) in all {
+                    let lines = match (now, size > 1.0) {
+                        (true, true) => vec![one(at, size)],
+                        (_, small) => as_spots(at, size).into_iter().map(|l| Line { tread: [if now && !small { SPOT } else { 0 }, 0], ..l }).collect(),
+                    };
+                    lines.into_iter().for_each(|l| store.add(Line { at: when, ..l }));
+                }
+                let [_, its] = drive(|s| ([-45.0 + s, 25.6], 0.0), 40.0, 9.0, SINCE - 4000, Others, 600_000.into());
+                its.into_iter().for_each(|l| store.add(l));
+                for i in 0..40 {
+                    let (on, side) = (i as f32 * 0.38, if i % 2 == 0 { 0.09 } else { -0.09 });
+                    store.add(feet::print_at([-26.0 + side, 17.0 + on, 0.0], [0.0, 1.0], [-0.03, 0.11], 0.0, SINCE - 3000, Others));
+                }
+                write_pictures(&store, 2048, SINCE, &dir, &format!("{name}{part}"));
+            }
         }
     }
 
@@ -7285,7 +8345,7 @@ mod tests {
                 assert_eq!((u64::from(c >> 5 & 63), c & 31), (green(s.height[block]), if pressed { coats::pressed(car) } else { car }));
                 firsts += usize::from(pressed);
             } else if !pressed {
-                assert_eq!((u64::from(c >> 5 & 63), c & 31), (green(s.height[block]), car));
+                assert_eq!((u64::from(c >> 5 & 63), c & 31), (green(s.height[block]), if coats::is_said(block, row) { car } else { coats::NOBODY as u16 }));
             } else if s.tread[i] == SMOOTH {
                 assert_eq!((u64::from(c >> 5 & 63), c & 31), (green(s.height[block]), coats::EVEN));
                 feet += 1;
@@ -7470,7 +8530,7 @@ mod tests {
             // A foot right beside it lowers some cm of its edge a little.
             let same = |s: &Sheet| seen(s).iter().zip(&lay).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 0.25);
             let s = drawn(9000, &[&before, &body, &after]);
-            assert!(same(&s) && before[..6].iter().all(|l| suits(&s, l.a, floor) && down(&s, [(l.a[0] + l.b[0]) * 0.5, (l.a[1] + l.b[1]) * 0.5]) > 0.9), "{i}");
+            assert!(same(&s) && before[..6].iter().all(|l| suits(&s, l.a, floor) && down(&s, [(l.a[0] + l.b[0]) * 0.5, (l.a[1] + l.b[1]) * 0.5]) > if l.is_sole() { 0.0 } else { 0.9 }), "{i}");
             let turned = drawn(9000, &[&after, &body, &before]);
             assert!(turned.height == s.height && turned.fine == s.fine);
             // The ground under it has nothing of him: of each point the picture says what it would be then.
@@ -7516,6 +8576,34 @@ mod tests {
             assert!(said.len() > 1000 && lost.is_empty() == all && lost.len() < 5 && lost.iter().all(|n| [n % 4, n / NEAR_SIDE % 4] == [1, 0]), "{off}: {lost:?}");
             assert!((0..NEAR_SIDE * NEAR_SIDE / 16).filter(|&i| s.height[i] & HIS != 0).count() > 6);
         }
+    }
+
+    /// What the ground is without him is told as well where the snow of his blocks is a little dirty, and where they have a vehicle's number:
+    /// neither is a word of what presses the snow there.
+    #[test]
+    fn what_is_below_who_lies_is_told_beside_vehicles_and_in_dirty_snow() {
+        let row = NEAR_SIDE / 4;
+        let mut told = 0;
+        for i in 0..12 {
+            let [x, y] = [i as f32 * 0.043, i as f32 * 0.031];
+            let body = Line { a: [x, y], b: [x + 0.3, y + 0.1], at: 1500, half: 0.15, z: [high(0.45); 2], whose: Others, pressed: true, pass: 0, tread: LAIN };
+            let mut s = with(&[body], 600_000, 9000);
+            let was = s.fine.clone();
+            let his: Vec<usize> = (0..row * row).filter(|b| s.height[*b] & HIS != 0).collect();
+            // The points below a block's first two, where only those are his.
+            let below = his.iter().flat_map(|&b| [0, 1].map(|k| (b / row * 4 + 1) * NEAR_SIDE + b % row * 4 + k));
+            told += below.filter(|n| !is_pressed(was[*n]) && is_pressed(was[*n - NEAR_SIDE])).count();
+            for (number, dirt) in [(coats::NOBODY, SLUSH - 1), (3, 0), (3, SLUSH - 1)] {
+                s.dirt.fill(dirt);
+                let had: Vec<(usize, u64)> = his.iter().map(|b| (*b, s.packed[*b])).collect();
+                had.iter().for_each(|&(b, p)| s.packed[b] = p & !0x1F_001F | number << 16 | number);
+                s.put(&had);
+                let other = (0..was.len()).filter(|n| (s.fine[*n] ^ was[*n]) & 0x7E0 != 0).count();
+                assert_eq!(other, 0, "{i} {number} {dirt}");
+                s.take_out(had);
+            }
+        }
+        assert!(told > 5, "{told}");
     }
 
     /// The pictures with no room for what is pressed have half of the red where one pass was, or a little more on the floor of its
@@ -7732,7 +8820,7 @@ mod tests {
     /// The lines kept of something with two wheels, the rear one so far (m) behind the front one, which goes this way: the rear
     /// one follows it. Half as wide are its tyres; it is the `n`th vehicle, and they were rolled at `at`.
     fn ride(way: impl Fn(f32) -> [f32; 2], long: f32, half: [f32; 2], base: f32, n: u32, at: u64, stays: Stays) -> Vec<Line> {
-        let mut had = Had { head: SetHead { _other: 0, count: 2, list: 0 }, wheels: (0..2).map(|w| (w, Contact { touch: 1, _other: [0; 3], at: [0.0; 3] })).collect(), times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new() };
+        let mut had = Had { head: SetHead { _other: 0, count: 2, list: 0 }, wheels: (0..2).map(|w| (w, Contact { touch: 1, _other: [0; 3], at: [0.0; 3] })).collect(), times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new(), on_it: Vec::new(), measured: 0, by_body: false, begins: None, strays: 0.0, read: None };
         let mut rolling: HashMap<usize, Wheel> = HashMap::new();
         let (mut its, mut kept) = (Way::new(n), Vec::new());
         let (from, next) = (way(0.0), way(0.1));
@@ -8071,7 +9159,7 @@ mod tests {
         assert!([(HALF_THIN, 77 << 6), (HALF, 77 << 6 | 3 << 11), (0.025, 0)].iter().all(|(h, p)| !line(*h, *p).is_round()));
         // Two wheels beside each other are a trailer's, and leave what a car's do.
         let on = |x: f32, y: f32, touch: u32| (1, Contact { touch, _other: [0; 3], at: [x, y, 0.0] });
-        let of = |wheels: Vec<(usize, Contact)>| Had { head: SetHead { _other: 0, count: wheels.len() as u32, list: 0 }, wheels, times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new() };
+        let of = |wheels: Vec<(usize, Contact)>| Had { head: SetHead { _other: 0, count: wheels.len() as u32, list: 0 }, wheels, times: 0, left: VecDeque::new(), way: None, pulls: None, ask: 0, seen: Default::default(), before: Vec::new(), on_it: Vec::new(), measured: 0, by_body: false, begins: None, strays: 0.0, read: None };
         let faces = [0.6f32, 0.8];
         assert!(of(vec![on(0.0, 0.0, 1), on(-0.7, -1.2, 1)]).is_single(faces) && of(vec![on(0.0, 0.0, 1), on(9.0, 0.0, 0)]).is_single(faces));
         assert!(!of(vec![on(0.0, 0.0, 1), on(1.2, -0.9, 1)]).is_single(faces) && !of(vec![on(0.0, 0.0, 1); 4]).is_single(faces));
@@ -8337,7 +9425,10 @@ mod tests {
         s.draw(&l(0.0, 1, [0; 2]));
         s.draw(&l(5.0, 1, [0; 2]));
         s.draw(&l(5.0, 0, [deep(DIGS); 2]));
-        assert_eq!([[0.0, 0.0], [0.0, 5.0], [0.0, 10.0], [200.0, 0.0]].map(|p| s.snow_at(p)), [Snow::Pressed, Snow::Thin, Snow::Whole, Snow::Unknown]);
+        assert_eq!([[0.0, 0.0], [0.0, 5.0], [0.0, 10.0], [200.0, 0.0]].map(|[x, y]| s.snow_at([x, y, 0.0])), [Snow::Pressed, Snow::Thin, Snow::Whole, Snow::Unknown]);
+        // Beside the track of a wheel on a road 6 m over it nothing is known of the place below, and on that road all the snow is there.
+        s.draw(&Line { a: [-5.0, 20.0], b: [5.0, 20.0], at: 1000, half: HALF, z: [high(6.0); 2], whose: Others, pressed: false, pass: 1 << 11 | 5, tread: [0; 2] });
+        assert_eq!([0.0, 6.0].map(|z| s.snow_at([0.0, 20.5, z])), [Snow::Unknown, Snow::Whole]);
     }
 
     /// Lines for all of what its wheels rolled, to 4 cm, and a picture of that.
@@ -8773,7 +9864,7 @@ mod tests {
             let (its, next) = (at(when), at(when + 0.01));
             says((next.0[0] - its.0[0]).hypot(next.0[1] - its.0[1]) * 100.0, 7);
             looks(&mut t, &CAR, its, start, SINCE - 1000 + ms).into_iter().for_each(|l| store.add(l));
-            t.lost.drain(..).for_each(|p| _ = store.ends(p, SINCE + ms));
+            t.lost.drain(..).for_each(|(p, over)| _ = store.ends(p, over, SINCE + ms));
         }
         worn::WORN_NOW.store(0, Ordering::Relaxed);
         store
@@ -8814,7 +9905,7 @@ mod tests {
             let by = ((on - 20.0) / 40.0).clamp(0.0, 1.0);
             ([-45.0 + on, 3.0 * by * by * (3.0 - 2.0 * by) - 1.5], (3.0 / 40.0 * 6.0 * by * (1.0 - by)).atan())
         };
-        for every in [20, 300, 600] {
+        for every in [20, 300, 600, 1400] {
             let store = seen_now_and_then(way, 4.3, every, 600_000);
             let s = picture_of(&store, SINCE + 4300 + 2500);
             for i in 0..190 {
@@ -8826,8 +9917,8 @@ mod tests {
                 }
             }
         }
-        // Seen each 28 m nobody knows how it went.
-        assert_eq!(seen_now_and_then(way, 4.3, 1400, 600_000).all(), 0);
+        // Seen each 56 m nobody knows how it went.
+        assert_eq!(seen_now_and_then(way, 5.8, 2800, 600_000).all(), 0);
         // The game puts it some metres aside and on: two tracks, each with its end.
         let store = seen_now_and_then(|t| if t < 1.5 { ([-30.0 + t * 10.0, 0.0], 0.0) } else { ([-28.0 + t * 10.0, 5.0], 0.0) }, 3.2, 20, 600_000);
         let s = picture_of(&store, SINCE + 3200 + 2500);
@@ -9139,7 +10230,7 @@ mod tests {
                 let others = was.height.iter().zip(&is.height).filter(|(a, b)| green(**a) != green(**b)).count();
                 assert_eq!(others, 0, "{what}: heights");
                 // As the large picture has it, in steps of its red.
-                let reds = |s: &Sheet| (0..s.cover.len()).map(|i| red_of(afar(s.deep[i], s.first[i], s.cover[i]).max(50)) as u8).collect::<Vec<_>>();
+                let reds = |s: &Sheet| (0..s.cover.len()).map(|i| red_of(afar(s.deep[i], s.first[i], s.cover[i], s.is_thin(i % s.side, i / s.side)).max(50)) as u8).collect::<Vec<_>>();
                 let (a, b) = (reds(&was_far), reds(&is_far));
                 let off: Vec<_> = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 2).collect();
                 assert!(off.len() * 200 < a.iter().filter(|a| **a < 31).count(), "{what}: the large picture: {} {:?}", off.len(), &off[..off.len().min(12)]);
@@ -9187,26 +10278,52 @@ mod tests {
         }
     }
 
-    /// A road over another one: as part of the ground, too, each block has what is on the upper one.
+    /// Roads over each other: as part of the ground, too, each block has what is on the one that is seen from where the
+    /// camera is, whichever came first and however long ago.
     #[test]
     fn a_bridge_keeps_its_tracks_in_the_ground() {
         let b = Bubble { worn: 600_000, ..bubble([0.0; 2], 0.0, 15_000, FOR_GOOD) };
-        let line = |a: [f32; 2], b: [f32; 2], z: f32, n: u32, at: u64| Line { a, b, at, half: HALF, z: [high(z); 2], whose: Others, pressed: false, pass: Way::new(n).pass(), tread: [0, 7300] };
-        let below: Vec<Line> = (0..10).map(|i| line([i as f32 * 4.0 - 20.0, 0.0], [i as f32 * 4.0 - 16.0, 0.0], 1.0, 1, SINCE)).collect();
-        let above: Vec<Line> = (0..10).map(|i| line([0.0, i as f32 * 4.0 - 20.0], [0.0, i as f32 * 4.0 - 16.0], 6.5, 2, SINCE + 500)).collect();
-        for all in [[&below, &above], [&above, &below]] {
+        // The way it goes (0: to the east, 1: to the north), and how high.
+        let road = |way: usize, z: f32, n: u32| -> Vec<Line> {
+            (0..10).map(|i| {
+                let at = |i: usize| { let on = i as f32 * 4.0 - 20.0; if way == 0 { [on, 0.0] } else { [0.0, on] } };
+                Line { a: at(i), b: at(i + 1), at: SINCE + u64::from(n) * 500, half: HALF, z: [high(z); 2], whose: Others, pressed: false, pass: Way::new(n).pass(), tread: [0, 7300] }
+            }).collect()
+        };
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
             let mut store = Store::default();
             store.hold(b, SINCE);
-            all.into_iter().flatten().for_each(|l| store.add(*l));
-            let was = picture_of(&store, SINCE + 6000);
+            let roads = [(0, 1.0), (1, 6.5), (0, 12.0)];
+            order.into_iter().enumerate().flat_map(|(n, i)| road(roads[i].0, roads[i].1, n as u32 + 1)).for_each(|l| store.add(l));
+            // From above all of them, and from between.
+            let look = |store: &mut Store| [u16::MAX, Level::of(8.0), Level::of(3.0)].map(|seen| {
+                store.seen = seen;
+                picture_of(store, SINCE + 6000)
+            });
+            let was = look(&mut store);
             while store.all() > 0 {
                 store.next_count = 0;
                 store.settle(SINCE + 6000, usize::MAX);
             }
-            let is = picture_of(&store, SINCE + 6000);
-            assert!(was.press.iter().zip(&is.press).all(|(a, b)| a.abs_diff(*b) <= 2) && was.height.iter().zip(&is.height).all(|(a, b)| green(*a) == green(*b)));
-            let deep = [([10.0, 0.0], 0.0), ([0.0, 10.0], 1.57), ([10.0, 10.0], 0.0)].map(|(p, turn)| deepest_at(&is, p, turn, 0.1));
-            assert!(deep[0] > 190 && deep[1] > 190 && deep[2] == 0, "{deep:?}");
+            let is = look(&mut store);
+            for (n, (was, is)) in was.iter().zip(&is).enumerate() {
+                assert!(was.press.iter().zip(&is.press).all(|(a, b)| a.abs_diff(*b) <= 2) && was.height.iter().zip(&is.height).all(|(a, b)| green(*a) == green(*b)), "{order:?} {n}");
+                let deep = [([10.0, 0.0], 0.0), ([0.0, 10.0], 1.57), ([10.0, 10.0], 0.0)].map(|(p, turn)| deepest_at(is, p, turn, 0.1));
+                assert!(deep[0] > 190 && deep[1] > 190 && deep[2] == 0, "{deep:?}");
+                // To the east goes the one on top, or the one at the bottom.
+                assert_eq!(height_at(is, [10.0, 0.0]).map(|z| z.round()), Some([12.0, 1.0, 1.0][n]), "{order:?} {n}");
+                assert_eq!(height_at(is, [0.0, 10.0]).map(|z| z.round()), Some(6.0), "{order:?} {n}");
+            }
+            // Of more than there is room for the first ones stay as they are.
+            let had = store.layer.plots();
+            road(0, 20.0, 5).into_iter().for_each(|l| store.add(l));
+            while store.all() > 0 {
+                store.next_count = 0;
+                store.settle(SINCE + 6000, usize::MAX);
+            }
+            assert!(store.layer.plots() >= had);
+            let [_, middle, low] = look(&mut store);
+            assert!([&middle, &low].iter().all(|s| deepest_at(s, [10.0, 0.0], 0.0, 0.1) > 190), "{order:?}");
         }
     }
 
@@ -9261,7 +10378,7 @@ mod tests {
                 }
                 super::super::REAL.set(Some(start + Duration::from_millis(ms)));
                 t.follow(0x5000_0000, [0.0, -30.0, 5.0], SINCE + ms).into_iter().for_each(|l| store.add(l));
-                t.lost.drain(..).for_each(|p| _ = store.ends(p, SINCE + ms));
+                t.lost.drain(..).for_each(|(p, over)| _ = store.ends(p, over, SINCE + ms));
             }
             t.wheels.values().filter_map(Wheel::rest).for_each(|l| store.add(l));
             worn::WORN_NOW.store(0, Ordering::Relaxed);
@@ -9289,12 +10406,15 @@ mod tests {
         assert!(matches!(goes(6.0, 1.0, 300, 20.0, false), Went::Far(..)));
         assert_eq!(goes(6.0, 0.0, 300, 20.0, true), Went::On);
         assert_eq!([goes(1.6, 0.1, 80, 20.0, false), goes(0.3, 0.2, 5000, 0.0, false)], [Went::On; 2]);
-        assert_eq!(goes(13.0, 0.0, 300, 20.0, false), Went::Put(Why::Speed));
         assert_eq!(goes(13.0, 0.0, 650, 20.0, true), Went::Put(Why::Far));
         assert_eq!(goes(5.0, 3.5, 300, 20.0, false), Went::Put(Why::Aside));
-        assert_eq!(goes(19.0, 0.0, 640, 30.0, false), Went::Put(Why::Far));
+        // Straight on it may have been moved farther than it goes in that time, or less far; the player's own may not, and nobody a little aside.
+        assert!([(13.0, 300, 13), (2.0, 600, 2), (9.0, 100, 9), (19.0, 640, 19), (44.0, 1900, 44)].iter().all(|(on, ms, n)| matches!(goes(*on, 0.0, *ms, 20.0, false), Went::Far(_, parts) if parts == *n) || *on < 2.5 && goes(*on, 0.0, *ms, 20.0, false) == Went::On));
+        assert_eq!([goes(7.0, 0.0, 100, 20.0, true), goes(9.0, 1.2, 100, 20.0, false), goes(16.0, 0.0, 100, 20.0, false)], [Went::Put(Why::Speed); 3]);
+        assert_eq!([goes(19.0, 2.4, 640, 30.0, false), goes(46.0, 0.0, 1900, 20.0, false)], [Went::Put(Why::Far); 2]);
         assert_eq!(goes(1.5, 2.0, 120, 20.0, false), Went::Put(Why::Aside));
-        assert_eq!(went(&steps(14.0, 0.0), [1.0, 0.0], &Seen { looked: 1000, ..seen }, (1000, 1700), Some(20.0), false), Went::Put(Why::Late));
+        let late = |aside: f32, ms: u64| went(&steps(14.0, aside), [1.0, 0.0], &Seen { looked: 1000, ..seen }, (1000, 1000 + ms), Some(20.0), false);
+        assert!(matches!(late(0.0, 700), Went::Far(_, 14)) && [late(2.0, 700), late(0.0, 2100)] == [Went::Put(Why::Late); 2]);
         // Nothing is known of how fast it goes.
         assert_eq!(went(&steps(1.0, 0.0), [1.0, 0.0], &Seen::new(None, 1000), (1000, 1080), None, false), Went::Put(Why::Speed));
         // It stood: how long that is ago counts for nothing.
@@ -9303,17 +10423,17 @@ mod tests {
         assert_eq!(went(&steps(8.0, 0.0), [1.0, 0.0], &stood, (1000, 61_000), Some(0.0), false), Went::Put(Why::Speed));
         // The log is told of them, once a minute.
         let mut told = worn::MadeUp::default();
-        for (on, ms, fast) in [(6.0, 300, 20.0), (4.0, 200, 0.0), (13.0, 300, 20.0)] {
+        for (on, ms, fast) in [(6.0, 300, 20.0), (4.0, 200, 0.0), (16.0, 100, 20.0)] {
             told.count(&goes(on, 0.0, ms, 20.0, false), on, ms, Some(fast));
         }
         let says = told.says(5000).unwrap();
-        assert!(says.starts_with("2 ways between two looks made up (mean 5.0 m, longest 6.0 m, 300 ms at most), 1 refused: 0 of another vehicle, 0 too long ago, 0 too far, 1 not as fast") && says.contains("; 1 looks at one"), "{says}");
+        assert!(says.starts_with("2 ways between two looks made up (mean 5.0 m, longest 6.0 m, 300 ms at most), 1 refused: 0 too long ago, 0 too far, 1 not as fast") && says.contains("; 1 looks at one"), "{says}");
         told.count(&Went::Put(Why::Far), 90.0, 100, None);
         assert!(told.says(64_000).is_none() && told.says(65_000).is_some() && told.says(200_000).is_none());
     }
 
-    /// Where a car comes and goes 20 m from the camera the tracks of all its wheels begin and end bit by bit, and alike: also if
-    /// they come to the ground one after the other.
+    /// Where a car comes and goes some 35 m from the camera the tracks of all its wheels begin and end bit by bit, over half as many m,
+    /// and alike: also if they come to the ground one after the other.
     #[test]
     fn all_wheels_begin_and_end_alike() {
         for (late, speed) in [(0, 12.0), (40, 12.0), (130, 4.0)] {
@@ -9322,12 +10442,12 @@ mod tests {
             (t.bubble, t.with_marks, t.with_cars) = (b, false, false);
             STAY_NOW.iter().for_each(|s| s.store(15_000, Ordering::Relaxed));
             worn::WORN_NOW.store(600_000, Ordering::Relaxed);
-            let (start, mut store, end) = (Instant::now(), Store::default(), (24_000.0 / speed) as u64);
+            let (start, mut store, end) = (Instant::now(), Store::default(), (60_000.0 / speed) as u64);
             store.hold(b, SINCE);
             for ms in (0..end + 2500).step_by(10) {
                 says(speed, 7);
                 for (i, w) in CAR.iter().enumerate() {
-                    let p = wheel_at(([-12.0 + ms as f32 * 0.001 * speed, 0.0], 0.0), *w);
+                    let p = wheel_at(([-30.0 + ms as f32 * 0.001 * speed, 0.0], 0.0), *w);
                     crate::snow::native::there(wheel(i) + 0xA0, Contact { touch: u32::from(ms >= i as u64 * late), _other: [0; 3], at: [p[0], p[1], 0.0] });
                 }
                 if ms > end {
@@ -9335,15 +10455,16 @@ mod tests {
                 }
                 super::super::REAL.set(Some(start + Duration::from_millis(ms)));
                 t.follow(0x5000_0000, [0.0, -20.0, 5.0], SINCE + ms).into_iter().for_each(|l| store.add(l));
-                t.lost.drain(..).for_each(|p| _ = store.ends(p, SINCE + ms));
+                t.lost.drain(..).for_each(|(p, over)| _ = store.ends(p, over, SINCE + ms));
             }
             worn::WORN_NOW.store(0, Ordering::Relaxed);
             for now in [SINCE + end + 2500, SINCE + end + 2_000_000] {
                 let s = picture_of(&store, now);
-                let rows = [0.8, -0.8].map(|side| (0..400).map(|i| deepest_at(&s, [-18.0 + i as f32 * 0.1, side], 0.0, 0.1)).collect::<Vec<u8>>());
+                let rows = [0.8, -0.8].map(|side| (0..800).map(|i| deepest_at(&s, [-40.0 + i as f32 * 0.1, side], 0.0, 0.1)).collect::<Vec<u8>>());
                 for deep in &rows {
                     assert!(steps(deep).is_empty(), "{late}: {:?}", steps(deep));
-                    assert!(deep[..50].iter().chain(&deep[340..]).all(|d| *d <= UNSEEN) && deep[110..270].iter().all(|d| *d > 200), "{late}: {deep:?}");
+                    assert!(deep[..90].iter().chain(&deep[740..]).all(|d| *d <= UNSEEN), "{late}: {deep:?}");
+                    assert!((120..200).contains(&deep[170]) && deep[270..550].iter().all(|d| *d > 200) && (120..200).contains(&deep[650]), "{late}: {deep:?}");
                 }
                 let most = rows[0].iter().zip(&rows[1]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
                 assert!(late > 0 || most < 12, "{late}: {most}");
@@ -9393,13 +10514,383 @@ mod tests {
 
     /// Both pictures of what is there about the middle of the map, for the script that renders them with the pass's program.
     fn write_pictures(store: &Store, side: usize, now: u64, dir: &str, name: &str) {
-        let (near, mut far, half) = (picture_of(store, now), Some(Sheet::new([9000.0; 2], side, FADE, 15_000, now)), side as f32 * STEP * 0.5);
+        write_seen(store, side, now, dir, name, &[]);
+    }
+
+    /// The same, and the small one as it is handed over for who looks from each of these places: with the prints about him in words.
+    fn write_seen(store: &Store, side: usize, now: u64, dir: &str, name: &str, from: &[(&str, [f32; 2])]) {
+        let (near, mut far, half) = (picture_of(store, now), None, side as f32 * STEP * 0.5);
         Sheet::lay(&mut far, [0.0; 2], side, FADE, now, &store.around([-half; 2], half * 2.0));
-        let far = far.unwrap();
+        let mut far = far.unwrap();
+        if name.ends_with("exact") {
+            // Up to its edges.
+            (far.fade, far.banded) = (0.0, false);
+            (0..far.packed.len()).filter(|i| far.marked[*i]).collect::<Vec<_>>().into_iter().for_each(|i| _ = far.pack_block(i % (side / 4), i / (side / 4)));
+        }
+        write_picture(&far, &near, dir, name);
+        for (place, eye) in from {
+            let (mut near, mut soles) = (None, soles::Soles::default());
+            Sheet::lay(&mut near, *eye, NEAR_SIDE, 0.0, now, &store.around(eye.map(|v| v - NEAR_SPAN * 0.5), NEAR_SPAN));
+            let mut near = near.unwrap();
+            soles.look(*eye, true, now, |mid, by| store.soles(mid, by, now));
+            near.say(soles.said(near.from, near.side));
+            write_picture(&far, &near, dir, &format!("{name}@{place}"));
+        }
+    }
+
+    fn write_picture(far: &Sheet, near: &Sheet, dir: &str, name: &str) {
         std::fs::write(format!("{dir}/{name}.565"), near.fine.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         std::fs::write(format!("{dir}/{name}.bc1"), far.packed.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        let words: Vec<String> = tile_words(near.from, 0.0).iter().map(u32::to_string).collect();
-        std::fs::write(format!("{dir}/{name}.txt"), format!("{} {} {}\n{}", far.from[0], far.from[1], far.span(), words.join(" "))).unwrap();
+        let mut words = tile_words(near.from, 0.0);
+        words[11] |= near.thin << HOW_THIN.trailing_zeros() | WORN_THERE;
+        std::fs::write(format!("{dir}/{name}.txt"), format!("{} {} {}\n{}", far.from[0], far.from[1], far.span(), words.map(|w| w.to_string()).join(" "))).unwrap();
+    }
+
+    /// A busy street, a quiet one that crosses it and an alley, at noon, at the end of a night with snow and in the morning after: near
+    /// and far off, as the pass gets them.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn worn_streets_to_look_at() {
+        use paths::made::along;
+        use ruts::made::{left_at, paved, street};
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        let town = [street([-300.0, 0.0], [300.0, 0.0], [2, 2], 10), street([20.0, -300.0], [20.0, 300.0], [1, 1], 4), street([-40.0, -300.0], [-40.0, 300.0], [1, 1], 1), street([-20.0, -300.0], [-20.0, 300.0], [2, 2], 8)];
+        // Pavements along the first, one with more people, and along the quiet one.
+        let walks = [along([-120.0, -9.4], [120.0, -9.4], 3.2, 0.1, 5), along([-120.0, 9.4], [120.0, 9.4], 2.4, 0.1, 2), along([25.5, -100.0], [25.5, -11.0], 2.0, 0.1, 1), along([-29.0, -100.0], [-29.0, -11.0], 4.0, 0.1, 7), along([-14.0, 20.0], [14.0, 40.0], 2.6, 0.1, 4), along([-14.0, 50.0], [14.0, 50.0], 12.0, 0.1, 3)].concat();
+        let mut store = Store { ruts: paved(&town, &walks, [0.0; 2], 260.0), ..Store::default() };
+        let from = [("walk", [-50.0, -9.4]), ("feet", [-31.4, -8.0]), ("cross", [-8.0, -9.4]), ("corner", [22.0, -9.4]), ("side", [20.0, -34.0])];
+        for (name, left) in [("noon", left_at(12.0, [0.0; 2], 0.0)), ("night", left_at(29.0, [20.0, 34.0], 1.0)), ("morning", left_at(31.5, [20.0, 30.0], 1.0))] {
+            println!("{name}: {left:?}");
+            store.ruts.left = left;
+            write_seen(&store, 4096, SINCE, &dir, &format!("streets_{name}"), &from);
+        }
+        // Somebody drives across it at noon, and somebody walks.
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        let [_, its] = drive(|s| ([-32.0 + s * 0.8, -14.0 + s * 0.6], 0.6435), 48.0, 9.0, SINCE - 9000, Others, 600_000.into());
+        its.into_iter().for_each(|l| store.add(l));
+        for i in 0..40 {
+            let (on, side) = (i as f32 * 0.38, if i % 2 == 0 { 0.09 } else { -0.09 });
+            store.add(feet::print_at([-31.0 + side, -14.0 + on * 2.0, 0.0], [0.0, 1.0], [-0.03, 0.11], 0.0, SINCE - 5000, Others));
+        }
+        write_pictures(&store, 4096, SINCE, &dir, "streets_crossed");
+    }
+
+    /// A petrol station, awnings along a row of shops and a bridge over a busy street, at noon: with the ground below them dry, and as without that.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn roofs_to_look_at() {
+        use paths::made::{GROUND, ROOFED, meshes};
+        use ruts::made::{BASE, left_at, squares, station};
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        let road = |from: [f32; 3], to: [f32; 3], lanes: u8, ends: [u32; 2], busy: u8| {
+            let mut r = roads::Road::made(from, to, [lanes; 2]);
+            (r.ends, r.busy) = (ends, [busy; 2]);
+            r
+        };
+        let ways = roads::Network::made(&[road([-150.0, 0.0, 0.0], [150.0, 0.0, 0.0], 2, [1, 2], 10), road([150.0, 0.0, 0.0], [-150.0, 0.0, 0.0], 2, [2, 1], 10),
+            road([40.0, -150.0, 6.2], [40.0, 150.0, 6.2], 1, [3, 4], 8), road([40.0, 150.0, 6.2], [40.0, -150.0, 6.2], 1, [4, 3], 8)]);
+        // The ground: below the bridge, and on the north pavement below the awnings, which reach 1.6 m out from the shops at 10.9.
+        let below = |p: [f32; 2]| (p[0] - 40.0).abs() < 5.5 || (4.0..26.0).contains(&p[0]) && (9.3..10.9).contains(&p[1]);
+        let is_there = |p: [f32; 2]| !((p[0] + 30.0).abs() < 25.0 && (p[1] - 32.0).abs() < 25.0 && p[1] > 11.0) && !((0.0..30.0).contains(&p[0]) && p[1] > 10.9);
+        let mut mesh: Vec<_> = squares([[-80.0, -40.0], [100.0, 60.0]], 0.8, 0.0, |p| is_there(p).then(|| below(p)));
+        for (is, corners) in &mut mesh {
+            let y = (corners[0][1] + corners[2][1]) * 0.5;
+            if (7.9..10.9).contains(&y.abs()) {
+                *is = *is & ROOFED | 4;
+            }
+        }
+        // (Its yard lies behind the pavement.)
+        mesh.extend(station([-30.0, 32.0], 0.0).into_iter().filter(|(_, c)| c[0][1] >= 11.0));
+        mesh.extend(squares([[34.5, -40.0], [45.5, 60.0]], 2.5, 6.2, |_| Some(false)));
+        assert!(mesh.iter().any(|m| m.0 & GROUND == 0) && mesh.iter().any(|m| m.0 & ROOFED != 0));
+        meshes(BASE, &mesh);
+        let (mut laid, all) = (ruts::Laid::default(), std::cell::RefCell::new(ruts::Ruts::default()));
+        laid.roads(&ways);
+        laid.look(BASE, [0.0; 2], 1000);
+        assert!(laid.go_on([0.0; 2], 260.0, &|with| with(&mut all.borrow_mut()), &|| false));
+        let mut store = Store { ruts: all.into_inner(), seen: Level::of(2.0), ..Store::default() };
+        let from = [("station", [-30.0, 26.0]), ("shops", [14.0, 6.0]), ("bridge", [32.0, -2.0])];
+        for (name, roofs) in [("with", true), ("without", false)] {
+            store.ruts.left = left_at(12.0, [0.0; 2], 0.0).roofs(roofs);
+            write_seen(&store, 4096, SINCE, &dir, &format!("roofs_{name}"), &from);
+        }
+        (store.seen, store.ruts.left) = (Level::of(30.0), left_at(12.0, [0.0; 2], 0.0).roofs(true));
+        write_seen(&store, 4096, SINCE, &dir, "roofs_air", &from);
+    }
+
+    /// Streets on which the lanes change, meet and cross, about some of these places.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn lanes_that_change_to_look_at() {
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        for (name, at) in [("change", [100.0, -20.0]), ("join", [100.0, -100.0]), ("fork", [100.0, -170.0]), ("cross", [100.0, -290.0]), ("end", [330.0, -290.0]), ("bend", [360.0, -50.0])] {
+            let mut net = streets::made::town();
+            net.roads.iter_mut().for_each(|r| [&mut r.from, &mut r.to].into_iter().for_each(|p| (0..2).for_each(|k| p[k] -= at[k])));
+            let mut store = Store { ruts: ruts::made::of(&net, [0.0; 2], 260.0), ..Store::default() };
+            store.ruts.left = ruts::made::left_at(12.0, [0.0; 2], 0.0);
+            write_pictures(&store, 4096, SINCE, &dir, &format!("lanes_{name}"));
+        }
+    }
+
+    /// Pavements on which more and fewer people walk, with bends and ends, one that leads into another one, a narrow one and a square: as they are seen
+    /// from some places about at noon, at the end of a night with snow and in the morning after.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn pavements_to_look_at() {
+        use paths::made::along;
+        use ruts::made::{left_at, paved, street};
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        let walks = [
+            // One above the other with few, the usual number and the most of people.
+            along([-55.0, 4.0], [55.0, 4.0], 2.6, 0.1, 3), along([-55.0, 12.0], [55.0, 12.0], 2.6, 0.1, 0), along([-55.0, 24.0], [55.0, 24.0], 2.6, 0.1, 7),
+            along([-55.0, 34.0], [55.0, 38.0], 1.0, 0.1, 3), along([-55.0, 48.0], [55.0, 48.0], 5.0, 0.1, 3),
+            // Round a corner, one from another one, and a square with a way to it.
+            along([-55.0, -14.0], [-10.7, -14.0], 2.6, 0.1, 3), along([-12.0, -12.7], [-12.0, -55.0], 2.6, 0.1, 3),
+            along([0.0, -14.0], [55.0, -14.0], 2.6, 0.1, 3), along([28.0, -14.0], [28.0, -30.0], 2.2, 0.1, 3),
+            along([20.0, -38.0], [36.0, -38.0], 16.0, 0.1, 3), along([-55.0, -50.0], [-30.0, -30.0], 2.6, 0.1, 3),
+        ].concat();
+        let mut store = Store { ruts: paved(&[street([-300.0, -6.0], [300.0, -6.0], [1, 1], 9)], &walks, [0.0; 2], 260.0), ..Store::default() };
+        let from = [("three", [-30.0, 4.0]), ("none", [-30.0, 12.0]), ("all", [-30.0, 24.0]), ("narrow", [-30.0, 35.0]), ("wide", [-30.0, 48.0]), ("bend", [-22.0, -14.0]), ("fork", [18.0, -14.0]), ("square", [28.0, -24.0]), ("slant", [-50.0, -46.0]), ("end", [45.0, 4.0]), ("air", [0.0, -112.0])];
+        // And from some 30 m off the first ones.
+        let off = from[..3].iter().map(|(name, [x, y])| (format!("{name}_30"), [x - 26.0, y - 13.0])).collect::<Vec<_>>();
+        let from: Vec<(&str, [f32; 2])> = from.into_iter().chain(off.iter().map(|(name, p)| (name.as_str(), *p))).collect();
+        for (name, left) in [("noon", left_at(12.0, [0.0; 2], 0.0)), ("night", left_at(29.0, [20.0, 34.0], 1.0)), ("morning", left_at(31.5, [20.0, 30.0], 1.0))] {
+            store.ruts.left = left;
+            write_seen(&store, 4096, SINCE, &dir, &format!("walks_{name}"), &from);
+        }
+        // The first of them in twice as much snow.
+        let deep = [crate::settings::SNOW_STRENGTH, crate::settings::SNOW_CITY];
+        deep.into_iter().for_each(|i| crate::settings::choose(i, 6));
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        write_seen(&store, 4096, SINCE, &dir, "walks_deep", &from);
+        deep.into_iter().for_each(|i| _ = crate::settings::to_default(i));
+        // From above the first of them.
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        for high in [6, 9, 12, 25] {
+            store.seen = Level::of(high as f32);
+            write_seen(&store, 4096, SINCE, &dir, &format!("walks_{high}m"), &from[..3]);
+        }
+    }
+
+    /// A town two kilometres wide, from two regions round the camera: main streets every 160 m, quiet ones between, alleys, and a road across.
+    fn wide_town() -> Vec<roads::made::Street> {
+        use ruts::made::street;
+        let mut town = vec![street([-900.0, -700.0], [900.0, 820.0], [3, 3], 13)];
+        for i in -12..=12 {
+            let at = i as f32 * 80.0 + 11.0;
+            let (lanes, traffic) = if i % 2 == 0 { ([2, 2], 10) } else if i % 3 == 0 { ([1, 1], 1) } else { ([1, 1], 4) };
+            town.extend([street([-1000.0, at], [1000.0, at], lanes, traffic), street([at, -1000.0], [at, 1000.0], lanes, traffic)]);
+        }
+        town
+    }
+
+    /// What the outer part of a picture shows is the same whether it was moved there or made there, and what is within is as it would be without.
+    #[test]
+    fn streets_beyond_go_with_the_picture() {
+        use ruts::made::{BASE, left_at, paved, street};
+        let town = [street([-900.0, 3.0], [900.0, 3.0], [1, 1], 10), street([21.0, -900.0], [21.0, 900.0], [2, 2], 12), street([300.0, -900.0], [300.0, 900.0], [1, 1], 10)];
+        let mut store = Store { ruts: paved(&town, &[], [0.0; 2], 200.0), ..Store::default() };
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        store.add(Line { a: [-40.0, 50.0], b: [148.0, 50.0], at: SINCE, half: HALF, z: [0; 2], whose: Others, pressed: false, pass: 0, tread: [0; 2] });
+        let streets = ruts::Laid::default().far_off(BASE, [0.0; 2], 1000).unwrap();
+        let (side, half) = (2048, 1024.0 * STEP);
+        let lay = |sheet: &mut Option<Sheet>, mid: [f32; 2]| {
+            Sheet::lay(sheet, mid, side, FADE, SINCE, &store.around(mid.map(|v| v - half), half * 2.0));
+            let s = sheet.as_mut().unwrap();
+            assert!(s.banded && s.beyond.is_none());
+            let far = afar::known(Some(&streets), s.mid(), None);
+            s.show(afar::Beyond::of(side, s.mid(), Some(&streets), far, &store.ruts.left, 2));
+        };
+        let (mut moved, mut made) = (None, None);
+        lay(&mut moved, [0.0; 2]);
+        lay(&mut moved, [30.0, -22.0]);
+        lay(&mut made, moved.as_ref().unwrap().mid());
+        let (moved, made) = (moved.unwrap(), made.unwrap());
+        assert!(moved.from == made.from && moved.packed == made.packed);
+        // The track ends before the band, the street does not, and nothing lies beside it.
+        let row = side / 4;
+        let at = |x: f32, y: f32| ((x - made.from[0]) / STEP / 4.0) as usize + ((made.from[1] + half * 2.0 - y) / STEP / 4.0) as usize * row;
+        let red = |i: usize| unpack(made.packed[i]).into_iter().min().unwrap();
+        let ends = made.from[0] + half * 2.0 * (0.5 + 0.4375);
+        assert!(red(at(ends - 14.0, 50.0)) < 18 && red(at(ends - 0.3, 50.0)) >= 28, "{} {}", red(at(ends - 14.0, 50.0)), red(at(ends - 0.3, 50.0)));
+        assert!(red(at(ends - 0.3, 3.0 - 1.8 - 0.77)) < 8 && red(at(ends + 0.3, 3.0 - 1.8 - 0.77)) < 14);
+        assert!(red(at(ends + 0.3, 20.0)) == 31 && red(at(ends + 0.3, 50.0)) == 31);
+        // As tracks grow old, also where the band says something else than the ground there, that stays as it is.
+        let (mut made, had) = (made, moved.packed);
+        for i in 0..2000 {
+            made.tell(SINCE + 4_000_000 + i * 20, stays());
+            made.refresh(|from, span| store.around(from, span));
+        }
+        let of = |band: bool| (0..row * row).filter(|i| afar::Beyond::is_band(side, i % row, i / row) == band && made.packed[*i] != had[*i]).count();
+        assert!(of(false) > 100 && of(true) == 0, "{} {}", of(false), of(true));
+    }
+
+    /// In each size: nothing that lies on the ground where the band is gets into it, whatever draws it, and all else is as if it were made there.
+    #[test]
+    fn the_band_is_never_the_ground() {
+        use ruts::made::{BASE, left_at, paved, street};
+        for (side, _) in LENGTHS {
+            let (half, row) = (side as f32 * STEP * 0.5, side / 4);
+            // Along each edge there is one in the band and one before it.
+            let edges = [0.43, 0.47].into_iter().flat_map(|part| [-1.0, 1.0].map(|by| half * 2.0 * part * by));
+            let town: Vec<_> = edges.flat_map(|at| [street([-900.0, at], [900.0, at], [1, 1], 10), street([at, -900.0], [at, 900.0], [2, 1], 12)]).collect();
+            let mut store = Store { ruts: paved(&town, &[], [0.0; 2], half + 60.0), ..Store::default() };
+            store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+            let streets = ruts::Laid::default().far_off(BASE, [0.0; 2], 1000).unwrap();
+            let show = |s: &mut Sheet, left: &ruts::Left| s.show(afar::Beyond::of(side, s.mid(), Some(&streets), 1000.0, left, 2));
+            let lay = |sheet: &mut Option<Sheet>, store: &Store, mid: [f32; 2]| {
+                Sheet::lay(sheet, mid, side, FADE, SINCE, &store.around(mid.map(|v| v - half), half * 2.0));
+                let s = sheet.as_mut().unwrap();
+                assert!((0..row * row).all(|i| !afar::Beyond::is_outer(side, i % row, i / row) || s.packed[i] == WHITE), "nothing till it is known");
+                show(s, &store.ruts.left);
+            };
+            let mut moved = None;
+            [[0.0; 2], [40.0, -25.0], [-30.0, 35.0]].iter().for_each(|mid| lay(&mut moved, &store, *mid));
+            let (mut made, mut s) = (None, moved.unwrap());
+            lay(&mut made, &store, s.mid());
+            assert!(made.unwrap().packed == s.packed, "{side}");
+            // Wheels, a wind, less traffic, another level and all of it drawn anew: right on both sides of where the band begins.
+            let had = s.packed.clone();
+            let [x, y] = s.mid();
+            for (i, by) in [0.41, 0.44, 0.48].into_iter().flat_map(|part| [-1.0, 1.0].map(|by| half * 2.0 * part * by)).enumerate() {
+                for (a, b) in [([x - half, y + by], [x + half, y + by + 1.0]), ([x + by, y - half], [x + by, y + half])] {
+                    let l = Line { a, b, at: SINCE, half: HALF, z: [high(if i % 2 == 0 { 0.0 } else { 9.0 }); 2], whose: Others, pressed: false, pass: 0, tread: [0; 2] };
+                    store.add(l);
+                    assert!(s.draw(&l));
+                }
+                for w in store.blow(&wind::Gust { by: 0, mid: [x + by, y - by], z: 0.0, wind: 1.0, passed: 0.5, now: SINCE }, 30_000) {
+                    s.sweep(&w, true);
+                }
+            }
+            let others = |s: &Sheet, band: bool| (0..row * row).filter(|i| afar::Beyond::is_band(side, i % row, i / row) == band && s.packed[*i] != had[*i]).count();
+            assert!(others(&s, true) == 0 && others(&s, false) > 500, "{side}: {} {}", others(&s, true), others(&s, false));
+            (store.seen, store.ruts.left) = (Level::of(2.0), left_at(5.0, [1.0, 5.0], 1.0));
+            s.see(store.seen);
+            s.wear(store.ruts.left);
+            for _ in 0..parts(FADE).pow(2) {
+                s.due = 0;
+                s.refresh(|from, span| store.around(from, span));
+            }
+            assert_eq!(others(&s, true), 0, "{side}");
+            // Once it is made anew it has less traffic, too.
+            show(&mut s, &store.ruts.left);
+            assert!(others(&s, true) > 100);
+        }
+    }
+
+    /// With little memory the small picture goes over into blocks as it is first handed over, all drawn: worn streets are as bare in it then as in one
+    /// that was in blocks before, and the snow beside is about as dirty. (Clean snow of which less is left is not known for that of a street any more.)
+    #[test]
+    fn worn_streets_go_over_into_blocks() {
+        use ruts::made::{left_at, paved, street};
+        let mut store = Store { ruts: paved(&[street([-70.0, 0.0], [70.0, 0.0], [1, 1], 15)], &[], [0.0; 2], 60.0), ..Store::default() };
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        let found = store.around([-60.0; 2], 120.0);
+        let mut s = None;
+        Sheet::lay(&mut s, [0.0; 2], NEAR_SIDE, 0.0, SINCE, &found);
+        let mut s = s.unwrap();
+        let is_clean: Vec<bool> = s.dirt.iter().map(|d| d & DIRTS == 0).collect();
+        s.in_blocks();
+        let mut before = Sheet::new([0.0; 2], NEAR_SIDE, 0.0, stays(), SINCE);
+        before.in_blocks();
+        before.wear(found.left);
+        before.wears(&found.ruts, true);
+        let (bare, dirty) = (|c: &u8| f32::from(*c) <= EDGE * 255.0, |s: &Sheet| s.cover.iter().filter(|c| how_dirty(**c).is_some()).count());
+        assert!(before.cover.iter().filter(|c| bare(c)).count() > 5000 && dirty(&before) > 5000 && dirty(&s).abs_diff(dirty(&before)) * 50 < dirty(&before), "{} {}", dirty(&s), dirty(&before));
+        for (i, (a, b)) in s.cover.iter().zip(&before.cover).enumerate() {
+            assert!((bare(a) == bare(b) || a.abs_diff(*b) < 4) && (is_clean[i] || a.abs_diff(*b) <= DIRTIER * 7), "{i}: {a} and {b}");
+        }
+        assert!(s.deep == before.deep && s.marked == before.marked && s.dry.iter().any(|d| d >> THIN_FAR != 0));
+        assert!(s.dry.iter().zip(&before.dry).all(|(a, b)| a & b == *a));
+    }
+
+    /// Where traffic wore the snow of a street thin, and in the slush beside that, cars that roll there leave as much of it in the large picture as in the small one:
+    /// half of it is told, once, and not once more for what they press. (What a second one takes at the side of a track is left out: tracks do not get bare here.)
+    /// Where the snow is only dirty a track is a dent in both.
+    #[test]
+    fn cars_leave_thin_snow_as_light_from_afar() {
+        use ruts::made::{left_at, paved, street};
+        let car = |y: f32, turn: f32, i: u64| drive(move |s| ([s * turn.cos() - 45.0, y + s * turn.sin()], turn), 90.0, 12.0, SINCE - 20_000 + i * 900, Others, 600_000.into())[1].clone();
+        let lines: Vec<Vec<Line>> = (0..8).map(|i| car(-3.6 + i as f32 * 0.9, 0.0, i)).chain([car(-6.0, 0.14, 8)]).collect();
+        let mut looked = [0; 2];
+        NEVER_BARE.store(true, Ordering::Relaxed);
+        for (busy, hour) in [5, 6, 7, 9].into_iter().flat_map(|busy| [30.0, 31.0, 32.0, 33.5, 36.0].map(|hour| (busy, hour))) {
+            let mut store = Store { ruts: paved(&[street([-70.0, 0.0], [70.0, 0.0], [1, 1], busy)], &[], [0.0; 2], 60.0), ..Store::default() };
+            store.ruts.left = left_at(hour, [20.0, 30.0], 1.0);
+            lines.iter().flatten().for_each(|l| store.add(*l));
+            let of = |side: usize, fade: f32| {
+                let (mut s, half) = (None, side as f32 * STEP * 0.5);
+                Sheet::lay(&mut s, [0.0; 2], side, fade, SINCE, &store.around([-half; 2], half * 2.0));
+                s.unwrap()
+            };
+            let (near, far) = (of(NEAR_SIDE, 0.0), of(2048, FADE));
+            let by = [0, 1].map(|i| ((near.from[i] - far.from[i]) / STEP).round() as usize);
+            let (mut all, mut odd) = (0, 0);
+            for (x, y) in (0..NEAR_SIDE).flat_map(|y| (0..NEAR_SIDE).map(move |x| (x, y))) {
+                let (n, [u, v]) = (y * NEAR_SIDE + x, [x + by[0], y + 2048 - NEAR_SIDE - by[1]]);
+                let f = v * 2048 + u;
+                if far.deep[f] > 100 || f32::from(near.cover[n]) <= EDGE * 255.0 {
+                    continue;
+                }
+                let (cover, press) = near.seen(n, near.press[n], false);
+                let (is, told) = (red_of(cover), red_of(afar(far.deep[f], far.first[f], far.cover[f], far.is_thin(u, v))));
+                // A red of 6 to 8 looks there as one of 13 to 15 does near by, and less as bare ground. Dirt makes it one less.
+                if near.dirt[n] / 16 == 15 {
+                    assert!(press == 255 && (is.max(13) - 8..=is.max(13) - 6).contains(&told), "{busy} {hour}: {is} near by, {told} far off");
+                    looked[usize::from(how_dirty(far.cover[f]).is_none())] += 1;
+                }
+                // (Between slush and dirty snow a track goes over from the one to the other near by.)
+                let is_thin = is < 16 && !(red_of(press) < 31 && press < 128 && cover >= LEFT_DEEP);
+                (all, odd) = (all + 1, odd + usize::from(is_thin != (told < 10)));
+            }
+            println!("{busy} {hour}: {odd} of {all} differ");
+            assert!(odd * 20 < all, "{busy} {hour}: {odd} of {all} differ");
+        }
+        NEVER_BARE.store(false, Ordering::Relaxed);
+        assert!(looked.iter().all(|n| *n > 1000), "{looked:?}");
+    }
+
+    /// The large picture of a town with the streets beyond it, and as large a one as there is with all of them as they are: as the pass gets them.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn a_town_to_look_at_from_the_air() {
+        use ruts::made::{BASE, left_at, paved};
+        let dir = std::env::var("PICTURES").unwrap_or("/tmp".into());
+        let mut store = Store { ruts: paved(&wide_town(), &[], [0.0; 2], 380.0), ..Store::default() };
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        write_pictures(&store, 6144, SINCE, &dir, "air_exact");
+        let mut laid = ruts::Laid::default();
+        let from = Instant::now();
+        let streets = laid.far_off(BASE, [0.0; 2], 1000).unwrap();
+        println!("{} pieces in {:?}, known for {} m", streets.pieces.len(), from.elapsed(), afar::known(Some(&streets), [0.0; 2], None));
+        for (side, name) in [(2048, "air_low"), (4096, "air_high")] {
+            let (mut s, half) = (None, side as f32 * STEP * 0.5);
+            Sheet::lay(&mut s, [0.0; 2], side, FADE, SINCE, &store.around([-half; 2], half * 2.0));
+            let mut s = s.unwrap();
+            let from = Instant::now();
+            let beyond = afar::Beyond::of(side, s.mid(), Some(&streets), afar::known(Some(&streets), s.mid(), None), &store.ruts.left, 2);
+            let made = from.elapsed();
+            s.show(beyond);
+            println!("{side}: made in {made:?}, shown in {:?}", from.elapsed() - made);
+            write_picture(&s, &picture_of(&store, SINCE), &dir, name);
+        }
+    }
+
+    /// The small picture can be there before the game asks for the pass, and it is known only then whether ours draws: from then on it has what that
+    /// one takes. Dirty snow is in the blue, which the game's own shader has for the snow on what is not ground.
+    #[test]
+    fn the_small_picture_is_for_the_shader_that_draws() {
+        use ruts::made::{left_at, paved, street};
+        let mut store = Store { ruts: paved(&[street([-70.0, 0.0], [70.0, 0.0], [1, 1], 15)], &[], [0.0; 2], 60.0), ..Store::default() };
+        store.ruts.left = left_at(12.0, [0.0; 2], 0.0);
+        let mut s = None;
+        let dirty = [true, false, true].map(|plain| {
+            super::super::FINISHED.store(plain, Ordering::Release);
+            Sheet::lay(&mut s, [0.0; 2], NEAR_SIDE, 0.0, SINCE, &store.around([-60.0; 2], 120.0));
+            s.as_ref().unwrap().fine.iter().filter(|c| **c & 31 < u16::from(DIRTS)).count()
+        });
+        super::super::FINISHED.store(false, Ordering::Release);
+        assert!(dirty[0] == 0 && dirty[1] > 5000 && dirty[2] == 0, "{dirty:?}");
     }
 
     /// Lanes many cars went on, in the bubble and out of it, as the pass gets them.

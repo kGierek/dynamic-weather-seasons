@@ -11,12 +11,16 @@
 //! what the game had there is kept here, and what is to be there is worked out from that alone, whatever was
 //! chosen before. Nothing of ours is ever taken for the game's. While it is blood the colour is the blood's, and
 //! only the size goes by the choice.
+//!
+//! And rain that falls as ever in a game that is slowed ([`Falls`]) is to look like that, too: so its drops are as long
+//! as they were before they fell so many times as fast, and are not drawn for slow motion. Splashes are over as soon as ever.
 
 use super::blood::{RAINS, SWALLOWS, THIN, THROWS, float, red, thick};
 use super::drops::Record;
 use super::flakes::{KIND_LEN, Mem, NEAR_COPY, RISE_COPY, RVA_KINDS};
 use super::showers::LONGER;
 use crate::settings::{CHOICES, RAIN_SEEN};
+use crate::slow::Falls;
 
 /// What a choice makes of the rain.
 pub(super) struct Step {
@@ -57,12 +61,18 @@ const STILL: [usize; 2] = [0x108, 0x10C];
 const LEAST: f32 = 0.01;
 
 /// What stands there for drops that are so many times as wide and as long as the game's `own`: (where, what). So they
-/// are no larger than those in a picture that stands still.
-pub(super) fn still(own: &Record, by: [f32; 2]) -> [(usize, f32); 2] {
+/// are no larger than those in a picture that stands still. `ever`: so much of all that is taken back ([`Falls::ever`]).
+pub(super) fn still(own: &Record, by: [f32; 2], ever: f32) -> [(usize, f32); 2] {
     std::array::from_fn(|i| {
         let is = float(own, STILL[i]);
-        (STILL[i], if is >= LEAST { (is / by[i]).max(LEAST) } else { is })
+        let still = (is / by[i]).max(LEAST);
+        (STILL[i], if is >= LEAST { still + (1.0 - still) * ever } else { is })
     })
+}
+
+/// How much longer a drop gets with its speed, for one that falls so many times as fast and is to be as long.
+pub(super) fn faster([most, from, by]: [f32; 3], times: f32) -> [f32; 3] {
+    [most, from * times, by / times]
 }
 
 /// How much longer a drop gets with its speed, where rain is to be seen better: as much as the game's at the most and
@@ -83,8 +93,10 @@ pub(super) fn word(choice: u8) -> &'static str {
     CHOICES[RAIN_SEEN].choices.get(usize::from(choice)).unwrap_or(&"?")
 }
 
-/// What the shaders know of a kind: which others come of it where it lands (-1: none).
+/// What the shaders know of a kind: which others come of it where it lands (-1: none), and how long one is there (from,
+/// to, in s).
 const COMES: [usize; 4] = [0x00, 0x04, 0x08, 0x0C];
+const LIVES: [usize; 2] = [0x20, 0x24];
 
 /// One kind that is looked after: its place in the table, and all the game had there.
 struct Kind {
@@ -105,6 +117,9 @@ pub(super) struct Rain {
     /// The copy they are in, and what they are made into there: blood or not, and which choice.
     copy: usize,
     is: (bool, u8),
+    /// How it falls now, set before each look; and what they were made for.
+    pub(super) falls: Falls,
+    fell: Falls,
     /// Which of them is looked at next.
     next: usize,
 }
@@ -116,31 +131,32 @@ impl Rain {
     pub(super) fn look(&mut self, base: usize, to: (bool, u8), copy: usize, m: &Mem, io: impl Fn(usize, &[(usize, u32)]) -> Option<Record>) {
         if copy != self.copy {
             // Made anew: all is the game's own there.
-            *self = Rain { copy, ..Rain::default() };
+            *self = Rain { copy, falls: self.falls, ..Rain::default() };
         }
+        let falls = self.falls;
         if self.kinds.is_empty() {
-            if to != OWN {
+            if to != OWN || falls != Falls::PLAIN {
                 self.kinds = rains(base, m, &io).unwrap_or_default();
             }
             if self.kinds.is_empty() {
                 return;
             }
         }
-        let was = std::mem::replace(&mut self.is, to);
+        let (was, fell) = (std::mem::replace(&mut self.is, to), std::mem::replace(&mut self.fell, falls));
         // Nobody else writes there, as far as is known. But the copy of another world can lie where the last one's did.
         // So those that fall are looked at each time, and of the others one, or all where ours is gone from those.
-        let mut all = was != to;
+        let mut all = was != to || fell != falls;
         for kind in self.kinds.iter_mut().filter(|k| k.falls) {
-            all |= kind.make(to, &io);
+            all |= kind.make(to, falls, &io);
         }
         self.next = (self.next + 1) % self.kinds.len();
         for (_, kind) in self.kinds.iter_mut().enumerate().filter(|(i, k)| !k.falls && (all || !k.done || *i == self.next)) {
-            kind.make(to, &io);
+            kind.make(to, falls, &io);
         }
         if was != to {
             self.say(was);
         }
-        if to == OWN && self.kinds.iter().all(|k| k.done) {
+        if to == OWN && falls == Falls::PLAIN && self.kinds.iter().all(|k| k.done) {
             self.kinds.clear();
         }
     }
@@ -172,12 +188,19 @@ impl Rain {
 
 impl Kind {
     /// What it is to have that is not the game's own: (where, what).
-    fn wanted(&self, (blood, choice): (bool, u8)) -> Vec<(usize, u32)> {
+    fn wanted(&self, (blood, choice): (bool, u8), falls: Falls) -> Vec<(usize, u32)> {
         let mut to = if blood { red(&self.own) } else { Vec::new() };
-        if let Some(step) = step(choice).filter(|_| self.falls) {
-            let size = [(NEAR_COPY, step.near), (RISE_COPY, 0.0)].into_iter().chain(still(&self.own, [step.near; 2]));
-            let long = soon(&self.own).into_iter().flat_map(|to| LONGER.into_iter().zip(to));
-            to.extend(size.chain(long).map(|(at, v)| (at, v.to_bits())));
+        let step = step(choice).filter(|_| self.falls);
+        if self.falls && (step.is_some() || falls != Falls::PLAIN) {
+            let still = still(&self.own, [step.map_or(1.0, |s| s.near); 2], falls.ever);
+            let own = || (falls != Falls::PLAIN).then(|| LONGER.map(|at| float(&self.own, at)));
+            let long = step.and_then(|_| soon(&self.own)).or_else(own).map(|long| faster(long, falls.times));
+            to.extend(still.into_iter().chain(long.into_iter().flat_map(|to| LONGER.into_iter().zip(to))).map(|(at, v)| (at, v.to_bits())));
+        } else if falls != Falls::PLAIN {
+            to.extend(LIVES.map(|at| (at, (float(&self.own, at) / falls.times).to_bits())));
+        }
+        if let Some(step) = step {
+            to.extend([(NEAR_COPY, step.near), (RISE_COPY, 0.0)].map(|(at, v)| (at, v.to_bits())));
             if !blood {
                 let thick = thick(&self.own);
                 let by = if thick >= THIN { STORM / thick } else { 1.0 };
@@ -190,8 +213,8 @@ impl Kind {
 
     /// Puts that in where it is not, and the game's own where ours still is and is not to be any more. What
     /// somebody else put there stays. Whether there was anything to put.
-    fn make(&mut self, to: (bool, u8), io: &impl Fn(usize, &[(usize, u32)]) -> Option<Record>) -> bool {
-        let to = self.wanted(to);
+    fn make(&mut self, to: (bool, u8), falls: Falls, io: &impl Fn(usize, &[(usize, u32)]) -> Option<Record>) -> bool {
+        let to = self.wanted(to, falls);
         let put: Option<Vec<(usize, u32)>> = io(self.at, &[]).map(|is| {
             let gone = self.ours.iter().filter(|(at, v)| is[at / 4] == *v && to.iter().all(|t| t.0 != *at));
             gone.map(|(at, _)| (*at, self.own[at / 4])).chain(to.iter().copied()).filter(|(at, v)| is[at / 4] != *v).collect()
@@ -412,9 +435,59 @@ mod tests {
         let mut odd = games()[RAINSTORM];
         for v in [0.0f32, -1.0, 0.005, f32::NAN] {
             odd[0x10C / 4] = v.to_bits();
-            assert_eq!(still(&odd, [2.0; 2]).map(|(at, v)| (at, v.to_bits())), [(0x108, 2.0f32.to_bits()), (0x10C, v.to_bits())]);
+            for ever in [0.0f32, 0.5, 1.0] {
+                assert_eq!(still(&odd, [2.0; 2], ever).map(|(at, v)| (at, v.to_bits())), [(0x108, (2.0 - ever).to_bits()), (0x10C, v.to_bits())]);
+            }
         }
-        assert_eq!(still(&games()[RAINSTORM], [1.0, 1000.0]), [(0x108, 4.0), (0x10C, LEAST)]);
+        assert_eq!(still(&games()[RAINSTORM], [1.0, 1000.0], 0.0), [(0x108, 4.0), (0x10C, LEAST)]);
+    }
+
+    /// In a game that is slowed while a weather is picked a drop is drawn as it is at full speed, with any choice, and on the
+    /// way there no more is taken back than of the game's slowness. Its splashes are over as soon as ever. Afterwards all
+    /// is the game's own again, to the word.
+    #[test]
+    fn in_a_slowed_game_rain_looks_as_ever() {
+        let times = |r: &Record, speed: f32| {
+            let [most, from, by] = LONGER.map(|at| float(r, at));
+            1.0 + ((speed - from) * by).clamp(0.0, 1.0) * (most - 1.0)
+        };
+        let look = |r: &Record, goes: f32, speed: f32| {
+            let [wide, long] = STILL.map(|at| float(r, NEAR_COPY) * (float(r, at) + goes * (1.0 - float(r, at))));
+            [wide, long * times(r, speed)]
+        };
+        for (choice, blood) in (0..=STEPS.len() as u8).flat_map(|choice| [(choice, false), (choice, true)]) {
+            let (copy, mut r) = (Copy::new(), Rain::default());
+            copy.look(&mut r, (blood, choice), 1);
+            let ever = copy.is.borrow().clone();
+            for (goes, rain) in [(0.1f32, 1.0f32), (0.1, 0.4), (0.5, 1.0), (0.75, 0.9), (0.1, 1.0)] {
+                r.falls = Falls { times: rain / goes, ever: (rain - goes) / (1.0 - goes) };
+                copy.look(&mut r, (blood, choice), 1);
+                let (is, puts) = (copy.is.borrow().clone(), copy.puts.get());
+                for (kind, speed) in FALLS.into_iter().flat_map(|kind| [2.0f32, 4.0, 6.0, 9.0].map(|speed| (kind, speed))) {
+                    let ([wide, long], [as_wide, as_long]) = (look(&is[kind], goes, speed * r.falls.times), look(&ever[kind], rain, speed));
+                    assert!((wide / as_wide - 1.0).abs() < 1.0e-3 && (long / as_long - 1.0).abs() < 1.0e-3, "{kind} {choice} {goes} {rain} {speed}: {wide} {long} for {as_wide} {as_long}");
+                }
+                for (kind, (is, ever)) in is.iter().zip(&ever).enumerate() {
+                    let splash = [7, 8, 9].contains(&kind);
+                    let by = if splash { r.falls.times } else { 1.0 };
+                    assert!(LIVES.iter().all(|at| (float(is, *at) * by - float(ever, *at)).abs() < 1.0e-5), "{kind}");
+                    let other: Vec<usize> = (0..is.len()).map(|i| i * 4).filter(|at| is[at / 4] != ever[at / 4]).collect();
+                    let may: &[usize] = if splash { &LIVES } else if FALLS.contains(&kind) { &[0x54, 0x58, 0x108, 0x10C] } else { &[] };
+                    assert!(other.iter().all(|at| may.contains(at)), "{kind}: {other:x?}");
+                }
+                (0..20).for_each(|_| copy.look(&mut r, (blood, choice), 1));
+                assert_eq!((copy.is.borrow().clone(), copy.puts.get()), (is, puts), "put in once");
+            }
+            // The world is another one meanwhile, with a copy of its own.
+            *copy.is.borrow_mut() = games();
+            copy.look(&mut r, (blood, choice), 2);
+            assert_ne!(*copy.is.borrow(), ever);
+            r.falls = Falls::PLAIN;
+            copy.look(&mut r, (blood, choice), 2);
+            assert_eq!(*copy.is.borrow(), ever, "{choice} {blood}");
+            copy.look(&mut r, OWN, 2);
+            assert_eq!((copy.is.borrow().clone(), r.kinds.len()), (games(), 0));
+        }
     }
 
     /// Whatever it is, the colour is the blood's while it is blood and the size goes by the choice, from one look to

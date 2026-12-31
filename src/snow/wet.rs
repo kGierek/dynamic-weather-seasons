@@ -7,7 +7,7 @@
 //! ([`Ground`]). And it gets wet and dries by the frames, not by the game's clock ([`Shown`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::super::{rd, rd_all, wr};
 use super::{RVA_ROWS, RVA_SLOTS, RVA_SLOTS_PER, RVA_WHEELS, fnv1a};
@@ -122,6 +122,16 @@ static NO_FILM: AtomicBool = AtomicBool::new(false);
 /// the game's.
 static MOST: [AtomicU16; 2] = [const { AtomicU16::new(ONE) }; 2];
 
+/// The last frame's least and most of how wet the ground is and from how wet on a film stands on it, two bytes each, as the
+/// picture has them; and how wet the map may be ([`Shown::map`]).
+static GROUND: AtomicU64 = AtomicU64::new(0);
+static ON_MAP: AtomicU32 = AtomicU32::new(0);
+/// How bright the asphalt is when all wet, against a dry one.
+const WET_IS: f32 = 1.0 / 2.3;
+/// The steps of [`bared`]: how much darker it gets, and how smooth it is (of 15).
+const DARKER: f32 = 1.0 / 80.0;
+const SMOOTH: u32 = 7;
+
 /// The game's `limits`, for a ground with no puddles and never wetter than where the `film` begins:
 /// it is nearly as dark then as when all wet. If that is no number from 0 to 1, it is not what it is
 /// taken for: a dry ground.
@@ -146,6 +156,39 @@ fn limited(limits: u64, film: u16, most: [u16; 2], lies: bool) -> u64 {
 /// A number from 0 to 1 in two bytes. (The very smallest come out a little smaller still.)
 fn half(v: f32) -> u16 {
     (v.clamp(0.0, 1.0).to_bits() >> 13).saturating_sub(112 << 10) as u16
+}
+
+/// Such a number as one of four bytes.
+fn whole(v: u16) -> f32 {
+    if v == 0 { 0.0 } else { f32::from_bits((u32::from(v) + (112 << 10)) << 13) }
+}
+
+/// What the snow's pass is told of the ground that tracks bared: it is wet from the snow that melted there. How much darker than
+/// it is drawn, in 6 bits, and then how smooth what is wet of it is, in 4: as long as that is not 0 the snow beside it is dirty where it says so.
+/// 0: all of it stays as it is.
+///
+/// The game's own water comes on after the snow, and only from a weather with rain, or snow, till that has dried
+/// ([`Ground`]). With it the asphalt is as dark as a wet one already. So as much is missing as it is less wet than that.
+pub(super) fn bared() -> u32 {
+    if !shows() {
+        return 0;
+    }
+    let ground = GROUND.load(Ordering::Acquire);
+    let [least, most, film] = [0, 16, 32].map(|by| whole((ground >> by) as u16));
+    let wet = f32::from_bits(ON_MAP.load(Ordering::Acquire)).min(most).max(least);
+    missing(if film > 0.0 { wet / film } else { 1.0 })
+}
+
+/// Whether that is to be seen.
+pub(super) fn shows() -> bool {
+    ORIG_FILL.load(Ordering::Acquire) != 0 && crate::settings::value(crate::settings::WET_ASPHALT) != 0
+}
+
+/// The same for a ground that is `wet`: at 1 a film would stand on it, and it is as dark as it gets.
+fn missing(wet: f32) -> u32 {
+    let is = 1.0 - (1.0 - WET_IS) * wet.clamp(0.0, 1.0);
+    let steps = ((1.0 - WET_IS / is) / DARKER).round() as u32;
+    steps | SMOOTH << 6
 }
 
 /// How much the ground on the graphics card's map dries in a second, at the least: so what is taken for it is never less
@@ -257,6 +300,7 @@ unsafe fn my_fill(to: *mut u8) {
         let game = limits.read_unaligned();
         let most = [&MOST[0], &MOST[1]].map(|m| m.load(Ordering::Acquire));
         let ours = limited(game, film, most, NO_FILM.load(Ordering::Acquire));
+        GROUND.store(ours >> 32 | u64::from(film) << 32, Ordering::Release);
         if ours != game {
             limits.write_unaligned(ours);
         }
@@ -317,6 +361,7 @@ impl Ground {
         let was = shown.wet[1];
         *shown = shown.after(passed, crate::settings::roads());
         MOST.iter().zip(shown.most()).for_each(|(m, most)| m.store(half(most), Ordering::Release));
+        ON_MAP.store(shown.map[1].to_bits(), Ordering::Release);
         let road = shown.wet[1];
         let unseen = passed.anew || passed.left_out;
         if unseen && (was, road) != (0.0, 0.0) {
@@ -407,6 +452,26 @@ fn left(was: f32, is: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the game's own water on it after that, the asphalt in the tracks is always as dark as a wet one. The steps are too
+    /// small to be seen, and all of them fit into what the pass is told.
+    #[test]
+    fn bared_ground_is_as_dark_as_a_wet_one_in_any_weather() {
+        let game = |wet: f32| 1.0 - (1.0 - WET_IS) * wet;
+        let mut was = 64;
+        for i in 0..=1000 {
+            let wet = i as f32 / 1000.0;
+            let told = missing(wet);
+            let steps = told & 63;
+            assert!(((1.0 - steps as f32 * DARKER) * game(wet) - WET_IS).abs() < DARKER * 0.51, "{wet}: {steps}");
+            assert!(steps <= was && was - steps <= 1 || i == 0, "{wet}: {steps} after {was}");
+            assert_eq!(told >> 6, SMOOTH, "{wet}"); // else the snow beside it is clean
+            was = steps;
+        }
+        assert_eq!((missing(0.0) & 63, missing(1.0) & 63, missing(7.0) & 63), (45, 0, 0));
+        assert_eq!([0x3C00, 0x3800, 0x0000].map(whole), [1.0, 0.5, 0.0]);
+        assert!([0.15f32, 0.01, 0.9].iter().all(|v| (whole(half(*v)) - v).abs() < 0.001));
+    }
 
     /// What is told the hook is the same for all: one test at a time.
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -606,10 +671,11 @@ mod tests {
     /// the first rain and in every other one. Nothing jumps meanwhile.
     #[test]
     fn it_gets_wet_and_dries_by_the_clock() {
-        use crate::settings::{ROADS_DRY, ROADS_WET, step};
+        use crate::settings::{DRY_BY_WEATHER, ROADS_DRY, ROADS_WET, WET_BY_WEATHER, choose, step};
         let _turn = Turn::now();
         for (wet, dry, [wets, dries]) in [(0, 0, [WETS, DRIES]), (1, -2, [10.0 * MIN, 15.0 * MIN]), (6, 4, [HOUR, 2.0 * HOUR])] {
             crate::settings::reset();
+            [WET_BY_WEATHER, DRY_BY_WEATHER].iter().for_each(|&i| choose(i, 0));
             step(ROADS_WET, wet);
             step(ROADS_DRY, dry);
             assert_eq!(crate::settings::roads(), [wets, dries]);
@@ -851,13 +917,14 @@ mod tests {
     /// seen, not at once to where the clock has it.
     #[test]
     fn a_road_seen_dry_gets_wet_from_there() {
-        use crate::settings::{ROADS_DRY, step};
+        use crate::settings::{DRY_BY_WEATHER, ROADS_DRY, choose, step};
         let _turn = Turn::now();
-        // Three hours, twice as long without sun; a day of 400%.
+        // Three hours in any weather; a day of 400%.
+        choose(DRY_BY_WEATHER, 0);
         step(ROADS_DRY, 5);
         let mut card = Card::rainy();
         card.pace = 60.0 / 5.7 / 4.0;
-        let of = |card: &Card, rain: f32| Passed { sec: Card::FRAME, clock: Card::FRAME * card.pace, rain, dries: 0.5, ..Passed::default() };
+        let of = |card: &Card, rain: f32| Passed { sec: Card::FRAME, clock: Card::FRAME * card.pace, rain, ..Passed::default() };
         for _ in 0..(30.0 * MIN / Card::FRAME) as usize {
             card.frame(of(&card, 0.0));
         }

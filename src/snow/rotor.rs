@@ -46,13 +46,14 @@ const CODE: [(usize, usize, u64); 19] = [
 /// and what it is for: this is the wind of a rotor.
 const WHIRLS: u64 = 0xC7;
 /// The effect itself: where it is, how far on (0: new, 1: runs, 2: ends, 3: over), and its colour, which is
-/// 1, 1, 1 if nobody gave it one.
-const PLACE: usize = 0x1C0;
-const STATE: usize = 0x2C3;
+/// 1, 1, 1 if nobody gave it one, and how strong it is as a whole (1).
+pub(super) const PLACE: usize = 0x1C0;
+pub(super) const STATE: usize = 0x2C3;
 const ENDS: u8 = 2;
 const OVER: u8 = 3;
-const TINT: usize = 0x300;
-const PLAIN: [f32; 3] = [1.0; 3];
+pub(super) const TINT: usize = 0x300;
+pub(super) const PLAIN: [f32; 3] = [1.0; 3];
+pub(super) const STRENGTH: usize = 0x30C;
 
 /// In its rule: what it is made of (how many of these: +8), and the colour of all of it: two values, and at
 /// +0x10 whether it is anything between them.
@@ -79,15 +80,15 @@ const VALUES: usize = 0x08;
 const VALUE: usize = 0x40;
 const MANY: usize = 0x19C;
 const ALONE: usize = 0x1D5;
-const SHARE: usize = 0x1BC;
+pub(super) const SHARE: usize = 0x1BC;
 const ALL: f32 = 1.0;
 
 /// The game's table of what is whirled up, by a helicopter's kind (how many rows: +8; where a row is: +8 of
 /// each 0x10), and in a row what it is over water.
 const RVA_ROWS: usize = 0x9E2_D9A0;
 const WATER: usize = 0x1C;
-/// Before that, as in the maker's games before this one, what it is over any ground, over sand and over earth.
-const GROUNDS: usize = 0x10;
+/// Before that, what it is over any ground, over sand and over earth: each where that is dry, and behind it (+4) where it is wet.
+const GROUNDS: [usize; 3] = [0x04, 0x0C, 0x14];
 
 /// Snow as it is to be, and how bright. What the game makes of a number only a picture shows: there the
 /// dust's red is two thirds of the snow's. So the dust gets brighter by no less than that takes, and by no
@@ -103,6 +104,8 @@ const NEARLY: f32 = 0.97;
 const SMALL: f32 = 0.25;
 /// A part of ours with no more red than so many times its blue is white enough as it is.
 const NEUTRAL: f32 = 1.05;
+/// Earth, sand and dust have about half as much blue as red or more. What has less than this part of it is none of these, but blood, sparks or fire.
+const EARTHY: f32 = 0.3;
 /// A smaller difference than this is not worth it.
 const LITTLE: f32 = 0.05;
 
@@ -129,6 +132,10 @@ fn ptr(at: usize) -> Option<usize> {
 
 /// Whether the game's code is the one all this was read from.
 pub(super) fn known(base: usize) -> bool {
+    #[cfg(test)]
+    if tests::KNOWN.get() {
+        return true;
+    }
     let same = |&(at, many, is): &(usize, usize, u64)| {
         let mut code = vec![0u8; many];
         rd_all(base + at, &mut code) && fnv1a(&code) == is
@@ -144,8 +151,9 @@ struct Whirl {
     state: u8,
 }
 
-/// All of them; `list` is only kept for its room.
-fn whirls(base: usize, list: &mut Vec<[u64; 4]>) -> Vec<Whirl> {
+/// The game's list of effects that go on: what each is of and what for, three numbers, and where that stands with the number
+/// of the effect. `list` is only kept for its room.
+pub(super) fn that_go_on(base: usize, list: &mut Vec<[u64; 4]>) -> &[[u64; 4]] {
     let mut read = || {
         let [many, taken] = rd::<[u32; 2]>(base + RVA_STARTED[0])?;
         if many > 4096 || taken == 0 {
@@ -154,17 +162,26 @@ fn whirls(base: usize, list: &mut Vec<[u64; 4]>) -> Vec<Whirl> {
         list.resize(many as usize, [0; 4]);
         rd_all(ptr(base + RVA_STARTED[1])?, list).then_some(())
     };
-    if read().is_none() {
-        return Vec::new();
-    }
+    if read().is_some() { list } else { &[] }
+}
+
+/// The number of the effect at a place of that list, if the same still stands there.
+pub(super) fn number_of(of: &[u64; 4]) -> Option<u32> {
+    rd::<[u64; 4]>(of[3] as usize).filter(|is| is[..3] == of[..3]).map(|is| is[3] as u32)
+}
+
+/// Whether a place of it is of a vehicle, as the first of its numbers says.
+pub(super) fn of_vehicle(of: &[u64; 4]) -> bool {
+    of[0] >> 32 == 0 && of[0] >> 17 & 31 == 2
+}
+
+/// All of them; `list` is only kept for its room.
+fn whirls(base: usize, list: &mut Vec<[u64; 4]>) -> Vec<Whirl> {
     let one = |of: &[u64; 4]| {
-        // What stands there begins with the same three.
-        let is = rd::<[u64; 4]>(of[3] as usize).filter(|is| is[..3] == of[..3])?;
-        let effect = effect_by(base, is[3] as u32)?;
+        let effect = effect_by(base, number_of(of)?)?;
         Some(Whirl { id: of[0] as u32, effect, state: rd::<u8>(effect + STATE).filter(|s| *s < OVER)? })
     };
-    // Of a vehicle, as the number says.
-    list.iter().filter(|of| of[1..3] == [0, WHIRLS] && of[0] >> 32 == 0 && of[0] >> 17 & 31 == 2).filter_map(one).collect()
+    that_go_on(base, list).iter().filter(|of| of[1..3] == [0, WHIRLS] && of_vehicle(of)).filter_map(one).collect()
 }
 
 /// A value over the life of a particle: when it is what.
@@ -342,10 +359,10 @@ fn over_water(base: usize, name: u32) -> bool {
     all() == Some(true)
 }
 
-/// What the first of the helicopters whirls up over such a ground: 0 any, 1 sand, 2 earth.
+/// What the first of the helicopters whirls up over such a ground while it is dry: 0 any, 1 sand, 2 earth.
 pub(super) fn whirled(base: usize, ground: usize) -> Option<u32> {
     let row = ptr(ptr(base + RVA_ROWS)? + 8).filter(|_| rd::<u16>(base + RVA_ROWS + 8).is_some_and(|n| n > 0))?;
-    rd::<u32>(row + GROUNDS + ground * 4).filter(|name| ground * 4 + GROUNDS < WATER && *name != 0)
+    rd::<u32>(row + GROUNDS.get(ground)?).filter(|name| *name != 0)
 }
 
 /// An effect's rule: the colour that makes snow of its dust, and the parts that are to go by it, each with
@@ -376,8 +393,20 @@ pub(super) struct Ours {
 impl Ours {
     /// Before anything of the effect is put in.
     pub(super) fn of(base: usize, effect: usize) -> Ours {
-        let all = rule_of(effect).filter(|_| known(base)).and_then(|(at, _)| emitters(base, at));
+        rule_of(effect).map_or_else(Ours::default, |(rule, _)| Ours::by(base, rule))
+    }
+
+    /// The same by where its rule is.
+    pub(super) fn by(base: usize, rule: usize) -> Ours {
+        let all = known(base).then(|| emitters(base, rule)).flatten();
         all.map_or_else(Ours::default, |all| Ours::made(&all))
+    }
+
+    /// The same, but only of what is earth: blood, sparks and fire keep their colour, and none of it goes by theirs.
+    pub(super) fn of_earth(base: usize, rule: usize) -> Ours {
+        let mut all = known(base).then(|| emitters(base, rule)).flatten().unwrap_or_default();
+        all.retain(|e| e.colour[2] > e.colour[0] * EARTHY);
+        Ours::made(&all)
     }
 
     fn made(all: &[Emitter]) -> Ours {
@@ -397,9 +426,19 @@ impl Ours {
 
     /// Makes such a one as white as snow. How many parts of it go by that.
     pub(super) fn whiten(&self, base: usize, effect: usize) -> usize {
-        if !self.parts.is_empty() && rd::<[f32; 3]>(effect + TINT) != Some(self.tint) {
-            wr(effect + TINT, self.tint);
+        if let Some(tint) = self.tint().filter(|t| rd::<[f32; 3]>(effect + TINT) != Some(*t)) {
+            wr(effect + TINT, tint);
         }
+        self.prepare(base)
+    }
+
+    /// The colour each such effect is to have, if any of it is brown.
+    pub(super) fn tint(&self) -> Option<[f32; 3]> {
+        (!self.parts.is_empty()).then_some(self.tint)
+    }
+
+    /// Has the parts of all such effects go by the effect's colour. It is as ever for those that have none. How many parts.
+    pub(super) fn prepare(&self, base: usize) -> usize {
         let other = |part: usize, to: f32| rd::<usize>(part) == Some(base + COLOUR) && rd::<f32>(part + SHARE).is_some_and(|v| v != to);
         self.parts.iter().filter(|p| other(p.0, p.2)).for_each(|p| _ = wr(p.0 + SHARE, p.2));
         self.parts.len()
@@ -699,7 +738,7 @@ fn see(all: &[Whirl], now: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::collections::HashSet;
 
@@ -707,14 +746,18 @@ mod tests {
     use super::super::there;
     use super::*;
 
-    const BASE: usize = 0x1_4000_0000;
+    thread_local! {
+        /// A test's thread has the game's code as the one known.
+        pub(in super::super) static KNOWN: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(in super::super) const BASE: usize = 0x1_4000_0000;
     const PLACES: usize = 16;
     /// The game's names for a colour, one of a script's effects, and the word its key has.
     const NAME: u32 = 0xE785_1995;
     const BY_SCRIPT: u64 = 0x1000_0000;
 
     /// The game's memory with made-up things in it, one behind the other.
-    struct Game {
+    pub(in super::super) struct Game {
         next: Cell<usize>,
         effects: Cell<usize>,
         list: usize,
@@ -722,7 +765,7 @@ mod tests {
 
     /// An emitter as a test wants it: what its particles look like over their life, and from which size to which.
     #[derive(Clone)]
-    struct Its {
+    pub(in super::super) struct Its {
         colour: Vec<(f32, [f32; 4])>,
         driven: Vec<(f32, [f32; 4])>,
         size: [f32; 2],
@@ -730,13 +773,13 @@ mod tests {
         between: [[u8; 4]; 2],
     }
 
-    fn its(colour: [f32; 3], size: f32) -> Its {
+    pub(in super::super) fn its(colour: [f32; 3], size: f32) -> Its {
         let [r, g, b] = colour;
         Its { colour: vec![(0.0, [r, g, b, 0.0]), (0.25, [r, g, b, 0.8]), (1.0, [r, g, b, 0.0])], driven: Vec::new(), size: [size * 0.8, size * 1.2], share: 0.0, between: [[255; 4]; 2] }
     }
 
     impl Game {
-        fn new() -> Game {
+        pub(in super::super) fn new() -> Game {
             let g = Game { next: Cell::new(0x3000_0000), effects: Cell::new(0), list: 0x2000_0000 };
             there(BASE + RVA_STARTED[0], [PLACES as u32, 0]);
             there(BASE + RVA_STARTED[1], g.list);
@@ -746,12 +789,12 @@ mod tests {
             g
         }
 
-        fn room(&self) -> usize {
+        pub(in super::super) fn room(&self) -> usize {
             self.next.replace(self.next.get() + 0x1000)
         }
 
         /// One that goes on: what it is of and for, its rule, how far on, where. Its place in the list, and the effect.
-        fn effect(&self, of: [u64; 3], rule: usize, state: u8, place: [f32; 3]) -> (usize, usize) {
+        pub(in super::super) fn effect(&self, of: [u64; 3], rule: usize, state: u8, place: [f32; 3]) -> (usize, usize) {
             let i = self.effects.replace(self.effects.get() + 1);
             let (effect, number) = (0x2200_0000 + (i + 3) * EFFECT_SIZE, 7 + i as u16);
             there(0x2100_0000 + (i + 3) * 2, number);
@@ -783,7 +826,7 @@ mod tests {
         }
 
         /// A rule with these emitters, and where the part with each one's colour is.
-        fn rule(&self, name: u32, own: [f32; 4], all: &[Its]) -> (usize, Vec<usize>) {
+        pub(in super::super) fn rule(&self, name: u32, own: [f32; 4], all: &[Its]) -> (usize, Vec<usize>) {
             let (rule, events, two, value) = (self.room(), self.room(), self.room(), self.room());
             there(rule + RULE_NAME, name);
             there(rule + OWN, two);
@@ -838,7 +881,7 @@ mod tests {
         }
     }
 
-    fn vehicle(n: u64) -> u64 {
+    pub(in super::super) fn vehicle(n: u64) -> u64 {
         5 << 22 | 2 << 17 | n
     }
 
@@ -847,7 +890,7 @@ mod tests {
         p.shares.iter().for_each(|&(at, v)| there(at, v));
     }
 
-    const BROWN: [f32; 3] = [0.6, 0.45, 0.3];
+    pub(in super::super) const BROWN: [f32; 3] = [0.6, 0.45, 0.3];
 
     fn near(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02)
@@ -963,6 +1006,20 @@ mod tests {
         }
         let rule = g.rule(0x7B, [1.0; 4], &[its(BROWN, 3.0)]).0;
         assert_eq!(Rule::of(BASE, rule, 0x7B).parts.len(), 1);
+    }
+
+    #[test]
+    fn what_is_whirled_up_goes_by_the_ground() {
+        let g = Game::new();
+        let (table, row) = (g.room(), g.room());
+        there(BASE + RVA_ROWS, table);
+        there(BASE + RVA_ROWS + 8, 1u16);
+        there(table + 8, row);
+        // From the second number on: any ground, dry and wet; sand and earth, the same; and water.
+        there(row, [0x01u32, 0x10, 0x11, 0x20, 0x21, 0x30, 0x31, 0x40]);
+        assert_eq!([0, 1, 2, 3].map(|ground| whirled(BASE, ground)), [Some(0x10), Some(0x20), Some(0x30), None]);
+        there(row + 0x0C, 0u32);
+        assert_eq!(whirled(BASE, 1), None);
     }
 
     /// As bright as snow, be it dark or light, but never so many times as bright that it glows.

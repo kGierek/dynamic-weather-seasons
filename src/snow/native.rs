@@ -19,7 +19,7 @@
 //! it instead, told through its shared value as before.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,7 +60,7 @@ static HOOKED: AtomicUsize = AtomicUsize::new(0); // the device's table
 static LOG: AtomicBool = AtomicBool::new(false);
 /// The game runs as a finished PC program of its own ([`is_finished`]), which draws only with the programs of its pack: see
 /// [`pack`]. Darner and Tequila's native version are of this kind.
-static DARNER: AtomicBool = AtomicBool::new(false);
+static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title at `base` is such a program. They come of one project, whatever they are called: each has two sections more than
 /// the game, and the first of them begins with that project's mark. Before it loads mods such a program can write the game's own number
@@ -76,8 +76,8 @@ fn is_finished(base: usize) -> bool {
     its.any(|at| rd::<[u8; 8]>(base + at).as_ref() == Some(pack::TAG))
 }
 
-fn darner() -> bool {
-    DARNER.load(Ordering::Acquire)
+fn finished() -> bool {
+    FINISHED.load(Ordering::Acquire)
 }
 
 /// The layer is told to draw only with shaders it translated before, and leaves out what comes with any other one.
@@ -99,7 +99,8 @@ pub(crate) fn layer_name() -> String {
 /// The ground snow is drawn with the game's own shader, as with a pack until ours is in it: it lays the snow and the
 /// tracks in it, but none on vehicles, and would take what the picture says of those for snow on what stands beside them.
 fn plain() -> bool {
-    NOTHING_NEW.load(Ordering::Acquire) || darner() && !matches!(SWAPPED[1].made.get(), Some(Ok(_)))
+    let made = SWAPPED[1].made.get();
+    NOTHING_NEW.load(Ordering::Acquire) || made.map_or_else(finished, Result::is_err)
 }
 
 /// A shader of the game's that is swapped, and the one it is swapped for once it was made.
@@ -145,6 +146,27 @@ impl Swap {
             (n, bad) => format!("{n}, refused: {bad}"),
         }
     }
+}
+
+/// How rough somebody has told the game to have the sea, by the scale of Beaufort: whether anybody has, and the number.
+const RVA_SEA: [usize; 2] = [0xA92_28F0, 0xA92_28F4];
+pub(crate) fn sea_told() -> Option<f32> {
+    let base = BASE.load(Ordering::Acquire);
+    rd::<u8>(base + RVA_SEA[0]).filter(|on| base != 0 && *on != 0)?;
+    rd::<f32>(base + RVA_SEA[1])
+}
+
+/// How high the sun is over the horizon (degrees), as the game has it now.
+pub(crate) fn sun_height() -> Option<f32> {
+    let base = BASE.load(Ordering::Acquire);
+    let [x, y, z] = rd::<[f32; 3]>(base + drops::RVA_SUN).filter(|_| base != 0)?;
+    ((x * x + y * y + z * z - 1.0).abs() < 0.01).then(|| z.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
+/// Whether the game has our shader of the falling drops in its pipelines, with all that it draws.
+fn flakes_are_ours() -> bool {
+    let s = &SWAPPED[0];
+    matches!(s.made.get(), Some(Ok(_))) && s.pipelines.load(Ordering::Relaxed) > s.refused.load(Ordering::Relaxed)
 }
 
 /// Whether the ground snow's, the last of them, was asked for, or snow is only to fall.
@@ -302,6 +324,9 @@ use mem::{WRITES, there};
 
 #[path = "tracks.rs"]
 mod tracks;
+/// How long the worker takes for what.
+#[path = "pace.rs"]
+mod pace;
 /// The snow seen to fly off cars.
 #[path = "shed.rs"]
 pub(crate) mod shed;
@@ -314,6 +339,28 @@ pub(crate) mod rubber;
 /// The game's marks of tyres are kept off the snow.
 #[path = "skids.rs"]
 mod skids;
+/// What wheels throw up in the snow.
+#[path = "spray.rs"]
+mod spray;
+/// What shots, blows and falling things throw up there, and the marks they leave.
+#[path = "shots.rs"]
+mod shots;
+/// What feet throw up there.
+#[path = "steps.rs"]
+mod steps;
+/// How well tyres hold on the snow.
+#[path = "grip.rs"]
+mod grip;
+#[path = "tyre.rs"]
+mod tyre;
+#[path = "summer.rs"]
+mod summer;
+/// Whether a mission is on or the police is after the player, and which vehicles are traffic.
+#[path = "quiet.rs"]
+mod quiet;
+/// How carefully the game's drivers drive on the snow.
+#[path = "careful.rs"]
+mod careful;
 /// Whether something is above a vehicle that stands.
 #[path = "roof.rs"]
 pub(crate) mod roof;
@@ -329,6 +376,11 @@ mod showers;
 /// What they do where they land.
 #[path = "drops.rs"]
 mod drops;
+/// A picture in the sky on one of them.
+#[path = "meteors.rs"]
+mod meteors;
+#[path = "sights.rs"]
+pub(crate) mod sights;
 #[path = "kinds.rs"]
 pub(crate) mod kinds;
 /// How well rain is seen.
@@ -380,7 +432,7 @@ fn patched_for(code: *const u8, size: usize) -> Option<(&'static [u8], &'static 
             let e = match std::panic::catch_unwind(|| builder::build(swap.patch, src)) {
                 Ok(Ok(b)) => {
                     let ours: &'static [u8] = Box::leak(b.into_boxed_slice());
-                    if !DARNER.load(Ordering::Acquire) || pack::ready(swap.name, src, ours) {
+                    if !FINISHED.load(Ordering::Acquire) || pack::ready(swap.name, src, ours) {
                         return Ok(ours);
                     }
                     "it is not in the layer's pack yet"
@@ -548,7 +600,7 @@ pub(crate) fn early(base: usize) {
     // Before the first pipeline can come by.
     NOTHING_NEW.store(takes_nothing_new(std::env::var("LARP_SHADER_PACK_ONLY").ok().as_deref()), Ordering::Release);
     if is_finished(base) {
-        DARNER.store(true, Ordering::Release);
+        FINISHED.store(true, Ordering::Release);
         pack::begin(std::env::current_exe().ok());
     }
     BASE.store(base, Ordering::Release);
@@ -561,7 +613,7 @@ pub(crate) fn early(base: usize) {
     let making = rd::<usize>(slot).filter(|&f| f != 0);
     // SAFETY: a plain lookup.
     let is_program = unsafe { GetModuleHandleW(std::ptr::null()) } as usize == base;
-    let mut seen = !DARNER.load(Ordering::Acquire);
+    let mut seen = !FINISHED.load(Ordering::Acquire);
     if let Some(orig) = making.filter(|_| seen && is_program) {
         // Where the title is the program itself, that one can compare its imports with its own library as it starts, and it ends
         // if one leads elsewhere: so the function is hooked, not the way to it.
@@ -635,7 +687,7 @@ pub(crate) fn start() {
     // that is before there is a log: those with the plants far off are among them at every start. The
     // others come when something is first drawn with them.
     LOG.store(true, Ordering::Release);
-    if DARNER.load(Ordering::Acquire) {
+    if FINISHED.load(Ordering::Acquire) {
         tracing::info!("snow: the pack of {}: {}", layer_name(), pack::state());
         // Those the game has not come to yet, from what it had in earlier starts.
         for games in pack::kept() {
@@ -729,6 +781,10 @@ fn recheck(r: usize) {
     }
 }
 
+/// It is told so each time so long after the last (ms) and no more often than this: it has its cover with the first picture then.
+const RECHECK: u64 = 100;
+const RECHECKS: u32 = 1200;
+
 /// The area (x, y from its south-west corner, in m) around Vice City where the
 /// snow near the camera comes from the game's cover tiles instead of the ground
 /// texture. The game has no tiles, so there the ground near the camera is bare.
@@ -800,6 +856,8 @@ fn whole_map(base: usize, on: bool) {
 /// all else (trees, roofs, objects).
 type Look = [f32; 26];
 const LOOK_BUF: usize = 0x2B0;
+/// Where the camera is, in the game's renderer of the snow.
+const CAM_AT: usize = 0x2E0;
 /// How far a surface may lean before no snow stays on it (0.2 and 0.3 in the game:
 /// snow only where it is almost level), and how strongly the snow covers. The game's
 /// numbers leave the lawns' and fields' rough texture bare: white near the player,
@@ -813,9 +871,10 @@ const NO_TILES: [f32; 2] = [0.0, 1.0];
 const CARS_AT: usize = 13 + 8;
 /// The terrain's: less cover (+0x14, a full one is 0.75 then) with more strength and lean for
 /// it, so that all of it looks as with 0, 1 and 4 here, up to a lean of 60 degrees whatever
-/// the pass' grain. And snow is drawn from a strength of 0.075 on (+0x30, 0.7 in the game: a
-/// hard edge), so a cover of 0.3 to 0.5 is thinner snow. The tracks' EDGE goes with these.
-const LEVEL: [(usize, f32); 4] = [(5, -0.25), (6, 1.0 / 0.75), (10, 4.0 / 0.75), (12, 0.075)];
+/// the pass' grain. And snow is drawn from a strength of 0.03 on (+0x30, 0.7 in the game: a
+/// hard edge), where the pass lets it hide next to nothing of the ground, so a cover of 0.35 to 0.5 is
+/// thinner snow, more and more of it. The tracks' EDGE goes with these.
+const LEVEL: [(usize, f32); 4] = [(5, -0.25), (6, 1.0 / 0.75), (10, 4.0 / 0.75), (12, 0.03)];
 /// From the whole strength on the terrain may lean twice as much, and more with more of it: under
 /// a full cover all that does not face down is white. Its texture is so rough that much of it is
 /// steeper than those 60 degrees: dark spots between the blades near the player, and farther off,
@@ -823,13 +882,23 @@ const LEVEL: [(usize, f32); 4] = [(5, -0.25), (6, 1.0 / 0.75), (10, 4.0 / 0.75),
 const ROUGH: f32 = 2.0;
 /// All else gets snow from less cover on, too: tracks on it are to have a soft edge, and a tree
 /// above a vehicle is not to lose its own, as the cover there says how much is on that.
-const LEVEL_ELSE: (usize, f32) = (13 + 12, 0.075);
+const LEVEL_ELSE: (usize, f32) = (13 + 12, 0.03);
 /// For each choice of the snow's strength: how far the look is ours in how much may lean and how
 /// soon the snow covers it (0: the game's own numbers, where only what is almost level is white),
 /// and how much of the ground's colour the snow hides. The one without a change is [`WHOLE`]: some snow clings to upright
 /// things with it, so the menu's default is the one below. That hides as much: with less the paint on roads shows through.
 const STRENGTHS: [[f32; 2]; 8] = [[0.0, 0.7], [0.35, 0.85], [0.7, 1.0], [1.0, 1.0], [1.2, 1.0], [1.5, 1.0], [2.0, 1.0], [3.0, 1.0]];
 const WHOLE: usize = 3;
+/// The city has a strength of its own: on [`AREA_FROM`]'s square, of which this is the middle and half its side, and over so many m across its edge the one
+/// goes over into the other (m).
+const CITY_MID: [f32; 2] = [512.0, 0.0];
+const CITY_HALF: f32 = 4096.0;
+const CITY_EDGE: f32 = 600.0;
+/// The other of the two numbers no shader of the snow reads, of the terrain and of all else: ours has the city's three in it ([`with_city`]).
+const CITY_AT: usize = 7;
+/// How far a surface may lean, how strongly the snow covers and how much it hides: which of the look's numbers these are, as how many parts of 1 the city's
+/// are said there, from which bit on and up to which number.
+const CITYS: [(usize, f32, u32, u32); 3] = [(6, 500.0, 19, 4095), (10, 383.0, 8, 2047), (0, 255.0, 0, 255)];
 /// Snow gathers on vehicles while it falls, in about this long (s), and stays on those that stand
 /// as long as it stays on the ground: only without that it melts, in the other.
 const GATHERS: f32 = 240.0;
@@ -839,8 +908,12 @@ const MELTS: f32 = 300.0;
 const COMES: f32 = 3.0;
 /// The ground's cover is there and no snow is shown for no longer than this (ms), whatever is missing.
 const WAITS: u64 = 2000;
-/// The game takes less than this for its cover (ms): it is looked for all the time for so long.
-const BUILDS: u64 = 10_000;
+/// The game takes less than this for its cover (ms), with the world to load: it is looked for all the time for so long. It takes longer
+/// than the second only as it loads the world.
+const BUILDS: u64 = 120_000;
+const LOADS: u64 = 1500;
+/// Vehicles that follow the ground have snow no later than this (ms), whatever is missing.
+const FOLLOW: u64 = 5000;
 /// One that comes over the road has no more than this much of it, as the wind of its drive takes the rest, and that only
 /// while it snows: it is off so soon after that (s).
 const ON_THE_ROAD: f32 = 0.15;
@@ -849,6 +922,8 @@ const BLOWN_OFF: f32 = 60.0;
 static NEAR_TILE: AtomicBool = AtomicBool::new(false);
 
 static LOOK_SAID: AtomicBool = AtomicBool::new(false);
+/// Which strengths were logged last, and one more (0: none).
+static STRENGTH_SAID: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// The look the snow is to have, from the game's own, with this strength.
 fn fuller(own: &Look, tiles: [f32; 2], [ours, hides]: [f32; 2]) -> Look {
@@ -878,9 +953,33 @@ fn fuller(own: &Look, tiles: [f32; 2], [ours, hides]: [f32; 2]) -> Look {
     to
 }
 
+/// How much this place is in the city (1: all; 0: elsewhere). The pass works out the same for each pixel.
+pub(super) fn in_city(p: [f32; 2]) -> f32 {
+    let off = (0..2).map(|i| (p[i] - CITY_MID[i]).abs()).fold(0.0, f32::max);
+    ((CITY_HALF + CITY_EDGE * 0.5 - off) / CITY_EDGE).clamp(0.0, 1.0)
+}
+
+/// The strengths of the snow elsewhere and in the city.
+pub(super) fn strengths() -> [usize; 2] {
+    use crate::settings::{SNOW_CITY, SNOW_STRENGTH, value};
+    [SNOW_STRENGTH, SNOW_CITY].map(|i| usize::from(value(i)).min(STRENGTHS.len() - 1))
+}
+
+/// The look of the snow elsewhere, and in it what the pass is to go by in the city: its first bit says that there is something. (The look of a strength is
+/// never so far off the game's own that its first eight bits behind that are all set: that would be no number.)
+fn with_city(mut look: Look, city: &Look) -> Look {
+    if look != *city {
+        for half in [0, 13] {
+            let part = |(at, of, bit, most): (usize, f32, u32, u32)| ((city[half + at] * of).round().clamp(0.0, most as f32) as u32) << bit;
+            look[half + CITY_AT] = f32::from_bits(CITYS.map(part).into_iter().fold(1 << 31, |all, v| all | v));
+        }
+    }
+    look
+}
+
 /// The same with nothing of it to be seen: the pass leaves out each place where the snow would hide nothing of what is there.
 fn unseen(mut look: Look) -> Look {
-    (look[0], look[13]) = (0.0, 0.0);
+    [0, 13, CITY_AT, 13 + CITY_AT].into_iter().for_each(|at| look[at] = 0.0);
     look
 }
 
@@ -896,11 +995,18 @@ enum Cover {
 }
 
 /// Puts the look for that in the game's buffer. Only where the buffer holds one of those that are known, or the one that was put
-/// there `last`; whether it has the wanted one then.
-fn full_cover(base: usize, r: usize, cover: Cover, strength: usize, last: &mut Option<Look>) -> bool {
+/// there `last`; whether it has the wanted one then. `strength`: that elsewhere and that in the city.
+fn full_cover(base: usize, r: usize, cover: Cover, strength: [usize; 2], last: &mut Option<Look>) -> bool {
     let Some(own) = rd::<Look>(base + RVA_LOOK).filter(|l| l.iter().all(|f| f.is_finite() && f.abs() < 1.0e6)) else { return false };
     let ours = STRENGTHS.map(|s| [NO_TILES, tracks::NEAR_LOOK].map(|t| fuller(&own, t, s)));
-    let full = ours[strength.min(ours.len() - 1)][usize::from(NEAR_TILE.load(Ordering::Acquire))];
+    let [full, city] = strength.map(|s| ours[s.min(ours.len() - 1)][usize::from(NEAR_TILE.load(Ordering::Acquire))]);
+    let full = if plain() {
+        // The game's own shader has one look for all there is: it goes by where the camera is, in small steps.
+        let by = rd::<[f32; 2]>(r + CAM_AT).filter(|c| c.iter().all(|v| v.is_finite())).map_or(0.0, |c| (in_city(c) * 32.0).round() / 32.0);
+        std::array::from_fn(|i| full[i] + (city[i] - full[i]) * by)
+    } else {
+        with_city(full, &city)
+    };
     let to = match cover {
         Cover::Own => own,
         Cover::Unseen => unseen(full),
@@ -912,12 +1018,14 @@ fn full_cover(base: usize, r: usize, cover: Cover, strength: usize, last: &mut O
             to
         }
     };
-    // Whatever is said there of the vehicles.
+    // Whatever is said there of the vehicles and the city.
     let was = *last;
     let known = |n: &Look| {
-        let mut to = *n;
-        to[CARS_AT] = own[CARS_AT];
-        Some(*n) == was || to == own || ours.as_flattened().iter().any(|o| to == *o || to == unseen(*o))
+        let bare = |mut l: Look| {
+            [CARS_AT, CITY_AT, 13 + CITY_AT].into_iter().for_each(|at| l[at] = own[at]);
+            l
+        };
+        Some(*n) == was || bare(*n) == own || ours.as_flattened().iter().any(|o| [*o, unseen(*o)].contains(&bare(*n)) || bare(*n) == bare(unseen(*o)))
     };
     let Some(obj) = rd::<usize>(r + LOOK_BUF).filter(|&o| o != 0) else { return false };
     if (rd::<u32>(obj + 0x08), rd::<u32>(obj + 0x0C).map(|s| s & 0xFFF)) != (Some(2), Some(0x34)) {
@@ -941,6 +1049,10 @@ fn full_cover(base: usize, r: usize, cover: Cover, strength: usize, last: &mut O
         *last = Some(to);
         if cover == Cover::Own || now == Some(own) {
             tracing::info!("snow: {}", if cover == Cover::Own { "the game's own cover again" } else { "fuller cover on grass, slopes, trees and roofs" });
+        }
+        if matches!(cover, Cover::Full(_)) && [0, 1].map(|i| STRENGTH_SAID[i].swap(strength[i] + 1, Ordering::Relaxed)) != strength.map(|s| s + 1) {
+            let of = |i: usize| crate::settings::CHOICES[crate::settings::SNOW_STRENGTH].choices.get(strength[i]).copied().unwrap_or("?");
+            tracing::info!("snow: strength {} in the city, {} elsewhere{}", of(1), of(0), if plain() { ", by where the camera is" } else { "" });
         }
         if now.is_some_and(|n| (n[CARS_AT] < 0.0) != (to[CARS_AT] < 0.0)) {
             tracing::info!("snow: on vehicles: {}", to[CARS_AT] < 0.0);
@@ -975,7 +1087,8 @@ fn on_the_road(now: f32, passed: f32, flags: i32) -> f32 {
 
 /// How far the snow on the ground is on its way. What stood there before it is to be white from the same frame on as the ground,
 /// and what drives is not to be white in any. So the pass draws nothing at first: not before each vehicle about was looked at and
-/// the pictures say which have less ([`tracks::Tracks::ready`]).
+/// the pictures say which have less ([`tracks::Tracks::ready`]). Only in a world that was just loaded the ground does not wait for
+/// that: it is white in the first picture, and vehicles have none until they are known.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Comes {
     /// The game has no cover of the ground.
@@ -983,21 +1096,43 @@ enum Comes {
     Not,
     /// It has one since then (ms), and the rest is made ready.
     Soon(u64),
+    /// The ground is seen since then (ms), and vehicles follow.
+    Ground(u64),
     /// All of it is seen.
     Shown,
 }
 
+/// What [`Comes`] goes by.
+#[derive(Clone, Copy, Default)]
+struct There {
+    /// The game has its cover.
+    built: bool,
+    /// The world was just loaded, and there is a picture of the tracks.
+    loaded: bool,
+    /// The vehicles close by are known.
+    known: bool,
+    /// All is there.
+    all: bool,
+}
+
 impl Comes {
-    /// `built`: the game has its cover; `ready`: the rest is there, too.
-    fn next(self, built: bool, ready: bool, now: u64) -> Comes {
+    fn next(self, there: There, now: u64) -> Comes {
         match self {
-            _ if !built => Comes::Not,
+            _ if !there.built => Comes::Not,
             Comes::Shown => Comes::Shown,
-            _ if ready => Comes::Shown,
+            Comes::Ground(since) if !there.known && now.saturating_sub(since) < FOLLOW => self,
+            Comes::Ground(_) => Comes::Shown,
+            _ if there.all => Comes::Shown,
+            _ if there.loaded => Comes::Ground(now),
             Comes::Not => Comes::Soon(now),
             Comes::Soon(since) if now.saturating_sub(since) >= WAITS => Comes::Shown,
-            soon => soon,
+            Comes::Soon(_) => self,
         }
+    }
+
+    /// Whether the ground is seen.
+    fn ground(self) -> bool {
+        matches!(self, Comes::Ground(_) | Comes::Shown)
     }
 }
 
@@ -1074,7 +1209,30 @@ struct Worker {
     rain: seen::Rain,
     puddles: blood::Puddles,
     rotor: rotor::Rotor,
+    thrown: spray::Thrown,
+    hits: shots::Hits,
+    steps: steps::Steps,
+    grip: grip::Grip,
+    summer: summer::Summer,
+    /// The day of the game's clock on which winter began, as far as that is known ([`day_of_winter`]).
+    winter: Option<i64>,
     powder: Powder,
+    sights: sights::Sights,
+}
+
+/// Which day of winter it is, from 0 on, by the game's clock (seconds since 1970). It began with the snow that lies now or, if that is known and earlier, with the day the
+/// season was drawn on, from 06:00 on. A clock that is set back begins it anew.
+fn day_of_winter(began: &mut Option<i64>, clock: i64, lies: bool, season: Option<i32>) -> i64 {
+    const DAY: i64 = 86_400;
+    let today = (clock - 6 * 3600).div_euclid(DAY);
+    if !lies {
+        *began = None;
+        return 0;
+    }
+    let first = began.filter(|day| *day <= today).unwrap_or(today);
+    let first = season.map(i64::from).filter(|day| (today - 30..first).contains(day)).unwrap_or(first);
+    *began = Some(first);
+    today - first
 }
 
 impl Worker {
@@ -1102,7 +1260,14 @@ impl Worker {
             rain: seen::Rain::default(),
             puddles: blood::Puddles::default(),
             rotor: rotor::Rotor::default(),
+            thrown: spray::Thrown::default(),
+            hits: shots::Hits::default(),
+            steps: steps::Steps::default(),
+            grip: grip::Grip::default(),
+            summer: summer::Summer::default(),
+            winter: None,
             powder: Powder::default(),
+            sights: sights::Sights::default(),
         }
     }
 
@@ -1110,6 +1275,9 @@ impl Worker {
         self.no_more(base, ticks());
         self.powder.let_go(base);
         self.rotor.let_go(base);
+        self.thrown.let_go(base);
+        self.steps.let_go();
+        self.hits.let_go(base);
         tracks::Ground::look(false);
         self.comes = Comes::Not;
         let Some(s) = self.saved.take() else { return };
@@ -1117,7 +1285,7 @@ impl Worker {
         if rd::<usize>(base + RVA_SNOWREND) == Some(s.rend) {
             wr(s.rend + 0x220, s.r220);
             wr(s.rend + 0x810, s.r810);
-            full_cover(base, s.rend, Cover::Own, WHOLE, &mut self.look);
+            full_cover(base, s.rend, Cover::Own, [WHOLE; 2], &mut self.look);
         }
         whole_map(base, false);
         far_blades(base, false, &mut self.blades);
@@ -1167,33 +1335,68 @@ impl Worker {
                 self.tracks.pause();
                 (self.rechecks, self.next_recheck) = (0, 0);
             }
-            // Until the cover is built (R+0x218), the re-check again each second.
-            if self.rechecks < 120 && now >= self.next_recheck {
+            // Until the cover is built (R+0x218), the re-check again and again.
+            if self.rechecks < RECHECKS && now >= self.next_recheck {
                 recheck(r);
                 self.rechecks += 1;
-                self.next_recheck = now + 1000;
+                self.next_recheck = now + RECHECK;
             }
         }
         self.built_was = Some(built);
         // Without tracks there are no pictures to wait for, and all vehicles have the same.
-        let cars = s::value(s::SNOW_CARS) != 0 && !plain();
-        let (was, ready) = (self.comes, !cars || s::value(s::TRACKS) == 0 || self.tracks.ready());
-        self.comes = was.next(built, ready || !self.hides, now);
-        let (shown, turns) = (self.comes == Comes::Shown, (self.comes == Comes::Shown) != (was == Comes::Shown));
-        if shown && turns {
-            if ready && self.tracks.lies() {
+        let (cars, no_tracks) = (s::value(s::SNOW_CARS) != 0 && !plain(), s::value(s::TRACKS) == 0);
+        let known = !cars || no_tracks || self.tracks.ready(false);
+        let all = !self.hides || known && (!cars || no_tracks || self.tracks.ready(true));
+        let loaded = now.saturating_sub(self.asked) >= LOADS && (no_tracks || self.tracks.lies());
+        let was = self.comes;
+        self.comes = was.next(There { built, loaded, known, all }, now);
+        let turns = [was, self.comes].map(|c| (c.ground(), c == Comes::Shown));
+        let turns = turns[0] != turns[1];
+        if turns && self.comes.ground() {
+            let after = if let Comes::Soon(since) | Comes::Ground(since) = was { now.saturating_sub(since) } else { 0 };
+            let what = match (was, self.comes) {
+                (_, Comes::Ground(_)) => "on the ground, in a world that was just loaded",
+                (Comes::Ground(_), _) if known => "on vehicles, too",
+                (Comes::Ground(_), _) => "on vehicles, before it is known which have some",
+                _ if known => "on the ground and on vehicles at once",
+                _ => "on the ground before it is known which vehicles have some",
+            };
+            if self.comes == Comes::Shown && known && self.tracks.lies() {
                 self.parked = 1.0;
                 shed::lies(self.parked);
             }
-            let after = if let Comes::Soon(since) = was { now.saturating_sub(since) } else { 0 };
-            let what = if ready { "and on vehicles at once" } else { "before it is known which vehicles have some" };
-            tracing::info!("snow: seen on the ground {what}, {} ms after it was asked for, {after} ms after its cover was built", now.saturating_sub(self.asked));
+            tracing::info!("snow: seen {what}, {} ms after it was asked for, {after} ms after the last step", now.saturating_sub(self.asked));
         }
         if every || turns {
+            let shown = self.comes.ground();
             far_blades(base, shown, &mut self.blades);
             tracks::Ground::look(shown);
-            let cover = if shown { Cover::Full(if cars { (self.parked * 32.0).round() / 32.0 } else { 0.0 }) } else { Cover::Unseen };
-            self.hides = full_cover(base, r, cover, usize::from(s::value(s::SNOW_STRENGTH)), &mut self.look);
+            // The first picture of a world has it, too.
+            let cover = if shown || !built && loaded { Cover::Full(if cars { (self.parked * 32.0).round() / 32.0 } else { 0.0 }) } else { Cover::Unseen };
+            self.hides = full_cover(base, r, cover, strengths(), &mut self.look);
+        }
+    }
+
+    /// The rain near the camera, and what it is made into farther off.
+    fn near(&mut self, base: usize) {
+        self.rain.falls = crate::slow::falls();
+        let (to, copy) = ((red()[1], crate::settings::value(crate::settings::RAIN_SEEN)), rd::<usize>(base + RVA_DROPS).unwrap_or(0));
+        self.rain.look(base, to, copy, &flakes::GAME, |kind, put| kind_words(base, kind, put));
+    }
+
+    fn farther(&mut self, base: usize) {
+        let to = [crate::settings::RAIN_FAR, crate::settings::RAIN_SEEN].map(crate::settings::value);
+        let on = self.showers.look(base, to, &self.rain, self.far.more(), &flakes::GAME, &|kind, put| kind_words(base, kind, put));
+        self.far.rains(on);
+    }
+
+    /// Between two looks: the game is slowed for the menu or no longer, so drops are to look otherwise from now on.
+    fn falls_otherwise(&mut self, base: usize) {
+        if crate::slow::falls() != self.rain.falls && rd::<usize>(base + RVA_DROPS).unwrap_or(0) != 0 {
+            self.near(base);
+            if self.showers.on() {
+                self.farther(base);
+            }
         }
     }
 
@@ -1204,11 +1407,10 @@ impl Worker {
             return; // not in the world yet
         }
         let [snow_red, rain_red] = red();
-        let copy = rd::<usize>(base + RVA_DROPS).unwrap_or(0);
-        let [far, seen, quick] = [crate::settings::RAIN_FAR, crate::settings::RAIN_SEEN, crate::settings::RAIN_QUICK].map(crate::settings::value);
-        self.showers.quick(quick);
-        self.rain.look(base, (rain_red, seen), copy, &flakes::GAME, |kind, put| kind_words(base, kind, put));
+        self.showers.quick(crate::settings::value(crate::settings::RAIN_QUICK));
+        self.near(base);
         self.puddles.look(base, rain_red, rd::<[f32; 3]>, wr::<[f32; 3]>);
+        self.sights.look(base);
         let falling = flags.max(0) & FALLING != 0;
         // No rain and no hail of the game's while flakes are still made larger: it would be, too.
         if !falling && !self.far.lets_go(base, now) {
@@ -1219,8 +1421,7 @@ impl Worker {
         if falling {
             self.showers.none();
         } else {
-            let on = self.showers.look(base, [far, seen], &self.rain, self.far.more(), &flakes::GAME, &|kind, put| kind_words(base, kind, put));
-            self.far.rains(on);
+            self.farther(base);
         }
         let passed = time().saturating_sub(self.on_cars_at).min(1000) as f32 / 1000.0;
         (self.on_cars, self.on_cars_at) = (gathered(self.on_cars, passed, flags), time());
@@ -1283,7 +1484,7 @@ impl Worker {
             whole_map(base, false);
             far_blades(base, false, &mut self.blades);
             tracks::Ground::look(false);
-            full_cover(base, r, Cover::Own, WHOLE, &mut self.look);
+            full_cover(base, r, Cover::Own, [WHOLE; 2], &mut self.look);
             if self.ground_was == Some(true) {
                 recheck(r);
             }
@@ -1432,14 +1633,43 @@ mod look_tests {
                 }
                 assert!(shown(&of(&full), 1.0, 1.0, 1.0) > 0.6);
             }
-            assert!(none != full && none != own && (0..26).filter(|i| i % 13 != 0).all(|i| none[i] == full[i]));
+            assert!(none != full && none != own && (0..26).filter(|i| ![0, CITY_AT].contains(&(i % 13))).all(|i| none[i] == full[i]));
+            // Nor is anything to be seen in the city.
+            assert!(STRENGTHS.iter().all(|s| unseen(with_city(full, &fuller(&own, tiles, *s))) == none) && [none[CITY_AT], none[13 + CITY_AT]] == [0.0; 2]);
         }
+    }
+
+    /// The numbers of the city's strength are there to be read in the city's word, whatever the one elsewhere is; and with one strength for both nothing is there.
+    #[test]
+    fn the_city_has_a_strength_of_its_own() {
+        let own: Look = std::array::from_fn(|i| if i == 13 + 6 { 0.3 } else { OWN[i % 13] });
+        let looks: Vec<Look> = [NO_TILES, tracks::NEAR_LOOK].into_iter().flat_map(|t| STRENGTHS.map(|s| fuller(&own, t, s))).collect();
+        assert!(looks.iter().all(|l| with_city(*l, l) == *l));
+        for (a, city) in looks.iter().flat_map(|a| looks.iter().map(move |b| (a, b))).filter(|(a, b)| a != b) {
+            let both = with_city(*a, city);
+            for half in [0, 13] {
+                let word = both[half + CITY_AT];
+                assert!(word.is_finite() && word < 0.0 && word.to_bits() >> 31 == 1);
+                for (at, of, bit, most) in CITYS {
+                    let (is, to) = ((word.to_bits() >> bit & most) as f32 / of, city[half + at]);
+                    assert!((is - to).abs() < 0.501 / of, "{half} {at}: {is} for {to}");
+                }
+            }
+            assert!((0..26).filter(|i| i % 13 != CITY_AT).all(|i| both[i] == a[i]));
+        }
+        // The pass reads it by the same numbers, each of which it has twice but for the lean's and the strength's.
+        let words: Vec<u32> = super::super::patch::SNOW_PASS.tail.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let many = |of: f32| words.iter().filter(|w| **w == of.to_bits()).count();
+        assert_eq!([-CITY_MID[0], CITY_HALF + CITY_EDGE * 0.5, 1.0 / CITY_EDGE].map(many), [2; 3]);
+        assert!(CITYS.iter().all(|c| many(1.0 / c.1) >= 1) && CITY_MID[1] == 0.0);
+        assert_eq!((AREA_FROM, tracks::AREA), ([CITY_MID[0] - CITY_HALF, CITY_MID[1] - CITY_HALF], [CITY_MID[0] - CITY_HALF, CITY_MID[1] - CITY_HALF, CITY_MID[0] + CITY_HALF, CITY_MID[1] + CITY_HALF]));
+        assert_eq!([[0.0, 0.0], [1500.0, 2500.0], [-3584.0, 0.0], [4608.0, 4096.0], [-3885.0, 0.0], [-5300.0, 3500.0], [-2200.0, -5500.0]].map(in_city), [1.0, 1.0, 0.5, 0.5, 0.0, 0.0, 0.0]);
     }
 
     /// The ground is shown with what is on the vehicles, not before, and not much later than the game has its cover, whatever is missing.
     #[test]
     fn the_ground_waits_for_the_rest() {
-        let from = |steps: &[(bool, bool, u64)]| steps.iter().fold(Comes::Not, |c, s| c.next(s.0, s.1, s.2));
+        let from = |steps: &[(bool, bool, u64)]| steps.iter().fold(Comes::Not, |c, s| c.next(There { built: s.0, all: s.1, known: s.1, loaded: false }, s.2));
         // It is not there yet, though all else is.
         assert_eq!(from(&[(false, false, 1000), (false, true, 9000)]), Comes::Not);
         assert_eq!(from(&[(false, false, 1000), (true, false, 1500), (true, false, 1500 + WAITS - 1)]), Comes::Soon(1500));
@@ -1449,6 +1679,21 @@ mod look_tests {
         // Once it is shown it stays so, until the game has its cover to make again.
         assert_eq!(from(&[(true, true, 1500), (true, false, 9000)]), Comes::Shown);
         assert_eq!(from(&[(true, true, 1500), (false, true, 9000), (true, false, 9500)]), Comes::Soon(9500));
+        assert!([Comes::Not, Comes::Soon(1)].iter().all(|c| !c.ground()) && [Comes::Ground(1), Comes::Shown].iter().all(|c| c.ground()));
+    }
+
+    /// In a world that was just loaded the ground is seen with the game's cover, and vehicles as soon as those close by are known, whatever the
+    /// large picture says, or a while later.
+    #[test]
+    fn in_a_new_world_the_ground_comes_first() {
+        let there = There { built: true, loaded: true, ..There::default() };
+        assert_eq!(Comes::Not.next(There { built: false, ..there }, 1000), Comes::Not);
+        let ground = Comes::Not.next(there, 1000);
+        assert_eq!((ground, Comes::Soon(500).next(there, 1000)), (Comes::Ground(1000), Comes::Ground(1000)));
+        assert_eq!(ground.next(there, 1000 + FOLLOW - 1), ground);
+        assert_eq!([ground.next(there, 1000 + FOLLOW), ground.next(There { known: true, ..there }, 1100)], [Comes::Shown; 2]);
+        assert_eq!(Comes::Not.next(There { known: true, all: true, ..there }, 1000), Comes::Shown);
+        assert_eq!(ground.next(There::default(), 1100), Comes::Not);
     }
 
     /// The game's own two distances are kept, and come back as they were.
@@ -1647,6 +1892,7 @@ fn worker() {
     let base = BASE.load(Ordering::Acquire);
     let mut w = Worker::new();
     TIME.store(ticks(), Ordering::Release);
+    pace::comes(pace::Comes::First);
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut w, base))).is_err() {
         tracing::error!("snow: ended by an error of its own");
         w.showers.none();
@@ -1654,6 +1900,7 @@ fn worker() {
         w.far.rains(false);
         w.restore(base);
         w.tracks.none_lies();
+        w.sights.ends(base);
     }
 }
 
@@ -1661,6 +1908,7 @@ fn run(w: &mut Worker, base: usize) {
     let (mut next, mut told, mut tracks_hook, mut clock) = (0, 0, false, Clock::default());
     // By then all that is drawn as a rule has been.
     let mut sum_up = Some(ticks() + 300_000);
+    _ = std::thread::Builder::new().name("dws-patterns".into()).spawn(tracks::makes_ready);
     loop {
         // A device made without the import (some layers make it another way): hook it now.
         if HOOKED.load(Ordering::Acquire) == 0
@@ -1673,29 +1921,50 @@ fn run(w: &mut Worker, base: usize) {
         // While the game still loads, as it holds all its threads up for a moment.
         if !tracks_hook && (HOOKED.load(Ordering::Acquire) != 0 || UNHOOKABLE.load(Ordering::Acquire)) {
             tracks_hook = true;
-            w.tracks.hook(base);
-            tracks::Ground::hook(base);
-            skids::hook(base);
-            w.far.hook(base);
-            w.showers.hook(base);
+            let from = std::time::Instant::now();
+            let done = crate::loader::all_at_once(|| {
+                w.tracks.hook(base);
+                tracks::Ground::hook(base);
+                skids::hook(base);
+                spray::hook(base);
+                shots::hook(base);
+                steps::hook(base);
+                grip::hook(base);
+                careful::find(base);
+                w.far.hook(base);
+                w.showers.hook(base);
+                sights::hook(base);
+            });
+            match done {
+                Ok(()) => tracing::info!("snow: all of these are on after {} ms", from.elapsed().as_millis()),
+                Err(e) => tracing::warn!("snow: not all of these came on: {e}"),
+            }
         }
         let (now, flags) = (ticks(), FLAGS.load(Ordering::Acquire));
+        pace::round("the worker", 100);
         if now >= next || flags != told {
+            pace::to("the weather");
             w.tick(base, flags, now);
             (next, told) = (now + w.far.pause(), flags);
-        } else if w.waits() {
-            w.goes_on(base, now);
+        } else {
+            pace::to("what falls");
+            w.falls_otherwise(base);
+            if w.waits() {
+                w.goes_on(base, now);
+            }
         }
+        pace::to("the rest");
         let soon = w.waits() && now.saturating_sub(w.asked) < BUILDS;
         if sum_up.take_if(|t| now >= *t).is_some() {
             tracing::info!("snow: shaders in use (pipelines with them): {}", in_use(&SWAPPED));
         }
-        let ground = w.ground_was == Some(true) && w.built_was == Some(true);
+        let is_to_lie = w.ground_was == Some(true);
+        let ground = is_to_lie && w.built_was == Some(true);
         let now = time() + clock.passed(now, tracks::frames(), ground);
         TIME.store(now, Ordering::Release);
-        if ground {
+        let choices = |w: &Worker| {
             use crate::settings as s;
-            let to = tracks::Choices {
+            tracks::Choices {
                 length: s::value(s::TRACKS),
                 stay: s::value(s::TRACKS_STAY),
                 stay_snowing: s::value(s::TRACKS_SNOWING),
@@ -1705,6 +1974,7 @@ fn run(w: &mut Worker, base: usize) {
                 around: (s::value(s::BUBBLE) != 0).then(|| [[s::BUBBLE_RADIUS, s::BUBBLE_STAY], [s::BUBBLE_RADIUS_SNOWING, s::BUBBLE_STAY_SNOWING]].map(|c| c.map(s::value))),
                 bubble: s::value(s::TRACKS_CARS),
                 feet: s::value(s::FOOTPRINTS) != 0,
+                hands: s::value(s::HAND_PRINTS) != 0,
                 marks: s::value(s::MARKS) != 0,
                 wind: if s::value(s::HELI) != 0 { s::HELI_HIGHS[usize::from(s::value(s::HELI_HIGH)).min(s::HELI_HIGHS.len() - 1)] } else { 0.0 },
                 // The game's own shader would take what the picture says of them for snow on what stands beside them.
@@ -1715,15 +1985,43 @@ fn run(w: &mut Worker, base: usize) {
                 shown: w.comes == Comes::Shown,
                 water: s::value(s::DRY_SEA) != 0,
                 never_bare: s::value(s::NEVER_BARE) != 0,
-            };
-            // Before the tracks, whose wind goes by what it finds.
+                ruts: (s::value(s::RUTS) != 0).then(|| (CLOCK.load(Ordering::Relaxed), snows(), s::value(s::RUTS) > 1)),
+                roofs: s::value(s::DRY_ROOFS) != 0,
+            }
+        };
+        if ground {
+            let to = choices(w);
+            // Before the tracks, whose wind goes by what it finds, and which tell the wheels where snow lies. (What wheels throw up takes
+            // long to find the first time: that waits until all is seen.)
+            pace::to("effects");
             w.rotor.look(base, now);
+            if !w.waits() {
+                w.thrown.look(base, now);
+                w.hits.look(base, now);
+                w.steps.look(base, now, &mut w.hits);
+            }
             w.tracks.tick(base, to, now);
+            pace::to("the rest");
         } else {
             w.rotor.let_go(base);
             w.tracks.none_lies();
+            w.thrown.let_go(base);
+            w.steps.let_go();
+            w.hits.let_go(base);
             w.tracks.let_go(base, now);
+            if is_to_lie {
+                w.tracks.prepares(base, &choices(w), now);
+            }
         }
+        w.grip.look(now, ground && w.comes.ground(), w.tracks.his());
+        w.grip.says(base, ticks());
+        let slippery = ground && w.comes.ground() && crate::settings::value(crate::settings::SNOW_GRIP) != 0;
+        let day = day_of_winter(&mut w.winter, CLOCK.load(Ordering::Relaxed), ground, crate::weather::season_since());
+        let many = if slippery { crate::settings::value(crate::settings::SUMMER_TIRES) } else { 0 };
+        let calm = || [quiet::police_after_him(base), quiet::on_a_mission(base)] == [Some(false); 2];
+        let his = [w.tracks.is_in(), w.tracks.his()[1]];
+        w.summer.look(summer::Now { at: ticks(), day, many, cam: tracks::seen_from(base), his }, w.tracks.sets(), calm, |v| quiet::is_traffic(v) == Some(true));
+        pace::to(pace::SLEEPS);
         if HOOKED.load(Ordering::Acquire) == 0 && !UNHOOKABLE.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         } else if ground || soon {
@@ -1732,7 +2030,7 @@ fn run(w: &mut Worker, base: usize) {
             // Not longer than till the weather code wants it otherwise.
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(25));
-                if FLAGS.load(Ordering::Acquire) != told {
+                if FLAGS.load(Ordering::Acquire) != told || crate::slow::falls() != w.rain.falls {
                     break;
                 }
             }
@@ -1771,6 +2069,30 @@ pub(crate) fn present() -> bool {
 
 /// What kind of snow the weather on now brings ([`kinds::by_weather`]).
 static BY_WEATHER: AtomicU8 = AtomicU8::new(kinds::HEAVY);
+/// The game's own time (s).
+static CLOCK: AtomicI64 = AtomicI64::new(0);
+
+/// It is this late in the game (s).
+pub(crate) fn clock(seconds: i64) {
+    CLOCK.store(seconds, Ordering::Relaxed);
+}
+
+/// How hard it snows, against heavy snow; 0: not at all.
+fn snows() -> f32 {
+    if FLAGS.load(Ordering::Acquire).max(0) & FALLING == 0 {
+        return 0.0;
+    }
+    let kind = match crate::settings::value(crate::settings::SNOW_TYPE) {
+        0 => BY_WEATHER.load(Ordering::Relaxed),
+        chosen => chosen,
+    };
+    match kind {
+        kinds::LIGHT => 0.4,
+        kinds::BLIZZARD => 1.8,
+        kinds::BLIZZARD_2 => 2.5,
+        _ => 1.0,
+    }
+}
 
 /// Snow on the ground, and the weather's rain and snow falling as snow, of such a kind by the weather;
 /// false without native snow.
@@ -1803,7 +2125,12 @@ pub(crate) fn lies() -> bool {
     }
 }
 
-pub(crate) use tracks::{Passed, dry_him};
+pub(crate) use tracks::{Passed, dry_him, eye_and_way, in_metres};
+
+/// From where the last frame that was made is seen.
+pub(crate) fn eye() -> Option<[f32; 3]> {
+    eye_and_way().map(|e| e.0)
+}
 
 /// How wet the ground is, at each of the game's weather updates, by what went by since the last one. Nothing without
 /// native snow.
@@ -1881,6 +2208,18 @@ mod tests {
         // SAFETY: the test's own.
         unsafe { *out = std::ptr::null_mut() };
         7
+    }
+
+    /// Winter begins with the first snow, or with the season the snow came in, and goes on as long as some lies.
+    #[test]
+    fn the_days_of_winter_are_counted() {
+        let at = |day: i64, hour: i64| day * 86_400 + hour * 3600;
+        let mut w = None;
+        assert_eq!([(100, 5, false), (100, 7, true), (101, 5, true), (101, 6, true), (103, 12, true)].map(|(d, h, lies)| day_of_winter(&mut w, at(d, h), lies, None)), [0, 0, 0, 1, 3]);
+        // It is known since when the season goes on; not one that is long over.
+        assert_eq!(day_of_winter(&mut w, at(103, 12), true, Some(99)), 4);
+        assert_eq!((day_of_winter(&mut w, at(104, 12), true, Some(104)), day_of_winter(&mut w, at(200, 12), false, Some(99))), (5, 0));
+        assert_eq!([(200, Some(99)), (201, Some(202)), (150, None)].map(|(d, s)| day_of_winter(&mut w, at(d, 12), true, s)), [0, 1, 0]);
     }
 
     /// The function as larp-more-better's library has it: it counts the call and jumps on by a cell. Hooked, it does the same, and

@@ -156,7 +156,7 @@ impl Flow {
         self.rank = rank;
         let (season, tropical) = unsafe { season_types(t, rank, self.menu, self.from.every) };
         if season.has().contains(&true) {
-            self.odds = Odds::new(self.style, rank as usize, self.menu, self.rain_length, season.has(), self.from.every);
+            self.odds = Odds::new(self.style, rank as usize, self.menu, self.rain_length, season.has(), self.from.every).slowly(SLOWER);
             (self.season, self.tropical) = (season, tropical);
             let own = unsafe { self.is_own(t, self.types[1]) };
             self.chain.set_foreign(!own);

@@ -26,6 +26,6 @@ body:
     id: files
     attributes:
       label: Log and settings
-      description: Drag in DynamicWeatherSeasons.log and DynamicWeatherSeasons.ini. They are next to ViceHook.dll. If the mod did not start, look next to DynamicWeatherSeasons.asi too. Copy the log before you start the game again, because each start overwrites it.
+      description: Drag in DynamicWeatherSeasons.log and DynamicWeatherSeasons.ini. They are next to ViceHook.dll. If the mod did not start, look next to DynamicWeatherSeasons.asi too. If you started the game again since, add DynamicWeatherSeasons.previous.log too.
     validations:
       required: true

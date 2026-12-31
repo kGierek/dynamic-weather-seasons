@@ -34,6 +34,9 @@ const GOES_OVER_BY: f32 = 0.1;
 /// farthest off go first.
 const MOST: usize = 64 << 20;
 const PICTURES: f32 = LENGTHS[LENGTHS.len() - 1].0 as f32 * STEP * (0.5 + AHEAD + LOOSE);
+/// So many roads over each other keep their tracks at a place: a plot has one height for each of its blocks, and what
+/// lies on another level is in the next one of the same square.
+const FLOORS: usize = 3;
 
 /// How a point looks by how much of its time is over.
 #[derive(Clone, Copy)]
@@ -179,9 +182,9 @@ pub(super) fn passed((cover, first): (u8, u16), c: u16, pass: u16, never_bare: b
     if never_bare || same_pass(its.into(), pass.into()) {
         (cover, first_of(c.min(was), if c < was { pass } else { its }))
     } else if c < was {
-        (cover.min(of_red(was)), first_of(c, pass))
+        (less(cover, of_red(was)), first_of(c, pass))
     } else {
-        (cover.min(of_red(c)), first)
+        (less(cover, of_red(c)), first)
     }
 }
 
@@ -497,16 +500,18 @@ impl Sheet {
             if on {
                 self.looks[piece] = self.looks[piece].min(turns);
             }
-            if lies_over(had, key) {
-                continue;
-            }
             let mut changed = false;
-            if lies_over(key, had) {
-                self.clear(block, None);
-                (self.height[block], changed) = (key, true);
-            } else if key > had {
-                changed = green(key) != green(had);
-                self.height[block] = key;
+            match self.on_another(block, key) {
+                Some(false) => continue,
+                Some(true) => {
+                    self.clear(block, None);
+                    (self.height[block], changed) = (key, true);
+                }
+                None if key > had => {
+                    changed = green(key) != green(had);
+                    self.height[block] = key;
+                }
+                None => (),
             }
             // Mostly all of its points look the same way.
             let flat = |from: f64, till: f64| used[0] >= from && used[1] <= till;
@@ -533,7 +538,7 @@ impl Sheet {
                 let covers = |c: u8| look.again(if near { c } else { cover_at((f32::from(c) / 255.0 - EDGE) * SOFT / STEEP) }, place);
                 (to.0, to.2) = passed((to.0, to.2), red_of(covers(of_red(first >> 11))), first & 0x7FF, self.never_bare);
                 if !self.never_bare && p.cover[k] < 255 {
-                    to.0 = to.0.min(covers(p.cover[k]));
+                    to.0 = less(to.0, covers(p.cover[k]));
                 }
                 if to != had {
                     self.set(i, to);
@@ -574,7 +579,8 @@ impl Sheet {
 /// All of it.
 #[derive(Default)]
 pub(super) struct Layer {
-    plots: HashMap<[i32; 2], Arc<Plot>>,
+    /// Of each level ([`FLOORS`]), as they came.
+    plots: [HashMap<[i32; 2], Arc<Plot>>; FLOORS],
     /// How much it was at the last look (bytes).
     pub(super) bytes: usize,
     /// Where a line is drawn on its way there.
@@ -627,12 +633,9 @@ impl Layer {
         let whole = ACROSS as i64;
         for plot in (lo[1].div_euclid(whole)..=hi[1].div_euclid(whole)).flat_map(|y| (lo[0].div_euclid(whole)..=hi[0].div_euclid(whole)).map(move |x| [x, y])) {
             let its = |i: usize| lo[i].max(plot[i] * whole)..=hi[i].min(plot[i] * whole + whole - 1);
-            let mut blocks = its(1).flat_map(|y| its(0).map(move |x| [x, y])).filter(|b| s.height[((north - b[1]) * whole + b[0] - from[0]) as usize] != 0).peekable();
-            if blocks.peek().is_none() {
-                continue;
-            }
+            let blocks = its(1).flat_map(|y| its(0).map(move |x| [x, y])).filter(|b| s.height[((north - b[1]) * whole + b[0] - from[0]) as usize] != 0);
             let at = plot.map(|v| v as i32);
-            let to = Arc::make_mut(self.plots.entry(at).or_insert_with(|| Arc::new(Plot::new(at))));
+            let mut on = [false; FLOORS];
             for b in blocks {
                 let (bx, by) = ((b[0] - from[0]) as usize, (north - b[1]) as usize);
                 let (key, ground) = (s.height[by * ACROSS + bx], b.map(|v| v * 4));
@@ -647,11 +650,16 @@ impl Layer {
                     })
                 });
                 let block = ((b[1] - plot[1] * whole) * whole + b[0] - plot[0] * whole) as usize;
+                let floor = Self::floor(&self.plots, &at, block, key & 0xFFFF, &clock, now as i64);
+                let to = Arc::make_mut(self.plots[floor].entry(at).or_insert_with(|| Arc::new(Plot::new(at))));
+                on[floor] = true;
                 let its = if used[0] == used[1] { used[0] } else { used_at(ground.map(|v| (v as f32 + 2.0) * STEP)) };
                 let new = Left { z: key as u16, own: key >> 16 != 0, used: its, points };
                 to.add(block, ground, &new, &clock, out_of(bubble, to.middle(block)), now as i64);
             }
-            to.sees();
+            for (plots, _) in self.plots.iter_mut().zip(on).filter(|(_, on)| *on) {
+                plots.get_mut(&at).into_iter().for_each(|p| Arc::make_mut(p).sees());
+            }
         }
         for by in rows[0]..=rows[1] {
             s.height[by * ACROSS + cols[0]..=by * ACROSS + cols[1]].fill(0);
@@ -666,15 +674,35 @@ impl Layer {
         }
     }
 
+    /// In which of the plots of a square what lies so high in this block goes: with what is on the same level, or where
+    /// nothing is yet or no more. Where all have something else the first one's gives way, or that keeps its place
+    /// ([`Plot::add`]).
+    fn floor(plots: &[HashMap<[i32; 2], Arc<Plot>>; FLOORS], at: &[i32; 2], block: usize, z: u64, clock: &Clock, now: i64) -> usize {
+        let there = |floor: &HashMap<_, Arc<Plot>>| {
+            let p = floor.get(at)?;
+            let b = p.blocks.get(usize::from(p.index[block]))?;
+            (!p.is_gone(b, clock, now)).then_some(u64::from(b.z))
+        };
+        let mut free = None;
+        for (i, floor) in plots.iter().enumerate() {
+            match there(floor) {
+                Some(had) if lies_over(z, had) || lies_over(had, z) => (),
+                Some(_) => return i,
+                None => free = free.or(Some(i)),
+            }
+        }
+        free.unwrap_or(0)
+    }
+
     /// The bubble is there now, and all stays as long as it says; `was`: as it was till now.
     pub(super) fn hold(&mut self, was: &Life, bubble: &Bubble, now: u64) {
         let life = bubble.life(Whose::Others);
         if life.worn[0] == 0 {
-            return self.plots.clear();
+            return self.plots.iter_mut().for_each(HashMap::clear);
         }
         let before = self.was.replace((*bubble, now)).filter(|(b, then)| b.far == bubble.far && now.saturating_sub(*then) <= HOLDS * 4);
         let (others, now, clocks) = (life != *was, now as i64, [Clock::new(was), Clock::new(&life)]);
-        for p in self.plots.values_mut() {
+        for p in self.plots.iter_mut().flat_map(HashMap::values_mut) {
             let [near, far] = p.off(bubble.cam).map(|off| if bubble.far > 0.0 { off - bubble.far - ROOM * 0.5 } else { f32::MAX });
             // Those the edge does not come to are all in it or all out of it, as they were.
             let stays = match p.has {
@@ -706,22 +734,22 @@ impl Layer {
             return;
         }
         let (now, clock) = (now as i64, Clock::new(life));
-        self.plots.retain(|_, p| {
+        self.plots.iter_mut().for_each(|floor| floor.retain(|_, p| {
             let (all, over) = (p.blocks.len(), p.blocks.iter().filter(|b| p.is_gone(b, &clock, now)).count());
             if over > 0 && over < all {
                 Arc::make_mut(p).prune(&clock, now);
             }
             over < all
-        });
-        self.bytes = self.plots.values().map(|p| p.bytes()).sum();
+        }));
+        self.bytes = self.plots.iter().flat_map(HashMap::values).map(|p| p.bytes()).sum();
         if self.bytes > MOST {
-            let mut far: Vec<(f32, [i32; 2])> = self.plots.values().map(|p| (p.off(cam)[0], p.at)).collect();
+            let mut far: Vec<(f32, [i32; 2])> = self.plots.iter().flat_map(HashMap::values).map(|p| (p.off(cam)[0], p.at)).collect();
             far.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
             for (off, at) in far {
                 if self.bytes <= if off > PICTURES { MOST / 10 * 9 } else { MOST / 2 * 3 } {
                     break;
                 }
-                self.bytes -= self.plots.remove(&at).map_or(0, |p| p.bytes());
+                self.bytes -= self.plots.iter_mut().filter_map(|floor| floor.remove(&at)).map(|p| p.bytes()).sum::<usize>();
             }
         }
     }
@@ -730,14 +758,17 @@ impl Layer {
     pub(super) fn around(&self, from: [f32; 2], span: f32) -> Vec<Arc<Plot>> {
         let [lo, hi] = [-SLACK, span + SLACK].map(|by| from.map(|v| ((v + by) / SPAN).floor() as i32));
         let is_in = |at: &[i32; 2]| (0..2).all(|i| (lo[i]..=hi[i]).contains(&at[i]));
-        if (hi[0] - lo[0] + 1) as usize * (hi[1] - lo[1] + 1) as usize > self.plots.len() {
-            return self.plots.values().filter(|p| is_in(&p.at)).cloned().collect();
-        }
-        (lo[1]..=hi[1]).flat_map(|y| (lo[0]..=hi[0]).map(move |x| [x, y])).filter_map(|at| self.plots.get(&at).cloned()).collect()
+        let of = |plots: &HashMap<[i32; 2], Arc<Plot>>| -> Vec<Arc<Plot>> {
+            if (hi[0] - lo[0] + 1) as usize * (hi[1] - lo[1] + 1) as usize > plots.len() {
+                return plots.values().filter(|p| is_in(&p.at)).cloned().collect();
+            }
+            (lo[1]..=hi[1]).flat_map(|y| (lo[0]..=hi[0]).map(move |x| [x, y])).filter_map(|at| plots.get(&at).cloned()).collect()
+        };
+        self.plots.iter().flat_map(of).collect()
     }
 
     #[cfg(test)]
     pub(super) fn plots(&self) -> usize {
-        self.plots.len()
+        self.plots.iter().map(HashMap::len).sum()
     }
 }

@@ -1,7 +1,10 @@
-//! Where the player put the mod, and who loads it there: ViceHook, VISE, or the game's layer itself.
+//! Where the player put the mod, and who loads it there: ViceHook, VISE, or the game's layer itself. And how its files are written.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::vh::Wrong;
 
@@ -28,6 +31,48 @@ pub(crate) fn bring(to: &Path, mut places: impl Iterator<Item = PathBuf>, name: 
         }
     }
     Some(from)
+}
+
+/// The text of one of the small files that are kept from one start to the next: no more than the first 64 KB, whatever became of the file, and what is no text in it is
+/// taken for another letter. None if there is no such file.
+pub(crate) fn kept(file: &Path) -> Option<String> {
+    const MOST: u64 = 64 * 1024;
+    let mut all = Vec::new();
+    std::fs::File::open(file).ok()?.take(MOST).read_to_end(&mut all).ok()?;
+    Some(String::from_utf8_lossy(&all).into_owned())
+}
+
+/// Writes `file` anew, with the text that `make` gives for it, on a thread of its own: a slow disk must not hold up the game. It is written beside and moved
+/// over, so a crash never leaves half a file. Of more than one at a time for the same file, counted by `last`, only the last is written. `what`: for the
+/// log if that fails.
+pub(crate) fn keep(file: &Path, last: &'static AtomicU32, what: &'static str, make: impl FnOnce(&Path) -> String + Send + 'static) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let (file, n) = (file.to_path_buf(), last.fetch_add(1, Ordering::AcqRel) + 1);
+    let write = move || {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.load(Ordering::Acquire) != n {
+            return;
+        }
+        let mut beside = file.clone().into_os_string();
+        beside.push(".tmp");
+        if let Err(e) = std::fs::write(&beside, make(&file)).and_then(|()| put_in_place(Path::new(&beside), &file)) {
+            tracing::warn!("{what} is not kept: {e}");
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("dws-files".into()).spawn(write) {
+        tracing::warn!("{what} is not kept: {e}");
+    }
+}
+
+/// Puts one file in the place of another. A program that has just looked at one of them, as a scanner does, may still hold it: then again, for up to a second.
+fn put_in_place(new: &Path, old: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if std::fs::rename(new, old).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::rename(new, old)
 }
 
 /// The log of a mod that has not started after a minute, for the player. `hooks`: every ViceHook.dll in the game.
@@ -68,9 +113,53 @@ pub(crate) fn note(hooks: &[(String, Wrong)], vise: Option<bool>) -> String {
 mod tests {
     use super::*;
 
+    /// Of a file that is far too large only its beginning is read, and what is no text in it takes nothing of the rest away.
+    #[test]
+    fn no_more_than_the_beginning_of_a_file_is_read() {
+        let file = std::env::temp_dir().join(format!("dws-large-{}", std::process::id()));
+        std::fs::write(&file, b"1 2\n\xFF\xFE\n3 4\n").unwrap();
+        assert_eq!(kept(&file).unwrap(), "1 2\n\u{FFFD}\u{FFFD}\n3 4\n");
+        // (Where the disk has no room for that it is no larger.)
+        let _ = std::fs::File::options().write(true).open(&file).unwrap().set_len(1 << 40);
+        let text = kept(&file).unwrap();
+        assert!(text.starts_with("1 2\n") && text.len() < 70_000, "{}", text.len());
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(kept(&file), None);
+    }
+
     #[test]
     fn a_log_names_no_more_than_the_last_folder() {
         assert_eq!(short(Path::new("/home/somebody/game/mods/ViceHook.dll")), "mods\\ViceHook.dll");
+    }
+
+    /// Whoever writes does not wait for the disk. What was given last is in the file in the end, and nothing is left beside it.
+    #[test]
+    fn of_many_texts_the_last_is_kept() {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("dws-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.ini");
+        std::fs::write(&file, "kept 1").unwrap();
+        let ((go, wait), (begins, begun)) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+        keep(&file, &LAST, "a test", move |file| {
+            begins.send(()).unwrap();
+            wait.recv().unwrap();
+            std::fs::read_to_string(file).unwrap() + ", 0"
+        });
+        begun.recv().unwrap();
+        for i in 1..=20 {
+            keep(&file, &LAST, "a test", move |file| format!("{}, {i}", std::fs::read_to_string(file).unwrap()));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept 1");
+        go.send(()).unwrap();
+        let is = || std::fs::read_to_string(&file).unwrap();
+        let began = std::time::Instant::now();
+        while !is().ends_with(", 20") && began.elapsed().as_secs() < 20 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(is(), "kept 1, 0, 20");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

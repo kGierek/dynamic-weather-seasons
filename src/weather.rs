@@ -14,7 +14,7 @@
 //! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
 //! are not installed, and no state of theirs is armed, otherwise.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,9 @@ const DRY_WEIGHT: [f32; MAX_SUBSEASONS] = [0.6, 0.6, 0.6, 0.8, 1.0, 0.0, 0.0, 1.
 /// March), none of the shoulder seasons whose days can bring a shower.
 const DRY_WINTER: [f32; MAX_SUBSEASONS] = [0.6, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0];
 const WET_RANKS: [usize; 2] = [5, 6];
+/// The same as bits, and those of [`DRY_WINTER`].
+pub(crate) const RAINY: u8 = 1 << WET_RANKS[0] | 1 << WET_RANKS[1];
+const DRIEST: u8 = 0b111;
 
 /// How much more likely a season this far round the year is (ranks run in
 /// calendar order, 7 wraps to 0): mostly the next or previous one.
@@ -360,6 +363,39 @@ fn vanilla_chosen() -> bool {
         })
 }
 
+/// How the season mode draws.
+fn chooser(bag: SeasonBag) -> Chooser {
+    match bag {
+        SeasonBag::Florida => Chooser::Florida(rain_chance()),
+        // With an F10 rain chance, random follows it too; without, the bag.
+        SeasonBag::Mixed => crate::settings::rain_chance().map_or(Chooser::Bag(&SEASON_BAG), Chooser::Jump),
+    }
+}
+
+/// What the menu's choices for the seasons come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToCome {
+    /// The seasons (bit = rank) that are drawn sooner or later, whichever there is now.
+    pub seasons: u8,
+    /// Whether the rainy season chance changes how often one of them is: where the mode has a rainy and a dry one to draw.
+    /// (At 0% it leaves out the dry ones that can have a shower, too, with or without a rainy one.)
+    pub by_chance: bool,
+}
+
+/// That, with `on` (one of winter, spring, summer and autumn) switched on. `None`: the seasons are the story's.
+pub(crate) fn seasons_to_come(on: Option<u8>) -> Option<ToCome> {
+    let SeasonMode::Random { bag, .. } = season_mode() else { return None };
+    let mut plan = SeasonPlan::new(0);
+    (plan.allowed, plan.shares) = (crate::settings::seasons_allowed(), crate::settings::season_shares());
+    if let Some(season) = on.filter(|&season| !crate::settings::season_comes(season)) {
+        plan.allowed |= 3 << (season * 2);
+    }
+    let drawn = if plan.rest() > 0 { plan.others() } else { 0 };
+    let has = |some: u8| drawn & some != 0;
+    let at_none = crate::settings::rain_chance() == Some(0.0) && has(DRIEST) && has(!(DRIEST | RAINY));
+    Some(ToCome { seasons: plan.to_come(chooser(bag)), by_chance: has(RAINY) && has(!RAINY) || at_none })
+}
+
 /// What F10 changed since the last call (nothing on the first): `.0` the
 /// season mode or the shuffle choice (a new season now), `.1` the seasons
 /// switched on or off or given a chance (a new season only if the current one is now off). A new
@@ -451,24 +487,27 @@ impl KeptSeason {
 
 static KEPT_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// The in-game day (since 1970) the season that goes on was drawn on; `i32::MIN`: none is known.
+static SEASON_SINCE: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// The in-game day (since 1970, from 06:00 on) the season now was drawn on; none if the story or the calendar has them, or nothing is drawn yet.
+pub(crate) fn season_since() -> Option<i32> {
+    Some(SEASON_SINCE.load(Ordering::Relaxed)).filter(|day| *day != i32::MIN)
+}
+
 /// Takes the season of the last session from `path`, and keeps it there from now on.
 pub(crate) fn keep_season_in(path: std::path::PathBuf) {
-    let kept = std::fs::read_to_string(&path).ok().and_then(|text| KeptSeason::read(&text));
+    let kept = crate::place::kept(&path).and_then(|text| KeptSeason::read(&text));
     if let Ok(mut plan) = season_plan().lock() {
         plan.kept = kept;
     }
     let _ = KEPT_FILE.set(path);
 }
 
-/// Not on the title's thread: a slow disk would be a hitch.
 fn keep_season(kept: KeptSeason) {
+    static LAST: AtomicU32 = AtomicU32::new(0);
     let Some(path) = KEPT_FILE.get() else { return };
-    let _ = std::thread::Builder::new().spawn(move || {
-        let tmp = path.with_extension("season.tmp");
-        if let Err(e) = std::fs::write(&tmp, kept.text()).and_then(|()| std::fs::rename(&tmp, path)) {
-            tracing::warn!("weather: the season is not kept: {e}");
-        }
-    });
+    crate::place::keep(path, &LAST, "weather: the season", move |_| kept.text());
 }
 
 /// The first season of a session only waits for the clock to hold this long, so
@@ -603,6 +642,12 @@ impl SeasonPlan {
         self.kept = None;
     }
 
+    /// What is left of 100 for the seasons without a chance of their own, if there are any.
+    fn rest(&self) -> u32 {
+        let any = (0..MAX_SUBSEASONS).any(|r| self.allowed & (1 << r) != 0 && self.shares[r].is_none());
+        if any { 100u32.saturating_sub(self.shares.iter().flatten().sum()) } else { 0 }
+    }
+
     /// One of the seasons with a chance of their own; `None`: the mode draws,
     /// among the others.
     fn share_next(&mut self, from: i32) -> Option<i32> {
@@ -610,12 +655,7 @@ impl SeasonPlan {
         if self.shares.iter().all(Option::is_none) {
             return None;
         }
-        let mut shares = self.shares.map(|s| s.unwrap_or(0));
-        // What is left of 100 goes to the others, if there are any.
-        let mut rest = 100u32.saturating_sub(shares.iter().sum());
-        if (0..8).all(|r| self.allowed & (1 << r) == 0 || self.shares[r].is_some()) {
-            rest = 0;
-        }
+        let (mut shares, rest) = (self.shares.map(|s| s.unwrap_or(0)), self.rest());
         if asked && let Some(now) = usize::try_from(from).ok().filter(|&r| r < MAX_SUBSEASONS) {
             let others = rest + shares.iter().enumerate().filter(|s| s.0 != now).map(|s| s.1).sum::<u32>();
             if others > 0 {
@@ -640,6 +680,25 @@ impl SeasonPlan {
     fn others(&self) -> u8 {
         let others = (0..8).filter(|&r| self.shares[r].is_none()).fold(0, |m, r| m | 1 << r) & self.allowed;
         if others == 0 { self.allowed } else { others }
+    }
+
+    /// The seasons (bit = rank) that are drawn sooner or later, whichever there is now.
+    fn to_come(&self, chooser: Chooser) -> u8 {
+        let of = |some: &dyn Fn(usize) -> bool| (0..MAX_SUBSEASONS).filter(|&r| some(r)).fold(0, |all, r| all | 1 << r);
+        let own = of(&|r| self.shares[r].is_some_and(|s| s > 0));
+        if own != 0 && self.rest() == 0 {
+            return own;
+        }
+        let others = self.others();
+        let next = |from: usize| match chooser {
+            Chooser::Bag(source) => of(&|r| source.contains(&(r as i32))) & others,
+            Chooser::Jump(chance) | Chooser::Florida(chance) => {
+                let weights = florida_weights(from as i32, chance, false, others);
+                // With none left of these the bag has all of them.
+                Some(of(&|r| weights[r] > 0.0)).filter(|some| *some != 0).unwrap_or(others)
+            }
+        };
+        (0..MAX_SUBSEASONS).fold(own, |all, from| all | next(from))
     }
 
     /// The season wanted on `weather_day` (days counted from the change hour), changing
@@ -2104,6 +2163,8 @@ unsafe fn ground_goes_on(t: &At, clk: &DateTime, sleeps: bool, woke: bool, missi
         // The game's own time, which stands in its menu as the ground does.
         let sec = Some(get::<f32>(t.g(t.w.globals.frame_dt))).filter(|s| s.is_finite()).unwrap_or(0.0).clamp(0.0, 0.25);
         let (on, left_out) = clock.goes_on(now, sec, mission);
+        // Where rain falls as ever in a slowed game, it also gets wet as soon as ever. A clock that the menu lets run is not slowed.
+        let on = if left_out || crate::clock::set_lately() { on } else { on * crate::slow::falls().times };
         let mut passed = crate::snow::native::Passed { sec, rain, anew: due || clock.new_scene(rain, mission), mission, ..Default::default() };
         let [wet_by, dry_by] = crate::settings::roads_by_weather();
         if wet_by {
@@ -2230,7 +2291,7 @@ extern "system" fn hook_update_dynamic() {
                 *loaded = Some(now);
             }
             let loading = loaded.is_some_and(|at| now.saturating_duration_since(at) < LOAD_TAKES);
-            let slept = !loading && last.is_some_and(|l| slept_through_night(l, now_sec));
+            let slept = !loading && !crate::clock::set_lately() && last.is_some_and(|l| slept_through_night(l, now_sec));
             if slept || loading {
                 crate::snow::native::stands_anew(slept);
             }
@@ -2314,14 +2375,7 @@ extern "system" fn hook_update_dynamic() {
                     plan.forget();
                 }
                 plan.loading = loading;
-                let chooser = match bag {
-                    SeasonBag::Florida => Chooser::Florida(rain_chance()),
-                    // With an F10 rain chance, random follows it too; without, the bag.
-                    SeasonBag::Mixed => match crate::settings::rain_chance() {
-                        Some(chance) => Chooser::Jump(chance),
-                        None => Chooser::Bag(&SEASON_BAG),
-                    },
-                };
+                let chooser = chooser(bag);
                 let (mut r, changed) = plan.wanted(weather_day, days, cur_rank, Instant::now(), chooser, slept);
                 // The first of this session: rather the one the last session had.
                 let kept = if !changed {
@@ -2342,6 +2396,7 @@ extern "system" fn hook_update_dynamic() {
                 } else if changed {
                     keep_season(KeptSeason { rank: r, day: weather_day, bag });
                 }
+                SEASON_SINCE.store(plan.last_day, Ordering::Relaxed);
                 // Nothing drawn yet: hold the current season (and keep the story sync off).
                 let r = if r < 0 { cur_rank } else { r };
                 if changed && kept.is_none() {
@@ -3068,6 +3123,62 @@ mod tests {
         }
     }
 
+    /// What the menu goes by is what is drawn: from whichever season there is, these come and no others. And where it is said
+    /// that the rainy season chance changes nothing, each of them comes as often with a small one as with a large one.
+    #[test]
+    fn the_seasons_to_come_are_known() {
+        use std::time::{Duration, Instant};
+        use super::{SeasonBag, chooser, seasons_to_come};
+        use crate::settings::{self, CHANCE, MODE, choose};
+        let _one = settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = Instant::now();
+        // How often each comes (of 1) from this one on, with the seasons as the menu has them.
+        let draws = |chooser: Chooser, from: i32| {
+            let (mut plan, mut prev, mut seen) = (SeasonPlan::new(7919 + from as u64), from, [0.0f32; 8]);
+            (plan.allowed, plan.shares) = (settings::seasons_allowed(), settings::season_shares());
+            for day in 0..2000 {
+                let t = t0 + Duration::from_secs(100 * day as u64);
+                plan.wanted(day, 1, prev, t, chooser, false);
+                prev = plan.wanted(day, 1, prev, t + Duration::from_secs(6), chooser, false).0;
+                seen[prev as usize] += 1.0 / 2000.0;
+            }
+            seen
+        };
+        let mut counts = [0; 2];
+        // By rank, which of the menu's: on, off, 10%, 25%, 50%, 75% or 100%.
+        for seasons in [
+            [0; 8], [0, 1, 1, 1, 1, 1, 1, 1], [6, 0, 0, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 4, 0, 0], [0, 0, 0, 0, 0, 1, 1, 0], [0, 0, 0, 0, 0, 3, 3, 0], [1, 1, 1, 1, 1, 0, 0, 1],
+            [1, 1, 1, 0, 0, 1, 1, 0], [0, 0, 0, 0, 0, 0, 1, 0], [2, 0, 1, 1, 0, 0, 3, 0], [2, 2, 2, 1, 1, 1, 1, 1],
+        ] {
+            for (mode, chance) in [1, 2].into_iter().flat_map(|mode| [0, 1, 2, 6, 11].map(|chance| (mode, chance))) {
+                settings::reset();
+                choose(MODE, mode);
+                choose(CHANCE, chance);
+                for (rank, to) in seasons.into_iter().enumerate() {
+                    (0..to).for_each(|_| _ = settings::step_season(rank as u8, 1));
+                }
+                let bag = if mode == 1 { SeasonBag::Florida } else { SeasonBag::Mixed };
+                let to = seasons_to_come(None).unwrap();
+                let come = [0, 4, 6].iter().map(|&from| draws(chooser(bag), from)).flat_map(|seen| (0..8).filter(move |&r| seen[r] > 0.0)).fold(0, |all, r| all | 1u8 << r);
+                assert_eq!(come, to.seasons, "{seasons:?} {mode} {chance}: {come:08b} {:08b}", to.seasons);
+                if chance != 1 {
+                    let [few, many] = [Chooser::Florida(0.1), Chooser::Florida(0.9)].map(|c| draws(c, 4));
+                    let differs = few.iter().zip(many).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                    assert!(if to.by_chance { differs > 0.1 } else { differs < 0.05 }, "{seasons:?} {mode} {chance}: {differs}");
+                }
+                counts[usize::from(to.by_chance)] += 1;
+            }
+        }
+        assert!(counts.iter().all(|n| *n > 20), "{counts:?}");
+        // With a season switched on that is off; and the story's are not known.
+        settings::reset();
+        (0..2).for_each(|rank| _ = settings::step_season(rank, 1));
+        assert_eq!([None, Some(0), Some(1)].map(|on| seasons_to_come(on).unwrap().seasons), [0b1111_1100, 0xFF, 0b1111_1100]);
+        choose(MODE, 0);
+        assert!(seasons_to_come(None).is_none());
+        settings::reset();
+    }
+
     /// A clock flickering between two days never draws; days and older saves do.
     #[test]
     fn a_season_changes_only_when_it_is_not_seen() {
@@ -3173,6 +3284,52 @@ mod tests {
         assert_eq!(start(14, SeasonBag::Mixed, |_| ()).0, None, "another mode");
         assert_eq!(start(14, SeasonBag::Florida, |p| p.allowed = !(1 << 6)).0, None, "switched off");
         assert_eq!(start(14, SeasonBag::Florida, |p| p.redraw()).0, None, "shuffled");
+    }
+
+    /// Whatever became of the season's file, it has a season that can be, or none; and with it one comes as ever, on any day.
+    #[test]
+    fn a_season_comes_whatever_its_file_says() {
+        use super::{KeptSeason, SeasonBag};
+        use std::time::{Duration, Instant};
+        let (t0, mut n) = (Instant::now(), 0x2545_F491_4F6C_DD1Du64);
+        let mut dice = |most: usize| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            (n >> 16) as usize % most
+        };
+        const DAYS: [i32; 7] = [i32::MIN, i32::MIN + 1, -1, 0, 20_000, i32::MAX - 1, i32::MAX];
+        const WORDS: [&str; 12] = ["0", "7", "8", "-1", "2147483647", "-2147483648", "2147483648", "20000", "x", "", "1.5", "NaN"];
+        let mut read = [0; 2];
+        for round in 0..4000usize {
+            let mut bytes = if round % 2 == 0 {
+                KeptSeason { rank: (round / 2 % 8) as i32, day: DAYS[dice(7)], bag: SeasonBag::Mixed }.text().into_bytes()
+            } else {
+                format!("season = {}\nday={}\n mode = {}\n", WORDS[dice(12)], WORDS[dice(12)], ["Mixed", "Florida", "mixed", ""][dice(4)]).into_bytes()
+            };
+            match round / 2 % 3 {
+                0 => {}
+                1 => bytes.truncate(dice(bytes.len())),
+                _ => (0..4).for_each(|_| { let at = dice(bytes.len()); bytes[at] = dice(256) as u8 }),
+            }
+            let kept = KeptSeason::read(&String::from_utf8_lossy(&bytes));
+            assert!(kept.is_none_or(|k| (0..8).contains(&k.rank)));
+            read[usize::from(kept.is_some())] += 1;
+            let mut plan = SeasonPlan::new(round as u64);
+            plan.kept = kept;
+            for i in 0..6u64 {
+                // (The least number is no day: none is known then.)
+                let day = kept.filter(|_| dice(2) == 0).map_or(DAYS[dice(7)], |k| k.day.saturating_add(dice(3) as i32)).max(DAYS[1]);
+                let at = |ms: u64| t0 + Duration::from_millis(i * 20_000 + ms);
+                plan.wanted(day, 2, 1, at(0), Chooser::Florida(0.35), false);
+                let (season, changed) = plan.wanted(day, 2, 1, at(9000), Chooser::Florida(0.35), false);
+                assert!((0..8).contains(&season), "{round}: {season}");
+                if changed && let Some(kept) = plan.kept_instead(SeasonBag::Mixed, day, 2) {
+                    assert!(plan.current == kept.rank && (-1..2).contains(&day.saturating_sub(kept.day)), "{round}");
+                }
+            }
+        }
+        assert!(read.iter().all(|n| *n > 500), "{read:?}");
     }
 
     #[test]

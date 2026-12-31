@@ -1,13 +1,26 @@
-//! What opens the menu: a key and a pad combination, by the names they have in
-//! `DynamicWeatherSeasons.ini`. The menu offers a few; the file takes any.
+//! What opens the menu, and what turns its slow motion off and on while it is open: a key each, and a pad combination or a
+//! button, by the names they have in `DynamicWeatherSeasons.ini`. The menu offers a few; the file takes any.
 
 use std::sync::Mutex;
 
 use crate::pad::*;
 
-/// Offered by the menu; one only the file has is kept beside them.
-const KEYS: [&str; 5] = ["F12", "F3", "Home", "End", "Page Down"];
-const PADS: [&str; 5] = ["R1 + Right", "R1 + Left", "R1 + Down", "L1 + Left", "off"];
+/// What a key or a combination is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum For {
+    Menu,
+    Slow,
+}
+
+impl For {
+    fn other(self) -> For {
+        if self == For::Menu { For::Slow } else { For::Menu }
+    }
+}
+
+/// Offered by the menu for each of them, the default first; one only the file has is kept beside them.
+const KEYS: [&[&str]; 2] = [&["F12", "F3", "Home", "End", "Page Down"], &["T", "Tab", "F2", "F4", "off"]];
+const PADS: [&[&str]; 2] = [&["R1 + Right", "R1 + Left", "R1 + Down", "L1 + Left", "off"], &["Triangle", "L3", "R3", "Touchpad", "off"]];
 
 const KEY_NAMES: &[(&str, u32)] = &[
     ("off", 0), ("Backspace", 0x08), ("Tab", 0x09), ("Enter", 0x0D), ("Pause", 0x13), ("Caps Lock", 0x14), ("Space", 0x20),
@@ -19,6 +32,7 @@ const KEY_NAMES: &[(&str, u32)] = &[
 const TAKEN: [u32; 6] = [0x08, 0x0D, 0x25, 0x26, 0x27, 0x28];
 /// Delete, E and Q work it too. A file that has one of them already keeps it.
 const ALSO: [u32; 3] = [0x2E, 0x45, 0x51];
+const ESC: u32 = 0x1B;
 /// Shift, Ctrl, Alt and the Windows keys: held together with others, by the game and by Windows.
 const HELD_ONES: [u32; 11] = [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
 
@@ -33,6 +47,8 @@ const BUTTONS: &[(&str, u32)] = &[
 /// The buttons that cannot open the menu alone: the menu itself uses them, so each step in it would close it. L1 and R1
 /// can, though it uses them too: the one that opens it then only closes it.
 const NOT_ALONE: u32 = UP | DOWN | LEFT | RIGHT | A | B | X;
+/// Slow motion has one button alone: of those that the menu does not use, and that can be kept from the game whole.
+const FOR_SLOW: u32 = Y | L3 | R3 | SHARE | TOUCH;
 
 /// `Page Down`, `pagedown` and `PAGE_DOWN` are one name.
 fn plain(name: &str) -> String {
@@ -58,7 +74,7 @@ fn key_code(name: &str) -> Option<u32> {
 
 /// (held, pressed) of `R1 + Left` or of one button: the last one is pressed
 /// while the others are held. `off`: never.
-fn combo(name: &str) -> Option<(u32, u32)> {
+fn combo(of: For, name: &str) -> Option<(u32, u32)> {
     if plain(name) == "off" {
         return Some((0, 0));
     }
@@ -69,20 +85,34 @@ fn combo(name: &str) -> Option<(u32, u32)> {
     }
     let press = bits.pop()?;
     let hold = bits.iter().fold(0, |all, b| all | b);
-    (hold & press == 0 && bits.len() <= 2 && (hold != 0 || press & NOT_ALONE == 0)).then_some((hold, press))
+    let fits = match of {
+        For::Menu => hold & press == 0 && bits.len() <= 2 && (hold != 0 || press & NOT_ALONE == 0),
+        For::Slow => bits.is_empty() && press & FOR_SLOW != 0,
+    };
+    fits.then_some((hold, press))
 }
 
 /// Why a key or a combination pressed in the menu is not taken.
-pub(crate) const REFUSED: [&str; 5] = [
+pub(crate) const REFUSED: [&str; 8] = [
     "The menu itself uses this key. Press another one, or Esc.",
-    "Shift, Ctrl, Alt and Windows cannot open the menu. Press another key, or Esc.",
-    "This key cannot open the menu. Press another one, or Esc.",
+    "Shift, Ctrl, Alt and Windows cannot be used here. Press another key, or Esc.",
+    "This key cannot be used here. Press another one, or Esc.",
     "The menu itself uses this button. Hold another one with it, such as R1.",
     "Three buttons at most. Try again, or press Esc.",
+    "This opens the menu already. Press something else, or Esc.",
+    "This is for slow motion already. Press something else, or Esc.",
+    "This takes one button that the menu does not use itself. Press another one, or Esc.",
 ];
 
-/// The name of a key that was pressed, as [`set_key`] takes it, or why it cannot open the menu.
-pub(crate) fn name_of_key(code: u32) -> Result<String, &'static str> {
+fn taken_by(other: For) -> &'static str {
+    REFUSED[if other == For::Menu { 5 } else { 6 }]
+}
+
+/// The name of a key that was pressed, as [`set_key`] takes it, or why it cannot be the one for that.
+pub(crate) fn name_of_key(of: For, code: u32) -> Result<String, &'static str> {
+    if code != 0 && key(of.other()).1 == code {
+        return Err(taken_by(of.other()));
+    }
     if TAKEN.contains(&code) || ALSO.contains(&code) {
         return Err(REFUSED[0]);
     }
@@ -99,14 +129,19 @@ pub(crate) fn name_of_key(code: u32) -> Result<String, &'static str> {
     if key_code(&name) == Some(code) { Ok(name) } else { Err(REFUSED[2]) }
 }
 
-/// The name of the combination of `buttons`, held in this order, as [`set_pad`] takes it, or why it cannot open the menu.
-pub(crate) fn name_of_pad(buttons: &[u32]) -> Result<String, &'static str> {
+/// The name of the combination of `buttons`, held in this order, as [`set_pad`] takes it, or why it cannot be the one for
+/// that.
+pub(crate) fn name_of_pad(of: For, buttons: &[u32]) -> Result<String, &'static str> {
     if buttons.len() > 3 {
         return Err(REFUSED[4]);
     }
     let name = |bit: &u32| BUTTONS.iter().find(|b| b.1 == *bit).map_or("", |b| b.0);
     let name = buttons.iter().map(name).collect::<Vec<_>>().join(" + ");
-    if combo(&name).is_some() { Ok(name) } else { Err(REFUSED[3]) }
+    match combo(of, &name) {
+        None => Err(REFUSED[if of == For::Menu { 3 } else { 7 }]),
+        Some(bits) if bits == pad(of.other()).1 => Err(taken_by(of.other())),
+        Some(_) => Ok(name),
+    }
 }
 
 struct Inputs {
@@ -119,29 +154,25 @@ struct Inputs {
     own_pad: Option<String>,
 }
 
-static INPUTS: Mutex<Inputs> = Mutex::new(Inputs {
-    key: String::new(),
-    code: 0x7B,
-    pad: String::new(),
-    combo: (R1, RIGHT),
-    own_key: None,
-    own_pad: None,
-});
+const NOT_YET: Inputs = Inputs { key: String::new(), code: 0, pad: String::new(), combo: (0, 0), own_key: None, own_pad: None };
+static INPUTS: Mutex<[Inputs; 2]> = Mutex::new([NOT_YET; 2]);
 
-fn with<R>(f: impl FnOnce(&mut Inputs) -> R) -> R {
-    let mut i = INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+fn with<R>(of: For, f: impl FnOnce(&mut Inputs) -> R) -> R {
+    let mut all = INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = &mut all[of as usize];
     if i.key.is_empty() {
-        i.key = KEYS[0].to_owned();
-        i.pad = PADS[0].to_owned();
+        let (key, pad) = defaults(of);
+        (i.key, i.code) = (key.to_owned(), key_code(key).unwrap_or(0));
+        (i.pad, i.combo) = (pad.to_owned(), combo(of, pad).unwrap_or((0, 0)));
     }
-    f(&mut i)
+    f(i)
 }
 
 /// Takes a key by name; false (and no change) when it is not one.
-pub(crate) fn set_key(name: &str) -> bool {
-    let Some(code) = key_code(name) else { return false };
-    with(|i| {
-        let offered = KEYS.iter().find(|k| plain(k) == plain(name));
+pub(crate) fn set_key(of: For, name: &str) -> bool {
+    let Some(code) = key_code(name).filter(|code| of == For::Menu || !ALSO.contains(code) && *code != ESC) else { return false };
+    with(of, |i| {
+        let offered = KEYS[of as usize].iter().find(|k| plain(k) == plain(name));
         i.key = offered.map_or_else(|| name.trim().to_owned(), |k| (*k).to_owned());
         i.code = code;
         if offered.is_none() {
@@ -152,10 +183,10 @@ pub(crate) fn set_key(name: &str) -> bool {
 }
 
 /// Takes a pad combination by name; false (and no change) when it is not one.
-pub(crate) fn set_pad(name: &str) -> bool {
-    let Some(bits) = combo(name) else { return false };
-    with(|i| {
-        let offered = PADS.iter().find(|p| plain(p) == plain(name));
+pub(crate) fn set_pad(of: For, name: &str) -> bool {
+    let Some(bits) = combo(of, name) else { return false };
+    with(of, |i| {
+        let offered = PADS[of as usize].iter().find(|p| plain(p) == plain(name));
         i.pad = offered.map_or_else(|| name.trim().to_owned(), |p| (*p).to_owned());
         i.combo = bits;
         if offered.is_none() {
@@ -165,34 +196,41 @@ pub(crate) fn set_pad(name: &str) -> bool {
     true
 }
 
-fn next(offered: &[&str], own: Option<String>, now: &str, by: i32) -> String {
+/// The one after `now` among those offered and the file's own, or before it, that is `free`.
+fn next(offered: &[&str], own: Option<String>, now: &str, by: i32, free: impl Fn(&str) -> bool) -> String {
     let mut all: Vec<String> = offered.iter().map(|s| (*s).to_owned()).collect();
     all.extend(own);
     let at = all.iter().position(|s| s == now).unwrap_or(0) as i32;
-    all[(at + by).rem_euclid(all.len() as i32) as usize].clone()
+    let mut round = (1..=all.len() as i32).map(|i| &all[(at + by * i).rem_euclid(all.len() as i32) as usize]);
+    round.find(|name| free(name)).cloned().unwrap_or_else(|| now.to_owned())
 }
 
 /// The menu's row: the next key offered.
-pub(crate) fn step_key(by: i32) {
-    let to = with(|i| next(&KEYS, i.own_key.clone(), &i.key, by));
-    set_key(&to);
+pub(crate) fn step_key(of: For, by: i32) {
+    let other = key(of.other()).1;
+    let free = |name: &str| other == 0 || key_code(name) != Some(other);
+    let to = with(of, |i| next(KEYS[of as usize], i.own_key.clone(), &i.key, by, free));
+    set_key(of, &to);
 }
 
-pub(crate) fn step_pad(by: i32) {
-    let to = with(|i| next(&PADS, i.own_pad.clone(), &i.pad, by));
-    set_pad(&to);
+pub(crate) fn step_pad(of: For, by: i32) {
+    let other = pad(of.other()).1;
+    let free = |name: &str| combo(of, name).is_some_and(|bits| bits == (0, 0) || bits != other);
+    let to = with(of, |i| next(PADS[of as usize], i.own_pad.clone(), &i.pad, by, free));
+    set_pad(of, &to);
 }
 
-pub(crate) fn key() -> (String, u32) {
-    with(|i| (i.key.clone(), i.code))
+pub(crate) fn key(of: For) -> (String, u32) {
+    with(of, |i| (i.key.clone(), i.code))
 }
 
-pub(crate) fn pad() -> (String, (u32, u32)) {
-    with(|i| (i.pad.clone(), i.combo))
+pub(crate) fn pad(of: For) -> (String, (u32, u32)) {
+    with(of, |i| (i.pad.clone(), i.combo))
 }
 
-pub(crate) fn defaults() -> (&'static str, &'static str) {
-    (KEYS[0], PADS[0])
+/// The key and the combination at first.
+pub(crate) fn defaults(of: For) -> (&'static str, &'static str) {
+    (KEYS[of as usize][0], PADS[of as usize][0])
 }
 
 #[cfg(test)]
@@ -202,6 +240,10 @@ mod tests {
     /// Every key that is taken has a name that the ini reads as the same key.
     #[test]
     fn pressed_ones_get_the_names_of_the_ini() {
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::reset();
+        let name_of_key = |code| super::name_of_key(For::Menu, code);
+        let name_of_pad = |buttons: &[u32]| super::name_of_pad(For::Menu, buttons);
         let of = |code| name_of_key(code).unwrap();
         assert_eq!([0x7B, 0x77, 0x22, 0x4B, 0x35, 0x65, 0x6B, 0xDC].map(of), ["F12", "F8", "Page Down", "K", "5", "Num 5", "Num +", "0xDC"]);
         for code in 0..0x200 {
@@ -220,6 +262,36 @@ mod tests {
         assert_eq!((name_of_pad(&[LEFT]), name_of_pad(&[L1, R1, L2, X])), (Err(REFUSED[3]), Err(REFUSED[4])));
     }
 
+    /// What opens the menu cannot turn its slow motion on too, nor the other way round, and what is offered leaves it out. Slow motion has one button alone.
+    #[test]
+    fn no_two_are_the_same() {
+        let _one = crate::settings::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::reset();
+        assert_eq!([For::Menu, For::Slow].map(|of| (key(of).1, pad(of).1)), [(0x7B, (R1, RIGHT)), (0x54, (0, Y))]);
+        assert_eq!((name_of_key(For::Slow, 0x7B), name_of_key(For::Slow, 0x71)), (Err(REFUSED[5]), Ok("F2".to_owned())));
+        for button in [Y, L3, R3, SHARE, TOUCH] {
+            assert!(name_of_pad(For::Slow, &[button]).is_ok_and(|name| combo(For::Slow, &name) == Some((0, button))));
+        }
+        for other in [[X].as_slice(), &[UP], &[L1], &[L2], &[OPTIONS], &[R1, Y], &[L3, R3]] {
+            assert_eq!(name_of_pad(For::Slow, other), Err(REFUSED[7]), "{other:?}");
+        }
+        assert_eq!(name_of_pad(For::Menu, &[L1, Y]).unwrap(), "L1 + Triangle", "together with another one it is something else");
+        assert!(set_key(For::Slow, "F3") && set_pad(For::Slow, "Touchpad"));
+        assert_eq!((name_of_key(For::Menu, 0x72), name_of_pad(For::Menu, &[TOUCH])), (Err(REFUSED[6]), Err(REFUSED[6])));
+        assert!(set_pad(For::Menu, "L3") && set_pad(For::Slow, "Triangle"));
+        (step_key(For::Menu, 1), step_pad(For::Slow, 1)).0;
+        assert_eq!((key(For::Menu).0.as_str(), pad(For::Slow).0.as_str()), ("Home", "R3"), "F3 and L3 are not free");
+        for taken in ["Q", "E", "Delete", "0x1B", "Enter"] {
+            assert!(!set_key(For::Slow, taken), "{taken}");
+        }
+        assert!(!set_pad(For::Slow, "R1 + Triangle") && !set_pad(For::Slow, "Square"));
+        // Two that are off are no clash.
+        assert!(set_key(For::Menu, "off") && set_key(For::Slow, "F4") && set_pad(For::Menu, "off") && set_pad(For::Slow, "Touchpad"));
+        (step_key(For::Slow, 1), step_pad(For::Slow, 1)).0;
+        assert_eq!((key(For::Slow).0.as_str(), pad(For::Slow).0.as_str()), ("off", "off"));
+        crate::settings::reset();
+    }
+
     #[test]
     fn names_are_read_as_people_write_them() {
         assert_eq!(key_code("F12"), Some(0x7B));
@@ -230,20 +302,20 @@ mod tests {
         for bad in ["", "F25", "F0", "Enter", "left", "banana", "0x01", "0xFFF", "ż"] {
             assert_eq!(key_code(bad), None, "{bad}");
         }
-        assert_eq!(combo("R1 + Left"), Some((R1, LEFT)));
-        assert_eq!(combo("rb+left"), Some((R1, LEFT)));
-        assert_eq!(combo("L1 + R1 + Square"), Some((L1 | R1, X)));
-        assert_eq!(combo("Touchpad"), Some((0, TOUCH)));
-        assert_eq!(combo("L3 + R3"), Some((L3, R3)), "the file takes it, the menu does not offer it");
-        assert_eq!([combo("L1"), combo("rb")], [Some((0, L1)), Some((0, R1))], "alone, though the menu uses them");
+        assert_eq!(combo(For::Menu, "R1 + Left"), Some((R1, LEFT)));
+        assert_eq!(combo(For::Menu, "rb+left"), Some((R1, LEFT)));
+        assert_eq!(combo(For::Menu, "L1 + R1 + Square"), Some((L1 | R1, X)));
+        assert_eq!(combo(For::Menu, "Touchpad"), Some((0, TOUCH)));
+        assert_eq!(combo(For::Menu, "L3 + R3"), Some((L3, R3)), "the file takes it, the menu does not offer it");
+        assert_eq!([combo(For::Menu, "L1"), combo(For::Menu, "rb")], [Some((0, L1)), Some((0, R1))], "alone, though the menu uses them");
         for bad in ["", "R1 +", "Left", "Cross", "R1 + R1", "R1 + Nose", "L1+R1+L2+R2"] {
-            assert_eq!(combo(bad), None, "{bad}");
+            assert_eq!(combo(For::Menu, bad), None, "{bad}");
         }
-        assert!(KEYS.iter().all(|k| key_code(k).is_some()) && PADS.iter().all(|p| combo(p).is_some()));
-        assert!(!PADS.contains(&"L3 + R3"));
+        assert!(KEYS.concat().iter().all(|k| key_code(k).is_some()) && [For::Menu, For::Slow].iter().all(|of| PADS[*of as usize].iter().all(|p| combo(*of, p).is_some())));
+        assert!(!PADS.concat().contains(&"L3 + R3"));
         // One of the file's own stays in the menu's round.
-        assert_eq!(next(&PADS, Some("L2 + Up".into()), "off", 1), "L2 + Up");
-        assert_eq!(next(&PADS, Some("L2 + Up".into()), "L2 + Up", 1), PADS[0]);
-        assert_eq!(next(&PADS, None, PADS[0], -1), "off");
+        let next = |own: Option<&str>, now: &str, by: i32| next(PADS[0], own.map(str::to_owned), now, by, |_| true);
+        assert_eq!((next(Some("L2 + Up"), "off", 1).as_str(), next(Some("L2 + Up"), "L2 + Up", 1).as_str()), ("L2 + Up", PADS[0][0]));
+        assert_eq!(next(None, PADS[0][0], -1), "off");
     }
 }

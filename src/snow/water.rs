@@ -23,6 +23,9 @@ pub(super) const CELL: f32 = 8.0;
 /// this column and row on. Only every other row has them: each block's first point says whose vehicle's it is.
 const BANDS: usize = 12;
 const AT: [usize; 2] = [128, 5];
+/// The rows they are in.
+#[cfg(test)]
+pub(super) const ROWS: std::ops::Range<usize> = AT[1]..AT[1] + BANDS * 2;
 /// A word is how far below the first of these the water is (m), down to the second: a white point, as all that
 /// nobody touched, is none.
 const TOP: f32 = 1100.0;

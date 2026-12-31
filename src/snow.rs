@@ -84,6 +84,7 @@ pub(crate) fn flakes(on: [(bool, bool, f32); 2]) -> bool {
 }
 
 mod builder;
+pub(crate) use builder::fnv1a;
 /// Native snow: the game's own snow on the ground and its own falling snow.
 pub(crate) mod native;
 mod patch;

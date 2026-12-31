@@ -20,8 +20,17 @@ pub(super) const WORN_STAYS: u64 = 10 * 60_000;
 pub(super) const WORN_FROM: f64 = 0.5 + WORN as f64 * 0.5;
 pub(super) const WORN_TILL: f64 = 1.5;
 pub(super) const GONE_AT: f64 = 2.0;
-/// Over so many m a track comes and goes where it begins or ends for no reason.
+/// Over so many m a track comes and goes where it begins or ends for no reason, but goes on nearby: the game moved the vehicle on by
+/// some m, or one of its wheels had no ground for a while.
 pub(super) const FADES: f32 = 3.0;
+/// The same where the game put the vehicle on the road or took it away. Nobody is to see the place, as no wheel can have come down or
+/// left the ground there: so it is as long as that, but no longer than half as far as it is from the camera.
+pub(super) const FADES_LONG: f32 = 24.0;
+
+/// Over how many m the track of a vehicle comes that the game puts there, so far (m) from the camera, or goes where it takes it away.
+pub(super) fn fades_over(off: f32) -> f32 {
+    (off * 0.5).clamp(FADES, FADES_LONG)
+}
 /// Lines are counted this often (ms), and one that was there at so many of these looks is part of the ground from then on: as
 /// its vehicle may be gone by then, the end of its track is a line for so long.
 const COUNTS: u64 = 5000;
@@ -116,9 +125,9 @@ impl Life {
         if self.worn[0] == 0 || late <= f64::from(WORN) { 0.5 + late * 0.5 } else { WORN_TILL + (late - f64::from(WORN)) / (1.0 - f64::from(WORN)) * 0.5 }
     }
 
-    /// How old (ms) a new track is made so many m from where it begins or ends for no reason.
-    pub(super) fn begins(&self, far: f32) -> i64 {
-        if far >= FADES { 0 } else { self.over(self.fades(far / FADES), false) }
+    /// How old (ms) a new track is made that begins for no reason, after such a part (0 to 1) of the way over which it does.
+    pub(super) fn begins(&self, part: f32) -> i64 {
+        if part >= 1.0 { 0 } else { self.over(self.fades(part), false) }
     }
 
     /// When it looks another way than at a time before: once the snow closes in, and then in steps of such a `part` of
@@ -194,11 +203,11 @@ impl Line {
         self.pass |= COUNTED << LOOKED;
     }
 
-    /// Of one of its ends nothing is seen from now on, or no more than there is so many m from that.
-    fn fade(&mut self, end: usize, far: f32, life: &Life, now: u64) {
+    /// Of one of its ends no more than such a `part` (0 to 1) is seen from now on.
+    fn fade(&mut self, end: usize, part: f32, life: &Life, now: u64) {
         let mut times = self.times();
-        let used = life.fades(far / FADES);
-        if far < FADES && life.used(times[end], now) < used {
+        let used = life.fades(part);
+        if part < 1.0 && life.used(times[end], now) < used {
             times[end].at = now as i64 - life.over(used, times[end].inside);
             // The time of a line is not before all time; that of its beginning may be.
             let before = times[1].at < 1 && !times[1].inside;
@@ -219,22 +228,24 @@ impl Bubble {
 }
 
 impl Store {
-    /// The line a wheel ended there.
-    fn ended(&mut self, p: [f32; 2]) -> Option<&mut Line> {
-        self.squares.get_mut(&Store::square(p))?.iter_mut().rev().find(|l| l.is_rolled() && l.b == p && l.a != p)
+    /// The line a wheel ended there, that is not the one it went on with from there (`on`: where that one ends).
+    fn ended(&mut self, p: [f32; 2], on: Option<[f32; 2]>) -> Option<&mut Line> {
+        self.squares.get_mut(&Store::square(p))?.iter_mut().rev().find(|l| l.is_rolled() && l.b == p && l.a != p && Some(l.a) != on)
     }
 
-    /// A track ends here for no reason: it comes to that bit by bit. Its lines that are others now.
-    pub(super) fn ends(&mut self, mut p: [f32; 2], now: u64) -> Vec<Line> {
+    /// A track ends here for no reason: it comes to that bit by bit, `over` so many m. Its lines that are others now.
+    pub(super) fn ends(&mut self, mut p: [f32; 2], over: f32, now: u64) -> Vec<Line> {
         let (mut far, mut out, lives) = (0.0, Vec::new(), [Whose::Others, Whose::Player].map(|whose| self.bubble.life(whose)));
-        while far < FADES && out.len() < 16 {
-            let Some(l) = self.ended(p) else { break };
+        let mut on = None;
+        // (Round a bend its lines are short.)
+        while far < over && out.len() < 64 {
+            let Some(l) = self.ended(p, on) else { break };
             let (from, long, life) = (l.a, (l.a[0] - l.b[0]).hypot(l.a[1] - l.b[1]), lives[usize::from(l.whose == Whose::Player)]);
-            l.fade(0, far + long, &life, now);
+            l.fade(0, (far + long) / over, &life, now);
             let end = usize::from(l.b == p);
-            l.fade(end, far, &life, now);
+            l.fade(end, far / over, &life, now);
             out.push(*l);
-            (p, far) = (from, far + long);
+            (on, p, far) = (Some(p), from, far + long);
         }
         out
     }
@@ -251,11 +262,11 @@ impl Store {
         if counts {
             self.next_count = now + COUNTS;
             for mut p in std::mem::take(&mut self.live) {
-                let mut far = 0.0;
-                while far < FADES && let Some(l) = self.ended(p) {
+                let (mut far, mut on) = (0.0, None);
+                while far < FADES_LONG && let Some(l) = self.ended(p, on) {
                     l.pass &= !(COUNTED << LOOKED);
                     far += (l.a[0] - l.b[0]).hypot(l.a[1] - l.b[1]).max(0.01);
-                    p = l.a;
+                    (on, p) = (Some(p), l.a);
                 }
             }
         }
@@ -303,7 +314,7 @@ const SPARSE_PARTS: f32 = 1.0;
 /// The farthest vehicles are looked at each 60 to 120 ms, a frame may be held up as long again, and the game itself moves
 /// those far off on only each some frames. What took longer than this (ms), or went farther (m), is not known well enough.
 const LATEST: u64 = 650;
-const FARTHEST: f32 = 18.0;
+pub(super) const FARTHEST: f32 = 18.0;
 /// It went there if that is as far as its speed says, but for so many m, the way of so many s (each place is up to a frame old)
 /// and such a part of it; and if it faced no more than this beside its way at both ends (radians). Where it is not known to
 /// face so, sliding, it may be so far beside the way it went before (m, and that part of the way).
@@ -312,6 +323,15 @@ const OFF_S: f32 = 0.06;
 const OFF_PART: f32 = 0.1;
 const BESIDE: f32 = 0.35;
 const ASIDE_OF: [f32; 2] = [0.2, 0.25];
+/// Far off the game moves cars on in uneven steps, so their speed does not say how far one goes at a time. One that drives (faster than so many m/s) and faced along
+/// its way at both ends, but for so much (radians), went straight on: for no longer than this (ms), no farther than that (m), and no farther than so many times the way
+/// of its speed and so many m.
+const DRIVES: f32 = 2.0;
+const STRAIGHT: f32 = 0.08;
+const STRAIGHT_LATEST: u64 = 2000;
+const STRAIGHT_FARTHEST: f32 = 45.0;
+const STRAIGHT_TIMES: f32 = 2.5;
+const STRAIGHT_OFF: f32 = 8.0;
 /// No vehicle is faster (m/s). How fast it goes by its places is measured over so many ms.
 const FASTEST: f32 = 80.0;
 const MEASURES: u64 = 90;
@@ -325,8 +345,6 @@ pub(super) const HOPS: u64 = 80;
 /// Why a way is not made up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Why {
-    /// The vehicle is another one, or was not followed before.
-    Another,
     /// It was seen there too long ago, or too far off.
     Late,
     Far,
@@ -357,14 +375,41 @@ pub(super) struct Seen {
     pub(super) goes: Option<[f32; 2]>,
     pub(super) by: [f32; 2],
     pub(super) ms: u64,
-    /// How far it came (m) since it was there for no reason: all its wheels' tracks begin bit by bit until then.
+    /// It was there for no reason: how much it came since (from 1 on all) of the way over which all its wheels' tracks begin bit by
+    /// bit, and how long that way is (m).
     pub(super) begun: f32,
+    pub(super) over: f32,
+    /// For the log: when and where it was found, and when and where its first wheel was last before they all lost the ground.
+    pub(super) found: (u64, [f32; 2]),
+    pub(super) left: Option<(u64, [f32; 2])>,
 }
 
 impl Seen {
     /// One that was looked at now for the first time.
     pub(super) fn new(id: Option<u32>, now: u64) -> Seen {
-        Seen { id, looked: now, ..Seen::default() }
+        Seen { id, looked: now, over: FADES, ..Seen::default() }
+    }
+
+    /// It is there for no reason that is to be seen, and its tracks begin over so many m from here on.
+    pub(super) fn appears(&mut self, over: f32) {
+        (self.begun, self.over) = (0.0, over);
+    }
+
+    /// Why its track begins there now.
+    pub(super) fn why(&mut self, at: [f32; 2], now: u64) -> String {
+        let since = |(when, p): (u64, [f32; 2])| (now.saturating_sub(when) as f32 / 1000.0, (p[0] - at[0]).hypot(p[1] - at[1]));
+        match self.left.take().map(since) {
+            Some((s, m)) => format!("its wheels had no ground, or it was too far off, for {s:.1} s and {m:.0} m"),
+            None => {
+                let (s, m) = since(self.found);
+                format!("its vehicle was first seen {s:.1} s before, {m:.0} m from there")
+            }
+        }
+    }
+
+    /// It went on so far (m).
+    pub(super) fn went(&mut self, by: f32) {
+        self.begun += by / self.over.max(0.01);
     }
 
     /// Its wheels went so far (m, in the mean) since they came to where they were, or were put there.
@@ -417,26 +462,17 @@ pub(super) fn went(steps: &[[[f32; 2]; 2]], ahead: [f32; 2], seen: &Seen, (last,
     if long < most * 0.5 {
         return Went::Put(Why::Aside); // turned about where it is
     }
-    if long > if his { JUMP } else { FARTHEST } {
-        return Went::Put(Why::Far);
-    }
     // Since it was looked at last, or since it was moved on last if the game does that only now and then.
     let times = [now.saturating_sub(seen.looked), now.saturating_sub(last)].map(|ms| ms.max(5));
-    if times.iter().all(|ms| *ms > LATEST) {
-        return Went::Put(Why::Late);
-    }
     let before = seen.goes.map(|v| v[0].hypot(v[1]));
     let speeds = [fast, before, fast.zip(before).map(|(a, b)| (a + b) * 0.5)];
-    let fits = |ms: u64, fast: f32| ms <= LATEST && (long - fast * ms as f32 / 1000.0).abs() <= OFF + OFF_S * fast + OFF_PART * long;
-    if !speeds.iter().flatten().any(|fast| times.iter().any(|ms| fits(*ms, *fast))) {
-        return Went::Put(Why::Speed);
-    }
     let along = by.map(|v| v / long);
     // How its wheels lie to each other says better which way it faced than the way it went lately.
     let near = if ahead == [0.0; 2] { along } else { let back = (ahead[0] * by[0] + ahead[1] * by[1]).signum(); ahead.map(|v| v * back) };
     let pairs = steps.iter().enumerate().flat_map(|(i, a)| steps[i + 1..].iter().map(move |b| [b[0][0] - a[0][0], b[0][1] - a[0][1]]));
     let faces = pairs.map(|v| (v, v[0].hypot(v[1]))).filter(|(_, l)| *l > 1.0).map(|(v, l)| { let on = (v[0] * near[0] + v[1] * near[1]) / l; (v.map(|v| v / l * on.signum()), on.abs()) });
-    let from_there = faces.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|f| f.1 > 0.94).map_or(near, |f| f.0);
+    let by_wheels = faces.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|f| f.1 > 0.94);
+    let from_there = by_wheels.map_or(near, |f| f.0);
     let (mut across, mut with) = (0.0, 0.0);
     for [p, q] in steps {
         let (p, q) = ([p[0] - from[0], p[1] - from[1]], [q[0] - to[0], q[1] - to[1]]);
@@ -446,7 +482,23 @@ pub(super) fn went(steps: &[[[f32; 2]; 2]], ahead: [f32; 2], seen: &Seen, (last,
     let (sin, cos) = across.atan2(with).sin_cos();
     let here = [from_there[0] * cos - from_there[1] * sin, from_there[0] * sin + from_there[1] * cos];
     let beside = |v: [f32; 2]| (v[0] * along[1] - v[1] * along[0]).atan2(v[0] * along[0] + v[1] * along[1]).abs();
-    let faced = beside(from_there) <= BESIDE && beside(here) <= BESIDE;
+    let most_beside = beside(from_there).max(beside(here));
+    let drives = speeds.iter().flatten().copied().fold(0.0, f32::max);
+    let in_time = |ms: u64| ms <= STRAIGHT_LATEST && long <= STRAIGHT_TIMES * drives * ms as f32 / 1000.0 + STRAIGHT_OFF;
+    let straight = !his && drives > DRIVES && by_wheels.is_some() && most_beside <= STRAIGHT && long <= STRAIGHT_FARTHEST && times.into_iter().any(in_time);
+    if !straight {
+        if long > if his { JUMP } else { FARTHEST } {
+            return Went::Put(Why::Far);
+        }
+        if times.iter().all(|ms| *ms > LATEST) {
+            return Went::Put(Why::Late);
+        }
+        let fits = |ms: u64, fast: f32| ms <= LATEST && (long - fast * ms as f32 / 1000.0).abs() <= OFF + OFF_S * fast + OFF_PART * long;
+        if !speeds.iter().flatten().any(|fast| times.iter().any(|ms| fits(*ms, *fast))) {
+            return Went::Put(Why::Speed);
+        }
+    }
+    let faced = most_beside <= BESIDE;
     if his || long < SPARSE {
         // One that slides goes on as it did.
         let slid = seen.goes.is_some_and(|v| v[0] * by[0] + v[1] * by[1] > 0.0 && (v[0] * by[1] - v[1] * by[0]).abs() <= (ASIDE_OF[0] + ASIDE_OF[1] * long) * v[0].hypot(v[1]));
@@ -462,9 +514,10 @@ pub(super) struct MadeUp {
     long: f32,
     longest: f32,
     latest: u64,
-    refused: [u32; 5],
-    /// How many vehicles went though their wheels said they stood.
+    refused: [u32; 4],
+    /// How many vehicles went though their wheels said they stood, and how far (m) they went where only their bodies said so.
     still: u32,
+    pub(super) by_body: f32,
     next: u64,
     said: u32,
     /// What the ground has of tracks (bytes).
@@ -490,16 +543,57 @@ impl MadeUp {
 
     /// A line for the log, if it is time for one.
     pub(super) fn says(&mut self, now: u64) -> Option<String> {
-        if now < self.next || self.said >= Self::TIMES || self.many == 0 && self.refused == [0; 5] {
+        if now < self.next || self.said >= Self::TIMES || self.many == 0 && self.refused == [0; 4] && self.by_body == 0.0 {
             return None;
         }
-        let [another, late, far, speed, aside] = self.refused;
+        let [late, far, speed, aside] = self.refused;
         let says = format!(
-            "{} ways between two looks made up (mean {:.1} m, longest {:.1} m, {} ms at most), {} refused: {another} of another vehicle, {late} too long ago, {far} too far, {speed} not as fast as it goes, {aside} not the way it goes; {} looks at one that went while its wheels said it stood; {:.1} MB of tracks in the ground",
-            self.many, self.long / self.many.max(1) as f32, self.longest, self.latest, self.refused.iter().sum::<u32>(), self.still, self.ground as f32 / 1_048_576.0
+            "{} ways between two looks made up (mean {:.1} m, longest {:.1} m, {} ms at most), {} refused: {late} too long ago, {far} too far, {speed} not as fast as it goes, {aside} not the way it goes; {} looks at one that went while its wheels said it stood; {:.0} m of ways with no ground under any wheel; {:.1} MB of tracks in the ground",
+            self.many, self.long / self.many.max(1) as f32, self.longest, self.latest, self.refused.iter().sum::<u32>(), self.still, self.by_body, self.ground as f32 / 1_048_576.0
         );
         *self = MadeUp { next: now + Self::EVERY, said: self.said + 1, ground: self.ground, ..MadeUp::default() };
         Some(says)
+    }
+}
+
+/// Where tracks begin and end for no reason, and why: the log is told of one once the camera comes close to it.
+#[derive(Default)]
+pub(super) struct Loose {
+    /// Where, whether it begins there, when that was, how far it was from the camera then (m), and why.
+    all: VecDeque<([f32; 2], bool, u64, f32, String)>,
+    said: u32,
+}
+
+impl Loose {
+    const CLOSE: f32 = 15.0;
+    const MOST: usize = 500;
+    const TIMES: u32 = 30;
+    /// The wheels of one vehicle are no farther from each other than this (m).
+    const ONE: f32 = 15.0;
+
+    pub(super) fn add(&mut self, at: [f32; 2], begins: bool, now: u64, cam: [f32; 3], why: impl FnOnce() -> String) {
+        let off = |p: [f32; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
+        if self.said >= Self::TIMES || self.all.back().is_some_and(|l| (l.1, l.2) == (begins, now) && off(l.0) < Self::ONE) {
+            return;
+        }
+        if self.all.len() >= Self::MOST {
+            self.all.pop_front();
+        }
+        self.all.push_back((at, begins, now, off([cam[0], cam[1]]), why()));
+    }
+
+    #[cfg(test)]
+    pub(super) fn all(&self) -> Vec<String> {
+        self.all.iter().map(|l| format!("{:.0} {} {:.0} m: {}", l.0[0], if l.1 { "begins" } else { "ends" }, l.3, l.4)).collect()
+    }
+
+    /// A line for the log, if the camera is close to one.
+    pub(super) fn says(&mut self, cam: [f32; 3], now: u64) -> Option<String> {
+        let off = |p: [f32; 2]| (p[0] - cam[0]).hypot(p[1] - cam[1]);
+        let i = self.all.iter().position(|l| off(l.0) < Self::CLOSE)?;
+        let (at, begins, when, was, why) = self.all.remove(i)?;
+        self.said += 1;
+        Some(format!("{:.0} m from the camera a track {} {:.0} s ago, {was:.0} m from it then: {why}", off(at), if begins { "began" } else { "ended" }, now.saturating_sub(when) as f32 / 1000.0))
     }
 }
 

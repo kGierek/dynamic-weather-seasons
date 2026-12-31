@@ -5,15 +5,17 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+use crate::art::Sign;
+use crate::inputs::{self, For};
 use crate::lang::{self, tr};
 use crate::names::Group;
-use crate::panel::{self, Kind, Line, Section, Stand, Star, Tone, Use, View};
+use crate::panel::{self, Kind, Line, Scale, Section, Slow, Stand, Star, Tone, Use, View};
 use crate::settings::{self, CHOICES, Mark};
 use crate::sky::SEASONS;
-use crate::snow::native;
+use crate::snow::{When, native};
 use crate::vh::Api;
-use crate::weather::Problem;
-use crate::{device, inputs, pad, settings as s};
+use crate::weather::{self, Problem};
+use crate::{device, pad, settings as s, wonders};
 
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
@@ -41,7 +43,7 @@ const ABOUT: [&str; 8] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
-    /// The sections: beside them stands the page of the selected one.
+    /// The sections, side by side: below them stands the page of the selected one.
     Main,
     /// The first pages of three of them; [`Page::Snow`] and [`Page::Menu`] are those of the others.
     SeasonsFirst,
@@ -51,6 +53,9 @@ enum Page {
     SeasonSettings,
     Seasons,
     Preview,
+    /// The weathers of our own ([`wonders`]), to see one at once; and which of them come by themselves.
+    Rare,
+    RareFlow,
     Chances,
     Menu,
     Snow,
@@ -103,8 +108,11 @@ const NEW_DEFAULT: &str = "New default: {}";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Row {
     Choice(usize),
-    Key,
-    Pad,
+    /// The key and the pad's buttons for something.
+    Key(For),
+    Pad(For),
+    /// The game's time of day.
+    Clock,
     Shuffle,
     /// One of [`STARTS`].
     Start(usize),
@@ -113,6 +121,9 @@ enum Row {
     Reset,
     PreviewOff,
     Kind(u32, Option<&'static str>),
+    /// One of our own, by its place in [`wonders::ALL`]; and whether it comes by itself.
+    Rare(usize),
+    RareComes(usize),
     /// One weather type of all 168, by its number (on the preview's pages).
     Type(usize),
     /// A mission weather, by its own name hash: ticked or not.
@@ -130,9 +141,9 @@ enum Row {
 /// The sections of the menu, each with its first page and its name.
 const SECTIONS: [(Page, &str); 5] = [
     (Page::SeasonsFirst, "Seasons"),
-    (Page::Snow, "Snow"),
     (Page::WeatherFirst, "Weather"),
     (Page::TimeFirst, "Time"),
+    (Page::Snow, "Snow"),
     (Page::Menu, "Settings"),
 ];
 
@@ -140,16 +151,59 @@ const SECTIONS: [(Page, &str); 5] = [
 fn vanilla() -> bool {
     settings::value(s::MODE) == 0
 }
-const STORY: &str = "Vanilla seasons: the story changes the season, not this. To use this, choose another Season mode.";
 
+/// The seasons (bit = rank) that there are from now on: the one now, and those that come sooner or later. With the story's
+/// all may. `on`: with this one of [`SEASON_PAGES`] switched on.
+fn seasons(on: Option<usize>) -> u8 {
+    let now = settings::season_now().map_or(0, |rank| 1 << rank);
+    weather::seasons_to_come(on.map(|season| season as u8)).map_or(u8::MAX, |to| to.seasons | now)
+}
+
+/// Whether one of the halves of `season` is among these.
+fn has(seasons: u8, season: usize) -> bool {
+    seasons >> (season * 2) & 3 != 0
+}
+
+// Why a row changes nothing, and what to do for it: see [`idle`].
+const STORY: &str = "Vanilla seasons: the story changes the season, not this. To use this, choose another Season mode.";
+const ONE_SEASON: &str = "Only one season comes now. To use this, let others come in Season chances.";
+const NO_DRAW: &str = "Season chances decides alone now. To use this, set a rainy and a dry season to on there, with less than 100% in all.";
+const ONLY_RAINY: &str = "Only rainy seasons come now. To use this, change Season chances or Rainy season chance.";
+const SEASON_OFF: &str = "This season is off. To use this, turn it on.";
+const NEVER: &str = "This season never comes now. To use this, change Season chances or Rainy season chance.";
+const NO_HURRICANES: &str = "Hurricanes are off. Turn them on in Weather, Weather chances.";
+const NOT_THEN: &str = "The game has none in this season. For it, set Weathers from to every season.";
+const NO_MISSIONS: &str = "Weather flow has no mission weathers. To use this, turn Weather flow off.";
+const NO_RAIN: &str = "It never rains now: Rain and Thunderstorms are at 0%. To use this, raise one of them.";
+/// Of the roads: getting wet, and drying.
+const BY_WEATHER: [&str; 2] = [
+    "The weather decides this. To choose a time, turn Wetting by weather off.",
+    "The weather decides this. To choose a time, turn Drying by weather off.",
+];
 const NO_SNOW: &str = "Snow is off. To use this, set Snow to every season or to winter only.";
+const NO_WINTER: &str = "Snow is for winter only, and no winter comes. To use this, set Snow to every season.";
 const NO_GROUND: &str = "Snow on the ground is off. To use this, turn it on.";
 const NO_TRACKS: &str = "Tire tracks are off. To use this, turn them on.";
+const NO_CARS: &str = "Snow on cars is off. To use this, turn it on in Cars.";
+/// Without native snow, and with it: one of the two has another name then.
+const NO_FALL: [&str; 2] = [
+    "No snow falls now. To use this, raise Snow instead of rain or Snow in dry weather.",
+    "No snow falls now. To use this, raise Rain falls as snow or Snow in dry weather.",
+];
+const NONE_AT_ALL: &str = "No snow lies or falls now. To use this, turn Snow on the ground on.";
+const ALWAYS_SNOWS: &str = "It snows in every weather all year now. To use this, lower Snow in dry weather.";
+const NOTHING_BARE: &str = "Nothing clears the asphalt now. To use this, set Worn streets to bare asphalt.";
+const NOT_LOADED: &str = "The list comes once the world is loaded.";
+const NO_PICTURE: &str = "This is drawn by the mod's own shader, which the launcher does not have yet. Start the game twice.";
+const NO_SNOW_NOW: &str = "No snow falls at this time of the year. To use this, set Snow to every season.";
+const NOT_SO_YET: &str = "This needs the mod's own snow, which is not there.";
+
 /// What there is to choose of the snow, but for when it comes.
-const OF_THE_SNOW: [Page; 7] =
-    [Page::Snow, Page::SnowExtras, Page::SnowFall, Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble];
+const OF_THE_SNOW: [Page; 7] = [Page::Snow, Page::SnowExtras, Page::SnowFall, Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble];
+/// Those of what lies on the ground, but for how much that is.
+const OF_THE_GROUND: [Page; 4] = [Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble];
 /// Those that need the picture of the tracks.
-const OF_THE_TRACKS: [Page; 3] = [Page::SnowMarks, Page::SnowCars, Page::Bubble];
+const OF_THE_TRACKS: [Page; 2] = [Page::SnowMarks, Page::Bubble];
 
 /// Whether a row is on one of these pages or opens one.
 fn is_of(row: Row, pages: &[Page]) -> bool {
@@ -159,25 +213,106 @@ fn is_of(row: Row, pages: &[Page]) -> bool {
 /// Why this row changes nothing with what else is chosen, and what to do for it. It shows "-" then, stays as it is and
 /// opens nothing.
 fn idle(row: Row) -> Option<&'static str> {
-    let off = |i: usize| settings::value(i) == 0;
-    let ground = |row| row == Row::Choice(s::SNOW_STRENGTH) || row == Row::Choice(s::DRY_SEA) || is_of(row, &[Page::SnowTracks]) || is_of(row, &OF_THE_TRACKS);
     let empty = |page| match page {
         Page::SnowDry | Page::SnowRain => !settings::snow_kinds().iter().any(|k| k.2 == (page == Page::SnowRain)),
         Page::SnowMissions => settings::missions().is_empty(),
         _ => false,
     };
+    idle_by_seasons(row).or_else(|| idle_by_weather(row)).or_else(|| idle_by_snow(row)).or_else(|| match row {
+        // One of falling snow comes only where there can be any.
+        Row::Rare(which) if wonders::ALL[which].snow.is_some() => match snowy() {
+            Snowy::Off | Snowy::Christmas => Some(NO_SNOW),
+            Snowy::NotNow(_) => no_season().or(Some(NO_SNOW_NOW)),
+            _ => Some(NOT_SO_YET).filter(|_| !native::present()),
+        },
+        Row::Rare(which) if wonders::ALL[which].picture => Some(NO_PICTURE).filter(|_| !can_be_seen()[0]),
+        Row::Open(page) if empty(page) => Some(NOT_LOADED),
+        _ => None,
+    })
+}
+
+/// [`idle`] by which seasons come.
+fn idle_by_seasons(row: Row) -> Option<&'static str> {
     Some(match row {
         Row::Choice(s::DAYS | s::AFTER | s::CHANCE) | Row::Open(Page::Seasons) | Row::Shuffle | Row::Season(_) | Row::Comes(_) if vanilla() => STORY,
-        Row::Choice(s::MISSIONS) if settings::weather_flow().is_some() => "Weather flow has no mission weathers. To use this, turn Weather flow off.",
-        Row::Choice(s::SNOW | s::CHRISTMAS) | Row::Open(Page::Snow | Page::SnowExtras) => return None,
-        // Without its season no weather turns to snow. (White Christmas snows whatever these say.)
-        Row::Choice(s::SNOW_RAIN | s::SNOW_DRY) | Row::Open(Page::SnowRain | Page::SnowDry) if off(s::SNOW) => NO_SNOW,
-        row if off(s::SNOW) && off(s::CHRISTMAS) && is_of(row, &OF_THE_SNOW) => NO_SNOW,
-        row if off(s::SNOW_GROUND) && ground(row) => NO_GROUND,
-        row if off(s::TRACKS) && (row == Row::Choice(s::DRY_SEA) || is_of(row, &OF_THE_TRACKS)) => NO_TRACKS,
-        Row::Open(page) if empty(page) => "The list comes once the world is loaded.",
+        Row::Choice(s::DAYS | s::AFTER | s::CHANCE) | Row::Shuffle if seasons(None).count_ones() == 1 => ONE_SEASON,
+        Row::Choice(s::CHANCE) if weather::seasons_to_come(None).is_some_and(|to| !to.by_chance) => NO_DRAW,
+        Row::Choice(s::RAIN_WHERE | s::DRY_RAIN) if seasons(None) & !weather::RAINY == 0 => ONLY_RAINY,
+        Row::Comes(season) if !has(seasons(Some(season)), season) => NEVER,
+        Row::ComesIn(season, _) if !has(seasons(None), season) => if settings::season_comes(season as u8) { NEVER } else { SEASON_OFF },
+        Row::ComesIn(_, settings::HURRICANE_KIND) if settings::hurricanes() == settings::Hurricanes::Off => NO_HURRICANES,
+        Row::ComesIn(season, kind) if !can_come(season, kind) => NOT_THEN,
         _ => return None,
     })
+}
+
+/// [`idle`] by what else is chosen of the weather.
+fn idle_by_weather(row: Row) -> Option<&'static str> {
+    let [wets, dries] = settings::roads_by_weather();
+    Some(match row {
+        Row::Choice(s::MISSIONS) if settings::weather_flow().is_some() => NO_MISSIONS,
+        Row::Choice(s::RAIN_LENGTH) if never_rains() => NO_RAIN,
+        Row::Choice(s::ROADS_WET) if wets => BY_WEATHER[0],
+        Row::Choice(s::ROADS_DRY) if dries => BY_WEATHER[1],
+        _ => return None,
+    })
+}
+
+/// Whether the chances leave no rain that could last longer. (Without the weather flow a hurricane does, too.)
+fn never_rains() -> bool {
+    let types = settings::weather_types();
+    let none = [types.rain, types.storms] == [Some(0); 2] && !types.rain_wet_season;
+    none && (settings::weather_flow().is_some() || settings::hurricanes() == settings::Hurricanes::Off)
+}
+
+/// Why the snow has no season. (White Christmas needs none.)
+fn no_season() -> Option<&'static str> {
+    match settings::snow().when {
+        When::Off => Some(NO_SNOW),
+        When::Winter if !has(seasons(None), 0) => Some(NO_WINTER),
+        _ => None,
+    }
+}
+
+/// [`idle`] by when snow lies and falls, and by what is on of it.
+fn idle_by_snow(row: Row) -> Option<&'static str> {
+    if !matches!(row, Row::SnowKind(_) | Row::SnowMission(_)) && !is_of(row, &OF_THE_SNOW) {
+        return None;
+    }
+    let off = |i: usize| settings::value(i) == 0;
+    let is = |some: &[usize]| matches!(row, Row::Choice(i) if some.contains(&i));
+    let (snow, no_season) = (settings::snow(), no_season());
+    let falls = snow.christmas || no_season.is_none() && [snow.dry, snow.rain] != [0; 2];
+    let lies = native::present() && !off(s::SNOW_GROUND);
+    let of_ground = is(&[s::DRY_SEA, s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS]) || is_of(row, &OF_THE_GROUND);
+    // Without tracks nothing says where a vehicle lost its snow: all have as much as fell on them.
+    let of_tracks = is(&[s::DRY_SEA, s::DRY_ROOFS, s::POWDER, s::SUMMER_TIRES]) || is_of(row, &OF_THE_TRACKS) || !falls && is(&[s::SNOW_CARS]);
+    let of_fall = matches!(row, Row::Open(Page::SnowMissions) | Row::SnowMission(_))
+        || is(&[s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR])
+        || is(&[s::TRACKS_SNOWING, s::YOUR_TRACKS_SNOWING, s::BUBBLE_RADIUS_SNOWING, s::BUBBLE_STAY_SNOWING]);
+    Some(match row {
+        Row::Choice(s::CHRISTMAS) if snow.when == When::Always && [snow.dry, snow.rain] == [100; 2] => ALWAYS_SNOWS,
+        Row::Choice(s::SNOW | s::CHRISTMAS) | Row::Open(Page::Snow | Page::SnowExtras) => return None,
+        // At Christmas every weather brings snow, whatever these two say.
+        _ if no_season.is_some() && (!snow.christmas || is(&[s::SNOW_DRY, s::SNOW_RAIN])) => return no_season,
+        _ if off(s::SNOW_GROUND) && of_ground => NO_GROUND,
+        _ if off(s::TRACKS) && of_tracks => NO_TRACKS,
+        Row::Choice(s::HAND_PRINTS) if off(s::SNOW_CARS) => NO_CARS,
+        Row::Choice(s::SNOW_MISSIONS) if !falls && !lies => if native::present() { NONE_AT_ALL } else { NO_FALL[0] },
+        _ if !falls && of_fall => NO_FALL[usize::from(native::present())],
+        // (A wheel that spins leaves a thin layer.)
+        Row::Choice(s::WET_ASPHALT) if settings::value(s::RUTS) != 2 && !off(s::NEVER_BARE) && off(s::MARKS) && off(s::HELI) => NOTHING_BARE,
+        _ => return None,
+    })
+}
+
+/// Whether anything of ours can be shown in the sky; and whether it could be, at the latest with the next start.
+fn can_be_seen() -> [bool; 2] {
+    #[cfg(test)]
+    if native::PRETEND.get() {
+        return [true; 2];
+    }
+    [native::sights::can(), native::sights::is_known()]
 }
 
 /// Whether a row is on its page now: what only serves another option comes below it once that is on, and what needs
@@ -186,21 +321,31 @@ fn there(row: Row) -> bool {
     let on = |i: usize| settings::value(i) != 0;
     match row {
         Row::Open(Page::SnowTracks | Page::SnowMarks | Page::SnowCars | Page::Bubble)
-        | Row::Choice(s::SNOW_GROUND | s::SNOW_STRENGTH | s::SNOW_TYPE | s::SNOW_AMOUNT | s::SNOW_QUICK | s::SNOW_FAR | s::DRY_SEA | s::BLOOD) => native::present(),
+        | Row::Choice(s::SNOW_GROUND | s::SNOW_CITY | s::SNOW_STRENGTH | s::DRY_ROOFS | s::SNOW_TYPE | s::SNOW_AMOUNT | s::SNOW_QUICK | s::SNOW_FAR | s::DRY_SEA | s::BLOOD) => native::present(),
+        Row::Open(Page::Rare | Page::RareFlow) => crate::colours::present(),
+        Row::Rare(which) => !wonders::ALL[which].picture || can_be_seen()[1],
+        Row::Choice(s::RARE_SEASONS) => on(s::RARE),
+        Row::RareComes(which) => on(s::RARE) && there(Row::Rare(which)),
         // The weather flow has chances of its own until these are to count instead.
         Row::Choice(s::FLOW_OVERRIDE) => settings::weather_flow().is_some(),
         Row::Choice(s::RAIN | s::RAIN_LENGTH | s::STORMS | s::FOG | s::CLOUDS) => !settings::flow_decides(),
         Row::Choice(s::RAIN_WHERE) => !settings::flow_decides() && on(s::RAIN),
-        // Only the florida overhaul has it, and only while the rain has no % of its own.
-        Row::Choice(s::DRY_RAIN) => !settings::flow_decides() && !on(s::RAIN) && settings::value(s::MODE) == 1,
+        // Only the florida overhaul has it, for the seasons where the rain has no % of its own: with one for the rainy seasons
+        // the weather flow goes by it in the others, and the title's schedule does not.
+        Row::Choice(s::DRY_RAIN) => {
+            let has_any = !on(s::RAIN) || on(s::RAIN_WHERE) && settings::weather_flow().is_some();
+            !settings::flow_decides() && has_any && settings::value(s::MODE) == 1
+        }
         Row::Open(Page::SnowDry) => on(s::SNOW_DRY),
         Row::Open(Page::SnowRain) => on(s::SNOW_RAIN),
         Row::Open(Page::SnowMissions) => on(s::SNOW_MISSIONS) || (on(s::MISSIONS) && settings::weather_flow().is_none()),
         Row::Mission(_) => settings::weather_flow().is_none(),
-        Row::Choice(s::YOUR_TRACKS_STAY | s::YOUR_TRACKS_SNOWING | s::TRACKS_STAY | s::TRACKS_SNOWING | s::TRACKS_CARS | s::NEVER_BARE) => on(s::TRACKS),
+        Row::Choice(s::YOUR_TRACKS_STAY | s::YOUR_TRACKS_SNOWING | s::TRACKS_STAY | s::TRACKS_SNOWING | s::TRACKS_CARS | s::NEVER_BARE | s::RUTS | s::WET_ASPHALT) => on(s::TRACKS),
+        Row::Choice(s::HAND_PRINTS) => on(s::FOOTPRINTS),
         Row::Choice(s::HELI_HIGH) => on(s::HELI),
         Row::Choice(s::BARE_STAYS) => on(s::HELI) || on(s::MARKS),
         Row::Choice(s::POWDER) => on(s::SNOW_CARS),
+        Row::Choice(s::SUMMER_TIRES | s::TIRE_FEEL) => on(s::SNOW_GRIP),
         Row::Choice(s::BUBBLE_RADIUS | s::BUBBLE_STAY | s::BUBBLE_RADIUS_SNOWING | s::BUBBLE_STAY_SNOWING) => on(s::BUBBLE),
         _ => true,
     }
@@ -224,7 +369,6 @@ enum Snowy {
 }
 
 fn snowy() -> Snowy {
-    use crate::snow::When;
     let snow = settings::snow();
     let rank = settings::season_now();
     let season = match (snow.when, rank) {
@@ -250,9 +394,9 @@ fn why_no_snow() -> Option<String> {
         Snowy::Off if native => lang::fill("No snow: {} is off. Set it to every season for snow now, or to winter only.", &[name]),
         Snowy::Off => lang::fill("No snow: {} is off. Set it to winter only or every season.", &[name]),
         Snowy::Christmas => lang::fill("No snow now: it comes from 24 to 26 December. For more, set {} to every season or winter only.", &[name]),
-        // Whether a winter comes at all is not up to the days: by the story, or it is switched off.
+        // Whether a winter comes at all is not up to the days: by the story, or by what is chosen for the seasons.
         Snowy::NotNow(rank) => {
-            let text = if vanilla() || !settings::season_comes(0) {
+            let text = if vanilla() || !has(seasons(None), 0) {
                 "No snow now: it is {}. For snow now, set {} to every season."
             } else {
                 "No snow now: it is {}. Set {} to every season, or wait for winter."
@@ -277,13 +421,14 @@ const LISTS: [(Page, &[Row], &str, &str); 14] = [
     // All of the rain's page but the rain fix needs native snow. Without it, that is here (see [`Menu::rows_of`]).
     (Page::WeatherFirst, &[
         Row::Choice(s::FLOW),
+        Row::Open(Page::RareFlow),
         Row::Open(Page::Chances),
         Row::Open(Page::Rain),
         Row::Choice(s::RAIN_FIX),
         Row::Open(Page::Preview),
         Row::Open(Page::Extras),
     ], "Weather", "How the weather changes, how much rain and storms there are, and a preview of each weather."),
-    (Page::TimeFirst, &[Row::Choice(s::DAY), Row::Choice(s::NIGHT)], "Time", "How long days and nights last."),
+    (Page::TimeFirst, &[Row::Clock, Row::Choice(s::CLOCK_SPEED), Row::Choice(s::DAY), Row::Choice(s::NIGHT)], "Time", "What time it is now, and how long days and nights last."),
     (Page::SeasonSettings, &[
         Row::Open(Page::Weathers),
         Row::Open(Page::Seasons),
@@ -306,34 +451,38 @@ const LISTS: [(Page, &[Row], &str, &str); 14] = [
         Row::Choice(s::RAIN_FAR),
         Row::Choice(s::RAIN_SEEN),
         Row::Choice(s::RAIN_QUICK),
-        Row::Choice(s::ROADS_WET),
         Row::Choice(s::WET_BY_WEATHER),
-        Row::Choice(s::ROADS_DRY),
+        Row::Choice(s::ROADS_WET),
         Row::Choice(s::DRY_BY_WEATHER),
+        Row::Choice(s::ROADS_DRY),
     ], "Rain", "How far you see rain, how fast it falls, and how fast roads get wet and dry."),
     (Page::Menu, &[
-        Row::Key,
-        Row::Pad,
+        Row::Key(For::Menu),
+        Row::Pad(For::Menu),
+        Row::Choice(s::MENU_SLOW),
+        Row::Key(For::Slow),
+        Row::Pad(For::Slow),
         Row::Choice(s::SIZE),
         Row::Choice(s::PLACE),
         Row::Choice(s::PICTURE),
         Row::Choice(s::OPACITY),
         Row::Choice(s::CLOCK),
-        Row::Choice(s::MENU_SLOW),
         Row::Choice(s::CHECK_UPDATES),
         Row::Reset,
-    ], "Settings", "The key that opens this menu, its size, place and picture, and a reset."),
+    ], "Settings", "The key that opens this menu, its size, place and look, and a reset."),
     // Snow lies all its season and falls where a rain turns to snow or a dry weather brings it.
     (Page::Snow, &[
         Row::Choice(s::SNOW),
         Row::Choice(s::SNOW_GROUND),
+        Row::Choice(s::SNOW_CITY),
         Row::Choice(s::SNOW_STRENGTH),
-        Row::Open(Page::SnowExtras),
+        Row::Choice(s::DRY_ROOFS),
         Row::Open(Page::SnowFall),
+        Row::Open(Page::SnowCars),
         Row::Open(Page::SnowTracks),
         Row::Open(Page::SnowMarks),
-        Row::Open(Page::SnowCars),
         Row::Open(Page::Bubble),
+        Row::Open(Page::SnowExtras),
     ], "Snow", "When snow lies and falls, how much of it, and the tracks in it."),
     (Page::SnowExtras, &[
         Row::Choice(s::CHRISTMAS),
@@ -359,18 +508,25 @@ const LISTS: [(Page, &[Row], &str, &str); 14] = [
         Row::Choice(s::TRACKS_SNOWING),
         Row::Choice(s::TRACKS_CARS),
         Row::Choice(s::NEVER_BARE),
+        Row::Choice(s::RUTS),
+        Row::Choice(s::WET_ASPHALT),
     ], "Tire tracks", "How far you see the tracks of wheels in the snow, and how long they stay."),
     (Page::SnowMarks, &[
         Row::Choice(s::FOOTPRINTS),
+        Row::Choice(s::HAND_PRINTS),
         Row::Choice(s::MARKS),
         Row::Choice(s::HELI),
         Row::Choice(s::HELI_HIGH),
         Row::Choice(s::BARE_STAYS),
     ], "Footprints and marks", "Footprints, bare ground under parked cars and fires, and the wind of helicopters."),
     (Page::SnowCars, &[
+        Row::Choice(s::SNOW_GRIP),
+        Row::Choice(s::TIRE_FEEL),
+        Row::Choice(s::SUMMER_TIRES),
+        Row::Choice(s::SNOW_FROM_WHEELS),
         Row::Choice(s::SNOW_CARS),
         Row::Choice(s::POWDER),
-    ], "Cars", "Snow that lies on cars, and snow that blows off them."),
+    ], "Cars", "How slippery snow is, and the snow that flies up behind wheels, lies on cars and blows off them."),
     (Page::Bubble, &[
         Row::Choice(s::BUBBLE),
         Row::Choice(s::BUBBLE_RADIUS),
@@ -380,18 +536,20 @@ const LISTS: [(Page, &[Row], &str, &str); 14] = [
     ], "Bubble around you", CHOICES[s::BUBBLE].help),
 ];
 /// The other pages by name, but for those of single weathers.
-const OTHERS: [(Page, &str, &str); 7] = [
-    (Page::Seasons, "Season chances", "Which of the eight seasons come, and how often."),
+const OTHERS: [(Page, &str, &str); 9] = [
+    (Page::Seasons, "Season chances", "Which of the eight seasons come. On: as often as Season mode has it. %: this often. Over 100% in all, each gets less."),
     (Page::Weathers, "Weathers of each season", "Choose which weathers winter, spring, summer and autumn can have."),
-    (Page::Preview, "Weather preview", "Pick a weather and see it at once, at normal speed. It stays until you switch it off here."),
+    (Page::Preview, "Weather preview", "Pick a weather and see it at once. It stays until you switch it off here."),
+    (Page::Rare, "Rare weather", "An eclipse, northern lights, silent lightning and more: weathers the game does not have."),
+    (Page::RareFlow, "Rare weather", "Weathers the game does not have: let them come now and then, and choose which. To see one now: Weather preview."),
     (Page::Extras, "Off by default", "Extras that are off until you turn them on: blood rain and the missions' weathers."),
     (Page::SnowDry, "Dry weathers", "Which of the dry weathers can bring snow."),
     (Page::SnowRain, "Rainy weathers", "Which rains can turn into snow."),
     (Page::SnowMissions, "Mission weathers", "Which mission weathers can have snow."),
 ];
 
-/// Said to be experimental: snow as a whole, and the tracks in it.
-const EXPERIMENTAL: [Row; 3] = [Row::Choice(s::SNOW), Row::Open(Page::SnowTracks), Row::Choice(s::TRACKS)];
+/// Said to be experimental: snow as a whole and the tracks in it, and the weathers that the game does not have.
+const EXPERIMENTAL: [Row; 5] = [Row::Choice(s::SNOW), Row::Open(Page::SnowTracks), Row::Choice(s::TRACKS), Row::Open(Page::RareFlow), Row::Open(Page::Rare)];
 
 const OF_A_SEASON: &str = "See each of the game's weathers for this season.";
 /// The weather preview's pages of single weather types: what each has, its name and help.
@@ -508,8 +666,10 @@ struct Menu {
     arrow: Option<Arrow>,
     /// L1 or R1 pressed, and since when: a tap goes to another section.
     tap: Option<(u32, Instant)>,
-    /// The weather's picture and sign shown last.
-    sky: (&'static str, &'static str),
+    /// The weather's sign shown last.
+    sky: Sign,
+    /// The game's window was in front since the menu was opened.
+    front: bool,
     /// Frames with the menu closed.
     frames: u32,
     /// The last Shuffle: the next only after `SHUFFLE_GAP`.
@@ -518,8 +678,9 @@ struct Menu {
     asks: Option<Asks>,
 }
 
-/// The menu's key (or, with `pad`, its pad combination) is to be pressed now.
+/// A key (or, with `pad`, a pad combination) for something is to be pressed now.
 struct Asks {
+    of: For,
     pad: bool,
     until: Instant,
     /// Nothing is held any more from before.
@@ -531,7 +692,8 @@ struct Asks {
 /// So long it waits for that.
 const ASKS_FOR: Duration = Duration::from_secs(8);
 const UNCHANGED: &str = "Nothing was changed.";
-const SAVED: &str = "Saved. It opens and closes the menu from now on.";
+/// For each [`For`].
+const SAVED: [&str; 2] = ["Saved. It opens and closes the menu from now on.", "Saved. It turns slow motion off and on in this menu."];
 
 static MENU: Mutex<Menu> = Mutex::new(CLOSED);
 const CLOSED: Menu = Menu {
@@ -551,7 +713,8 @@ const CLOSED: Menu = Menu {
     repeat: None,
     arrow: None,
     tap: None,
-    sky: ("sunny", "badge-sunny"),
+    sky: Sign::Sun,
+    front: false,
     frames: 0,
     shuffled: None,
     asks: None,
@@ -582,11 +745,14 @@ impl Menu {
             Page::Preview => {
                 // Never an empty page: they come once the world is loaded, as the kinds do.
                 let pages = TYPE_PAGES.iter().filter(|p| !settings::types_for(p.1).is_empty());
-                std::iter::once(Row::PreviewOff)
+                [Row::PreviewOff, Row::Open(Page::Rare)]
+                    .into_iter()
                     .chain(pages.map(|p| Row::Open(p.0)))
                     .chain(settings::kinds().into_iter().map(|(k, n)| Row::Kind(k, n)))
                     .collect()
             }
+            Page::Rare => (0..wonders::ALL.len()).map(Row::Rare).collect(),
+            Page::RareFlow => [s::RARE, s::RARE_SEASONS].into_iter().map(Row::Choice).chain((0..wonders::ALL.len()).map(Row::RareComes)).collect(),
             Page::Winter | Page::Spring | Page::Summer | Page::Autumn | Page::Missions | Page::NoSeason | Page::Basic => {
                 TYPE_PAGES.iter().filter(|p| p.0 == page).flat_map(|p| settings::types_for(p.1)).map(Row::Type).collect()
             }
@@ -642,9 +808,9 @@ impl Menu {
         SECTIONS.iter().position(|s| s.0 == page).unwrap_or(0)
     }
 
-    /// Whether a weather is picked on this page to see it come: that takes the game's own speed.
+    /// Whether a weather is picked on this page to see it come.
     fn shows_weather(page: Page) -> bool {
-        page == Page::Preview || TYPE_PAGES.iter().any(|p| p.0 == page)
+        matches!(page, Page::Preview | Page::Rare) || TYPE_PAGES.iter().any(|p| p.0 == page)
     }
 
     /// Whether the preview shows this row's weather now, or one of the page it opens.
@@ -652,6 +818,7 @@ impl Menu {
         match row {
             Row::Kind(kind, _) => settings::preview_kind() == Some(kind),
             Row::Type(ty) => settings::preview_type() == Some(ty as i32),
+            Row::Rare(which) => wonders::on() == Some(which),
             Row::Open(page) => Self::rows_of(page).into_iter().any(Self::previewed),
             _ => false,
         }
@@ -721,8 +888,7 @@ impl Menu {
             self.begin();
         }
         self.land(Instant::now());
-        self.repeat = None;
-        self.asks = None;
+        (self.repeat, self.asks, self.front) = (None, None, false);
         if std::mem::take(&mut self.dirty) {
             settings::save();
         }
@@ -756,9 +922,22 @@ impl Menu {
         let sure = std::mem::take(&mut self.sure);
         let rows = self.rows();
         self.sel = self.sel.min(rows.len() - 1);
+        // Mirrored, what comes next stands at the left.
+        let what = match what {
+            Do::Left if lang::rtl() => Do::Right,
+            Do::Right if lang::rtl() => Do::Left,
+            _ => what,
+        };
         let by = if what == Do::Left { -1 } else { 1 };
+        // Among the sections, which stand side by side.
+        let what = match what {
+            Do::Left | Do::Right if self.page == Page::Main => Do::Section(by),
+            Do::Down if self.page == Page::Main => Do::Ok,
+            _ => what,
+        };
         match what {
             Do::Section(_) if self.page == Page::Start => {}
+            Do::Up if self.page == Page::Main => {}
             Do::Section(by) => {
                 let to = (self.section() as i32 + by).rem_euclid(SECTIONS.len() as i32) as usize;
                 if self.page == Page::Main { self.sel = to } else { self.go(SECTIONS[to].0) }
@@ -773,15 +952,17 @@ impl Menu {
                 // On the row it was opened from.
                 self.sel = self.rows().iter().position(|r| *r == Row::Open(from)).unwrap_or(self.sel);
             }
+            Do::Default | Do::Left | Do::Right | Do::Ok if idle(rows[self.sel]).is_some() => self.said = idle(rows[self.sel]).unwrap_or_default(),
             Do::Default => {
                 let changed = match rows[self.sel] {
                     Row::Choice(i) => settings::to_default(i),
-                    Row::Key => inputs::set_key(inputs::defaults().0),
-                    Row::Pad => inputs::set_pad(inputs::defaults().1),
+                    Row::Key(of) => inputs::set_key(of, inputs::defaults(of).0),
+                    Row::Pad(of) => inputs::set_pad(of, inputs::defaults(of).1),
                     Row::Season(rank) => settings::season_to_default(rank),
                     Row::Mission(hash) => settings::tick_to_default(settings::Ticks::Missions, hash),
                     Row::SnowKind(hash) => settings::tick_to_default(settings::Ticks::SnowKinds, hash),
                     Row::SnowMission(hash) => settings::tick_to_default(settings::Ticks::SnowMissions, hash),
+                    Row::RareComes(which) => settings::tick_to_default(settings::Ticks::Rare, wonders::key(which)),
                     Row::Comes(season) => !settings::season_comes(season as u8) && settings::let_season_come(season as u8, true),
                     Row::ComesIn(season, kind) => settings::season_kind_to_default(season, kind),
                     _ => return,
@@ -793,20 +974,20 @@ impl Menu {
                 self.said = "Back to the default.";
             }
             Do::Left | Do::Right | Do::Ok => match rows[self.sel] {
-                row if idle(row).is_some() => self.said = idle(row).unwrap_or_default(),
                 Row::Choice(i) => {
                     settings::step(i, by);
                     self.dirty = true;
                     self.touched();
                 }
-                Row::Key | Row::Pad if what == Do::Ok => {
-                    let pad = rows[self.sel] == Row::Pad;
-                    self.asks = Some(Asks { pad, until: Instant::now() + ASKS_FOR, ready: false, held: Vec::new() });
+                row @ (Row::Key(of) | Row::Pad(of)) if what == Do::Ok => {
+                    self.asks = Some(Asks { of, pad: row == Row::Pad(of), until: Instant::now() + ASKS_FOR, ready: false, held: Vec::new() });
                 }
-                Row::Key | Row::Pad => {
-                    if rows[self.sel] == Row::Key { inputs::step_key(by) } else { inputs::step_pad(by) }
+                row @ (Row::Key(of) | Row::Pad(of)) => {
+                    if row == Row::Key(of) { inputs::step_key(of, by) } else { inputs::step_pad(of, by) }
                     self.dirty = true;
                 }
+                Row::Clock if what == Do::Ok => crate::clock::set(),
+                Row::Clock => crate::clock::pick(by),
                 Row::Season(rank) => {
                     self.dirty = true;
                     if !settings::step_season(rank, by) {
@@ -849,18 +1030,26 @@ impl Menu {
                         self.said = "Press again to reset all settings of this mod.";
                     }
                 }
+                Row::Rare(which) if what == Do::Ok => {
+                    settings::set_preview_kind(None);
+                    settings::set_preview_type(None);
+                    wonders::toggle(which);
+                }
                 Row::PreviewOff if what == Do::Ok => {
+                    wonders::stop();
                     settings::set_preview_kind(None);
                     settings::set_preview_type(None);
                 }
                 Row::Type(ty) if what == Do::Ok => {
                     // Picked again: back to the schedule.
                     let again = settings::preview_type() == Some(ty as i32);
+                    wonders::stop();
                     settings::set_preview_kind(None);
                     settings::set_preview_type((!again).then_some(ty as i32));
                 }
                 Row::Kind(kind, _) if what == Do::Ok => {
                     // Picked again: back to the schedule.
+                    wonders::stop();
                     settings::set_preview_type(None);
                     settings::set_preview_kind((settings::preview_kind() != Some(kind)).then_some(kind));
                 }
@@ -876,6 +1065,10 @@ impl Menu {
                     settings::toggle(settings::Ticks::SnowMissions, hash);
                     self.dirty = true;
                 }
+                Row::RareComes(which) => {
+                    settings::toggle(settings::Ticks::Rare, wonders::key(which));
+                    self.dirty = true;
+                }
                 Row::Comes(season) => {
                     let on = settings::season_comes(season as u8);
                     if settings::let_season_come(season as u8, !on) {
@@ -884,8 +1077,6 @@ impl Menu {
                         self.said = "One season has to stay on.";
                     }
                 }
-                Row::ComesIn(_, settings::HURRICANE_KIND) if settings::hurricanes() == settings::Hurricanes::Off => self.said = "Hurricanes are off. Turn them on in Weather, Weather chances.",
-                Row::ComesIn(season, kind) if !can_come(season, kind) => self.said = "The game has none in this season. For it, set Weathers from to every season.",
                 Row::ComesIn(season, kind) => {
                     let on = settings::comes_in(season, kind);
                     // A hurricane is no weather for every day: another one has to be there.
@@ -910,9 +1101,9 @@ impl Menu {
         self.done = Some(now);
         match name {
             Ok(name) => {
-                let _ = if asks.pad { inputs::set_pad(&name) } else { inputs::set_key(&name) };
+                let _ = if asks.pad { inputs::set_pad(asks.of, &name) } else { inputs::set_key(asks.of, &name) };
+                self.said = SAVED[asks.of as usize];
                 self.asks = None;
-                self.said = SAVED;
                 self.dirty = false;
                 settings::save();
             }
@@ -934,7 +1125,7 @@ impl Menu {
     fn asked_key(&mut self, key: u32, now: Instant) {
         match &self.asks {
             _ if key == VK_ESCAPE => self.cancel_ask(),
-            Some(asks) if !asks.pad => self.answered(inputs::name_of_key(key), now),
+            Some(asks) if !asks.pad => self.answered(inputs::name_of_key(asks.of, key), now),
             _ => {}
         }
     }
@@ -952,12 +1143,27 @@ impl Menu {
                 self.cancel_ask();
             }
         } else if asks.held.iter().any(|b| held & b == 0) {
-            let name = inputs::name_of_pad(&asks.held);
+            let name = inputs::name_of_pad(asks.of, &asks.held);
             self.answered(name, now);
         } else {
             let new = (0..31).map(|i| 1 << i).filter(|b| held & b != 0 && !asks.held.contains(b)).collect::<Vec<u32>>();
             asks.held.extend(new);
         }
+    }
+
+    /// Whether the menu is to close: the game's window was in front and is not any more, or no script ran for a while (`passed`). Both times the
+    /// game's own menu comes up. Then no script runs, so what is drawn last stays on the screen and nobody looks at what is pressed.
+    fn is_left(&mut self, front: bool, passed: Duration) -> bool {
+        const STOOD: Duration = Duration::from_secs(1);
+        let left = self.front && !front || passed >= STOOD;
+        self.front |= front;
+        self.open && left
+    }
+
+    /// The menu's slow motion goes off, or on again.
+    fn toggle_slow(&mut self) {
+        settings::toggle_slow();
+        (self.dirty, self.done) = (true, Some(Instant::now()));
     }
 
     /// The pad: presses, and a held direction repeating.
@@ -968,6 +1174,16 @@ impl Menu {
         }
         if pressed & pad::TOGGLE != 0 {
             self.act(Do::Toggle);
+            return;
+        }
+        if pressed & pad::SLOW != 0 {
+            self.toggle_slow();
+            return;
+        }
+        // It would open the game's own menu over this one. (Not where it is a part of what opens this one.)
+        let (hold, press) = inputs::pad(For::Menu).1;
+        if self.open && pressed & pad::OPTIONS & !(hold | press) != 0 {
+            self.close();
             return;
         }
         const WHAT: [(u32, Do); 7] = [
@@ -1019,10 +1235,14 @@ impl Menu {
         }
     }
 
-    /// A held direction once more: round the list's end only on a new press.
+    /// A held direction once more: round the end of the list, or of the sections, only on a new press.
     fn again(&mut self, what: Do) {
-        let last = self.rows().len() - 1;
-        if !((what == Do::Up && self.sel == 0) || (what == Do::Down && self.sel >= last)) {
+        let ends = match (self.page, lang::rtl()) {
+            (Page::Main, false) => [Do::Left, Do::Right],
+            (Page::Main, true) => [Do::Right, Do::Left],
+            _ => [Do::Up, Do::Down],
+        };
+        if !(what == ends[0] && self.sel == 0 || what == ends[1] && self.sel + 1 >= self.rows().len()) {
             self.act(what);
         }
     }
@@ -1058,15 +1278,34 @@ impl Menu {
         }
     }
 
-    /// What the row that opens `page` tells of it, in the menu's language, and whether anything there is not as at first.
-    fn on_page(&self, page: Page) -> (String, bool) {
-        let count = |n: usize| (if n == 0 { String::new() } else { lang::fill("{} set", &[&n.to_string()]) }, n != 0);
-        let changed = |rows: Vec<Row>| rows.into_iter().filter(|&r| self.label(r).3).count();
+    /// What the row that opens `page` tells of it, in the menu's language, whether anything there is not as at first, and
+    /// whether nothing is on there.
+    fn on_page(&self, page: Page) -> (String, bool, bool) {
+        let changed = || Self::rows_of(page).into_iter().filter(|&r| self.label(r).3).count();
+        let count = |n: usize| (if n == 0 { String::new() } else { lang::fill("{} set", &[&n.to_string()]) }, n != 0, false);
+        let set = |i: usize| tr(CHOICES[i].choices[usize::from(settings::value(i))]).to_owned();
+        let on = |i: &usize| settings::value(*i) != 0;
+        let some = |n: usize| if n == 0 { tr("None on").to_owned() } else { lang::fill("{} on", &[&n.to_string()]) };
         match page {
-            Page::Menu => (String::new(), false),
+            Page::Menu => (String::new(), false, false),
+            // Those that are about one option above all say how that is set.
+            Page::SnowFall if native::present() => (set(s::SNOW_TYPE), changed() != 0, false),
+            Page::SnowCars => (lang::fill("Slippery: {}", &[&set(s::SNOW_GRIP)]), changed() != 0, false),
+            Page::SnowTracks => (set(s::TRACKS), changed() != 0, !on(&s::TRACKS)),
+            Page::Bubble => (set(if on(&s::BUBBLE) { s::BUBBLE_RADIUS } else { s::BUBBLE }), changed() != 0, !on(&s::BUBBLE)),
+            Page::SnowMarks => {
+                const ALL: [usize; 3] = [s::FOOTPRINTS, s::MARKS, s::HELI];
+                let n = ALL.iter().filter(|i| on(i)).count();
+                let value = if n == ALL.len() { tr("on").to_owned() } else if n == 0 { tr("off").to_owned() } else { some(n) };
+                (value, changed() != 0, n == 0)
+            }
+            Page::Extras | Page::SnowExtras => {
+                let n = Self::rows_of(page).into_iter().filter(|r| matches!(r, Row::Choice(i) if on(i)) && idle(*r).is_none()).count();
+                (some(n), changed() != 0, n == 0)
+            }
             Page::Seasons => {
                 let on = settings::seasons_allowed().count_ones();
-                (lang::fill("{} of 8 on", &[&on.to_string()]), (0..8).any(|r| settings::season(r) != 0))
+                (lang::fill("{} of 8 on", &[&on.to_string()]), (0..8).any(|r| settings::season(r) != 0), false)
             }
             Page::Weathers => {
                 let from = settings::value(s::WEATHERS_FROM) != CHOICES[s::WEATHERS_FROM].default;
@@ -1078,24 +1317,55 @@ impl Menu {
                 let kinds: Vec<_> = settings::season_kinds().into_iter().filter(|k| can_come(season, k.0)).collect();
                 let on = kinds.iter().filter(|k| settings::comes_in(season, k.0)).count();
                 match settings::season_comes(season as u8) || vanilla() {
-                    false => (tr("off").to_owned(), true),
+                    false => (tr("off").to_owned(), true, true),
                     // They come once the world is loaded.
-                    true if kinds.is_empty() => (String::new(), false),
+                    true if kinds.is_empty() => (String::new(), false, false),
                     true => (
                         lang::fill("{} of {} on", &[&on.to_string(), &kinds.len().to_string()]),
                         kinds.iter().any(|k| !settings::comes_as_at_first(season, k.0)),
+                        false,
                     ),
                 }
             }
             Page::Preview => {
-                let on = settings::preview_kind().is_some() || settings::preview_type().is_some();
-                (if on { tr("on").to_owned() } else { String::new() }, on)
+                let rare = wonders::on().is_some() && !wonders::came_by_itself();
+                let on = settings::preview_kind().is_some() || settings::preview_type().is_some() || rare;
+                (if on { tr("on").to_owned() } else { String::new() }, on, false)
+            }
+            Page::Rare => {
+                let on = wonders::on().is_some();
+                (if on { tr("now").to_owned() } else { String::new() }, on, false)
+            }
+            Page::RareFlow => {
+                let all: Vec<bool> = Self::rows_of(page).into_iter().filter_map(|r| if let Row::RareComes(w) = r { Some(wonders::comes(w)) } else { None }).collect();
+                let some = all.iter().filter(|c| **c).count();
+                let value = if some == all.len() { set(s::RARE) } else { lang::fill("{} of {} on", &[&some.to_string(), &all.len().to_string()]) };
+                (value, changed() != 0, !on(&s::RARE) || some == 0)
             }
             page if TYPE_PAGES.iter().any(|p| p.0 == page) => {
                 let on = Self::previewed(Row::Open(page));
-                (if on { tr("now").to_owned() } else { String::new() }, on)
+                (if on { tr("now").to_owned() } else { String::new() }, on, false)
             }
-            page => count(changed(Self::rows_of(page))),
+            _ => count(changed()),
+        }
+    }
+
+    /// Whether what a row says is that nothing is on.
+    fn is_off(&self, row: Row) -> bool {
+        match row {
+            Row::Choice(i) => matches!(CHOICES[i].choices[usize::from(settings::value(i))], "off" | "0%"),
+            Row::Season(rank) => settings::SEASON_CHANCES[usize::from(settings::season(rank))] == "off",
+            Row::Comes(season) => !settings::season_comes(season as u8),
+            Row::ComesIn(season, kind) => !settings::comes_in(season, kind),
+            Row::Mission(hash) => !settings::mission_on(hash),
+            Row::SnowKind(hash) => !settings::ticked(settings::Ticks::SnowKinds, hash),
+            Row::SnowMission(hash) => !settings::ticked(settings::Ticks::SnowMissions, hash),
+            Row::RareComes(which) => !wonders::comes(which),
+            Row::Open(page) => self.on_page(page).2,
+            Row::Clock => crate::clock::says().is_none(),
+            Row::Key(of) => inputs::key(of).1 == 0,
+            Row::Pad(of) => inputs::pad(of).1 == (0, 0),
+            _ => false,
         }
     }
 
@@ -1121,7 +1391,7 @@ impl Menu {
                 let (label, help) = if i == s::SNOW {
                     (c.label, "When snow lies on the ground. Winter only: Winter 1 and 2. Every season: from now on, all year.")
                 } else {
-                    ("Rain falls as snow", "How often a rain in the snow season is snow instead. 100%: every time.")
+                    ("Rain falls as snow", "How often a rain in the snow season is snow instead. 100%: every time. It falls only where rain would: see Rain fix.")
                 };
                 all(label, shown(c.choices[usize::from(v)]), help, v != c.default)
             }
@@ -1140,29 +1410,50 @@ impl Menu {
                 }
                 all(c.label, value, settings::help(i), v != c.default)
             }
-            Row::Key => {
-                let now = inputs::key().0;
-                let changed = now != inputs::defaults().0;
+            Row::Key(of) => {
+                let now = inputs::key(of).0;
+                let changed = now != inputs::defaults(of).0;
+                let (label, help) = match of {
+                    For::Menu => ("Menu key", "Opens this menu. Choose it, then press the key you want. Left and right: a few common ones."),
+                    For::Slow => ("Slow motion key", "Turns slow motion off and on in this menu. Choose it, then press the key you want. Left and right: a few common ones."),
+                };
                 match self.asks {
-                    Some(Asks { pad: false, .. }) => all("Menu key", shown("press a key"), "Press the new key now. Esc: leave it as it is.", changed),
-                    _ => all("Menu key", now, "Opens this menu. Choose it, then press the key you want. Left and right: a few common ones.", changed),
+                    Some(Asks { pad: false, of: asked, .. }) if asked == of => all(label, shown("press a key"), "Press the new key now. Esc: leave it as it is.", changed),
+                    _ => all(label, if now == "off" { shown("off") } else { now }, help, changed),
                 }
             }
-            Row::Pad => {
-                let now = inputs::pad().0;
-                let changed = now != inputs::defaults().1;
+            Row::Pad(of) => {
+                let now = inputs::pad(of).0;
+                let changed = now != inputs::defaults(of).1;
+                let (label, asks, press, help) = match of {
+                    For::Menu => (
+                        "Menu on the pad",
+                        "press the buttons",
+                        "Hold one or two buttons, press one more, let go. Esc: leave it as it is.",
+                        "Hold the first, press the last. Choose it, then press your own. Left and right: a few common ones.",
+                    ),
+                    For::Slow => (
+                        "Slow motion on the pad",
+                        "press the button",
+                        "Press the new button now. Esc: leave it as it is.",
+                        "Turns slow motion off and on in this menu. Choose it, then press the button you want. Left and right: a few common ones.",
+                    ),
+                };
                 match self.asks {
-                    Some(Asks { pad: true, .. }) => {
-                        all("Menu on the pad", shown("press the buttons"), "Hold one or two buttons, press one more, let go. Esc: leave it as it is.", changed)
-                    }
-                    _ => all("Menu on the pad", now, "Hold the first, press the last. Choose it, then press your own. Left and right: a few common ones.", changed),
+                    Some(Asks { pad: true, of: asked, .. }) if asked == of => all(label, shown(asks), press, changed),
+                    _ => all(label, if now == "off" { shown("off") } else { now }, help, changed),
                 }
+            }
+            Row::Clock => {
+                let is = crate::clock::says().unwrap_or_else(|| "-".into());
+                let value = crate::clock::picked().map_or(is.clone(), |to| format!("{is} {} {to}", arrow_on()));
+                all("Time of day", value, "Left and right: pick a time. Then choose it to set the clock. Past midnight the date changes too.", false)
             }
             Row::Start(way) => all(STARTS[way].0, String::new(), STARTS[way].1, false),
             Row::Shuffle => all("Shuffle season", shown("shuffle"), "A new season now, with another day's weather.", false),
             Row::Open(page) => {
                 let (label, help) = about(page);
-                let (value, changed) = self.on_page(page);
+                let (value, changed, _) = self.on_page(page);
                 all(label, value, help, changed)
             }
             Row::Comes(season) => {
@@ -1170,19 +1461,11 @@ impl Menu {
                 let help = "Off: this season never comes. How often it comes: see Season chances in Season settings.";
                 all(SEASON_PAGES[season].1, shown(if on { "on" } else { "off" }), help, !on)
             }
-            Row::ComesIn(_, settings::HURRICANE_KIND) if settings::hurricanes() == settings::Hurricanes::Off => {
-                all("Hurricane", "-".into(), "Hurricanes are off. Turn them on in Weather, Weather chances.", false)
-            }
             Row::ComesIn(season, kind) => {
                 let name = settings::season_kinds().into_iter().find(|k| k.0 == kind).and_then(|k| k.1).map_or_else(|| format!("{kind:08X}"), |n| tr(n).to_owned());
-                let (value, help, changed) = match (can_come(season, kind), settings::comes_in(season, kind)) {
-                    (false, _) => ("-".into(), "The game has none in this season. For it, set Weathers from to every season.", false),
-                    (true, on) => {
-                        let help = if is_its_own(season, kind) { "On: it can come in this season." } else { "On: it can come in this season. The game itself has none then." };
-                        (shown(if on { "on" } else { "off" }), help, !settings::comes_as_at_first(season, kind))
-                    }
-                };
-                let (_, value, help, _) = all("", value, help, changed);
+                let help = if is_its_own(season, kind) { "On: it can come in this season." } else { "On: it can come in this season. The game itself has none then." };
+                let on = settings::comes_in(season, kind);
+                let (_, value, help, changed) = all("", shown(if on { "on" } else { "off" }), help, !settings::comes_as_at_first(season, kind));
                 (name, value, help, changed)
             }
             Row::Mission(hash) => {
@@ -1209,13 +1492,21 @@ impl Menu {
                 (lang::season(SEASONS[usize::from(rank)]), value, help, changed)
             }
             Row::PreviewOff => {
-                let off = settings::preview_kind().is_none() && settings::preview_type().is_none();
+                let off = settings::preview_kind().is_none() && settings::preview_type().is_none() && wonders::on().is_none();
                 all(
                     "Off: the schedule's weather",
                     if off { shown("now") } else { String::new() },
                     "Back to the normal weather. A mission does this too.",
                     false,
                 )
+            }
+            Row::Rare(which) => {
+                let on = wonders::on() == Some(which);
+                all(wonders::ALL[which].name, if on { shown("now") } else { String::new() }, wonders::ALL[which].help, on)
+            }
+            Row::RareComes(which) => {
+                let (on, one) = (wonders::comes(which), &wonders::ALL[which]);
+                all(one.name, shown(if on { "on" } else { "off" }), if settings::rare_in_any_season() { one.help } else { one.comes }, !on)
             }
             Row::Kind(kind, name) => {
                 let on = settings::preview_kind() == Some(kind);
@@ -1250,14 +1541,26 @@ pub(crate) fn key(key: u32, down: bool, up: bool) {
         return;
     }
     menu.key_down(key, down, Instant::now());
-    if key == inputs::key().1 {
+    if key == inputs::key(For::Menu).1 {
         if !down {
             device::key();
             menu.act(Do::Toggle);
         }
         return;
     }
+    if !menu.open {
+        return;
+    }
+    if key == inputs::key(For::Slow).1 {
+        if !down {
+            device::key();
+            menu.toggle_slow();
+        }
+        return;
+    }
     let what = match key {
+        // It would open the game's own menu over this one.
+        VK_ESCAPE if !down => Do::Toggle,
         VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
             let Some(what) = arrow(key) else { return };
             what
@@ -1270,9 +1573,7 @@ pub(crate) fn key(key: u32, down: bool, up: bool) {
         _ => return,
     };
     // Not for every key: ViceHook tells the buttons of a pad as keys too.
-    if menu.open {
-        device::key();
-    }
+    device::key();
     menu.act(what);
 }
 
@@ -1282,19 +1583,29 @@ pub(crate) fn set_problem(problem: Option<Problem>) {
 
 /// Once per frame, from the script.
 pub(crate) fn frame(api: &Api) {
+    /// When the last one was.
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let passed = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(Instant::now()).map_or(Duration::ZERO, |last| last.elapsed());
     let mut menu = MENU.lock().unwrap_or_else(|e| e.into_inner());
-    pad::set(menu.open, inputs::pad().1);
+    if menu.open && menu.is_left(panel::in_front(), passed) {
+        menu.close();
+    }
+    let combos = || pad::Combos { menu: inputs::pad(For::Menu).1, slow: inputs::pad(For::Slow).1 };
+    pad::set(menu.open, combos());
     let (pressed, held) = pad::poll(api);
     menu.pad(pressed, held, Instant::now());
     let first = if api.hook_version() < NO_REPEATS { FIRST_OLD } else { FIRST };
     // SAFETY: a plain query.
     menu.held_key(Instant::now(), first, |key| unsafe { GetAsyncKeyState(key as i32) } < 0);
-    pad::set(menu.open, inputs::pad().1);
+    pad::set(menu.open, combos());
     if !menu.open {
         menu.prepare(api);
     }
     if menu.open {
-        api.block(&[VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_DELETE, VK_Q, VK_E].map(|k| k as i32));
+        api.block(&[VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_DELETE, VK_ESCAPE, VK_Q, VK_E].map(|k| k as i32));
+        if let Some(slow) = Some(inputs::key(For::Slow).1).filter(|key| *key != 0) {
+            api.block(&[slow as i32]);
+        }
         if menu.asks.is_some() {
             // Any of them may be pressed now, and none is for the game.
             api.block(&std::array::from_fn::<i32, 0xF7, _>(|k| k as i32 + 0x08));
@@ -1305,17 +1616,28 @@ pub(crate) fn frame(api: &Api) {
             settings::save();
         }
     }
-    crate::slow::frame(api, menu.open && !Menu::shows_weather(menu.page));
+    crate::clock::frame(api, menu.open, menu.rows().get(menu.sel) == Some(&Row::Clock));
+    crate::slow::frame(api, menu.open, Menu::shows_weather(menu.page));
 }
 
-/// The weather now, with what comes next, and the season with the time.
-fn now_lines() -> [String; 2] {
+/// What stands between something and what comes after it.
+fn arrow_on() -> &'static str {
+    if lang::rtl() { "\u{2190}" } else { "\u{2192}" }
+}
+
+/// The weather now with what comes next, and the season with the time.
+fn now() -> [Vec<String>; 2] {
     let line = settings::world_line();
     let mut parts = line.split(['\n']).flat_map(|l| l.split("   "));
-    let mut weather = match parts.next().and_then(|p| p.strip_prefix("Weather: ")) {
-        Some(now) if !now.starts_with("waiting") => format!("{}: {}", tr("Weather"), weather_now(now)),
+    let arrow = arrow_on();
+    let mut weather = vec![match parts.next().and_then(|p| p.strip_prefix("Weather: ")) {
+        // A rare one goes by its own name: the game knows only the weather it is made of.
+        Some(now) if !now.starts_with("waiting") => match wonders::on() {
+            Some(which) => tr(wonders::ALL[which].name).to_owned(),
+            None => capital(&weather_now(now)).replace("->", arrow),
+        },
         _ => tr("Weather: waiting for the world").to_owned(),
-    };
+    }];
     let season = parts.next().and_then(|p| p.strip_prefix("Season: ")).map(lang::season);
     // The in-game time ("Time: 01:30"), the PC's, or both.
     let clock = settings::value(s::CLOCK);
@@ -1331,12 +1653,12 @@ fn now_lines() -> [String; 2] {
     });
     let times = [game, real].into_iter().flatten().collect::<Vec<_>>().join(" / ");
     if let Some(next) = settings::next_season() {
-        weather.push_str(&format!("   {}", lang::fill("Next: {} (waits)", &[&lang::season(SEASONS[next])])));
+        weather.push(lang::fill("Next: {} (waits)", &[&lang::season(SEASONS[next])]));
     }
     if line.contains("Hurricane!") {
-        weather.push_str(&format!("   {}!", tr("Hurricane")));
+        weather.push(format!("{}!", tr("Hurricane")));
     }
-    [weather, season.into_iter().chain(Some(times)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("   ")]
+    [weather, season.into_iter().chain(Some(times)).filter(|t| !t.is_empty()).collect()]
 }
 
 /// "Sunny -> Rain 45% (held: Rain)" and "heavy snow (Rain)" in the menu's language.
@@ -1394,8 +1716,8 @@ fn capital(text: &str) -> String {
     }
 }
 
-/// For a choice whose values are on a scale: how many of its bars are lit, and of how many. "off" and "0%" light none.
-fn scale(i: usize) -> Option<(usize, usize)> {
+/// For a choice whose values are on a scale: how many of its tubes are lit, and of how many. "off" and "0%" light none.
+fn scale(i: usize) -> Option<Scale> {
     const LEVELS: [&str; 9] = ["off", "rare", "less", "low", "normal", "more", "high", "most", "ultra"];
     /// Seconds, minutes and hours as seconds; anything else by its number.
     fn amount(value: &str) -> Option<f32> {
@@ -1422,11 +1744,13 @@ fn scale(i: usize) -> Option<(usize, usize)> {
     }
     let none = matches!(choices[0], "off" | "0%");
     let at = usize::from(settings::value(i));
-    Some(if none { (at, choices.len() - 1) } else { (at + 1, choices.len()) })
+    let widest = choices.iter().map(|c| panel::wide(&capital(tr(c)))).fold(0.0, f32::max);
+    let (lit, many) = if none { (at, choices.len() - 1) } else { (at + 1, choices.len()) };
+    Some(Scale { lit, many, widest })
 }
 
-/// The picture and the sign of the weather in the world's line: of the one it goes to once that is half there.
-fn sky(line: &str) -> Option<(&'static str, &'static str)> {
+/// The sign of the weather in the world's line: of the one it goes to once that is half there.
+fn sky(line: &str) -> Option<Sign> {
     let now = line.split(['\n']).flat_map(|l| l.split("   ")).find_map(|p| p.strip_prefix("Weather: "))?;
     let now = now.split(" (held: ").next().unwrap_or(now);
     let name = match now.split_once(" -> ") {
@@ -1440,15 +1764,15 @@ fn sky(line: &str) -> Option<(&'static str, &'static str)> {
     let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
     Some(match () {
         _ if has(&["waiting"]) => return None,
-        _ if has(&["snow", "blizzard", "sleet"]) => ("snow", "badge-snow"),
-        _ if has(&["sand", "dust"]) => ("sunny", "badge-fog"),
-        _ if has(&["thunder", "storm", "hurricane"]) => ("storm", "badge-storm"),
-        _ if has(&["rain", "shower", "drizzle", "hail"]) => ("storm", "badge-rain"),
+        _ if has(&["snow", "blizzard", "sleet"]) => Sign::Snow,
+        _ if has(&["sand", "dust"]) => Sign::Fog,
+        _ if has(&["thunder", "storm", "hurricane"]) => Sign::Storm,
+        _ if has(&["rain", "shower", "drizzle", "hail"]) => Sign::Rain,
         // Snow lies: whatever the sky is like.
-        _ if native::present() && native::lies() => ("snow", if has(&["cloud", "overcast"]) { "badge-cloud" } else { "badge-snow" }),
-        _ if has(&["fog", "mist", "haze", "smog"]) => ("sunny", "badge-fog"),
-        _ if has(&["cloud", "overcast", "cirro"]) => ("sunny", "badge-cloud"),
-        _ => ("sunny", "badge-sunny"),
+        _ if native::present() && native::lies() => if has(&["cloud", "overcast"]) { Sign::Cloud } else { Sign::Snow },
+        _ if has(&["fog", "mist", "haze", "smog"]) => Sign::Fog,
+        _ if has(&["cloud", "overcast", "cirro"]) => Sign::Cloud,
+        _ => Sign::Sun,
     })
 }
 
@@ -1457,44 +1781,48 @@ fn more_keys() -> bool {
     device::last() == device::Device::Keyboard || device::more_buttons()
 }
 
-/// What the keys do in the selected row, besides going back.
+/// What the keys do in the selected row, besides going back. That a value is changed is said by the arrows beside it.
 fn does(row: Row) -> Vec<(Use, String)> {
     let one = |text: &str| vec![(Use::Ok, capital(tr(text)))];
     match row {
         _ if idle(row).is_some() => Vec::new(),
         Row::Open(_) => one("open"),
-        Row::Kind(..) | Row::Type(_) | Row::PreviewOff | Row::Start(_) => one("choose"),
+        Row::Kind(..) | Row::Type(_) | Row::Rare(_) | Row::PreviewOff | Row::Start(_) => one("choose"),
         Row::Shuffle => one("shuffle"),
+        Row::Clock if crate::clock::picked().is_some() => one("set the clock"),
+        Row::Clock => Vec::new(),
         Row::Reset => one("reset"),
-        _ if more_keys() => [one("change"), vec![(Use::Default, capital(tr("default")))]].concat(),
+        _ if more_keys() => vec![(Use::Default, capital(tr("default")))],
         _ => one("change"),
     }
 }
 
 impl Menu {
+    fn star(&self, row: Row) -> Option<Star> {
+        self.mark(row).map(|m| if m == Mark::New { Star::New } else { Star::Changed })
+    }
+
     /// A row as the panel shows it.
     fn line(&self, row: Row) -> Line {
-        let (label, value, help, changed) = self.label(row);
+        let (label, value, help, _) = self.label(row);
         let asleep = idle(row).is_some();
         let kind = match row {
             Row::Open(_) => Kind::Opens,
-            Row::Choice(_) | Row::Season(_) | Row::Key | Row::Pad | Row::Mission(_) | Row::SnowKind(_) | Row::SnowMission(_) | Row::Comes(_)
-            | Row::ComesIn(..) => Kind::Choice,
+            Row::Choice(_) | Row::Season(_) | Row::Key(_) | Row::Pad(_) | Row::Clock | Row::Mission(_) | Row::SnowKind(_) | Row::SnowMission(_)
+            | Row::Comes(_) | Row::ComesIn(..) | Row::RareComes(_) => Kind::Choice,
             _ => Kind::Plain,
         };
-        let star = self.mark(row).map(|m| if m == Mark::New { Star::New } else { Star::Changed });
         let start = matches!(row, Row::Start(_));
         Line {
             label,
-            note: if EXPERIMENTAL.contains(&row) { tr("experimental").to_owned() } else { String::new() },
-            star,
+            note: if EXPERIMENTAL.contains(&row) { format!("({})", tr("experimental")) } else { String::new() },
+            star: self.star(row),
             under: if start { help } else { String::new() },
             value: if value == "-" { "\u{2013}".to_owned() } else { capital(&value) },
             kind,
-            changed,
+            off: !asleep && self.is_off(row),
             asleep,
             scale: if let Row::Choice(i) = row { scale(i) } else { None },
-            sample: None,
         }
     }
 
@@ -1506,7 +1834,7 @@ impl Menu {
         self.sel = self.sel.min(own.len() - 1);
         self.land(Instant::now());
         self.sky = sky(&settings::world_line()).unwrap_or(self.sky);
-        // Beside the sections stands the page of the selected one.
+        // Below the sections stands the page of the selected one.
         let page = if choosing { SECTIONS[self.sel].0 } else { self.page };
         let rows = if choosing { Self::rows_of(page) } else { own.clone() };
         let said = match self.problem {
@@ -1514,7 +1842,7 @@ impl Menu {
             Some(p) => Some((why_not(p, crate::weather::taken_by().as_deref()), Tone::Warn)),
             None => why_no_snow().filter(|_| page == Page::Snow).map(|why| (why, Tone::Warn)),
         };
-        let fits = if start { rows.len() } else { panel::fits(rows.len(), said.is_some(), false) };
+        let fits = if start { rows.len() } else { panel::fits(stand(page), said.as_ref().map(|s| s.0.as_str()), rows.len()) };
         let sel = if choosing { 0 } else { self.sel };
         self.top = self.top.clamp(sel.saturating_sub(fits - 1), sel).min(rows.len() - fits);
         let row = own[self.sel];
@@ -1523,7 +1851,7 @@ impl Menu {
             Row::Choice(i) if self.said.is_empty() && (self.noted[i] || settings::mark(i).is_some()) && settings::marked(i) == Some(Mark::Changed) => {
                 let d = CHOICES[i].default;
                 let value = if i == s::LANGUAGE { lang::name(d) } else { capital(tr(CHOICES[i].choices[usize::from(d)])) };
-                Some((lang::fill(NEW_DEFAULT, &[&value]), Tone::Cyan))
+                Some((lang::fill(NEW_DEFAULT, &[&value]), Tone::Lit))
             }
             _ => None,
         };
@@ -1532,39 +1860,51 @@ impl Menu {
         if !start && more_keys() {
             hints.push((Use::Sections, capital(tr("section"))));
         }
-        let [weather, season] = if start { Default::default() } else { now_lines() };
-        let arrow = if lang::rtl() { "\u{2190}" } else { "\u{2192}" };
         View {
-            name: "Dynamic Weather & Seasons",
-            sections: if start { Vec::new() } else { SECTIONS.iter().map(|s| Section { name: tr(s.1).to_owned(), star: self.line(Row::Open(s.0)).star }).collect() },
+            sections: if start { Vec::new() } else { SECTIONS.iter().map(|s| Section { name: tr(s.1).to_owned(), star: self.star(Row::Open(s.0)) }).collect() },
             section: if start { 0 } else { self.section() },
             choosing,
-            status: season,
-            light: None,
-            scene: (settings::value(s::PICTURE) != 0).then_some(self.sky.0),
-            badge: (!start).then_some(self.sky.1),
-            crumb: weather.replace("->", arrow),
+            status: if start { Default::default() } else { now() },
+            sign: (!start).then_some(self.sky),
+            neon: settings::value(s::PICTURE) != 0,
             title: if start { tr(START_ASKS[0]).to_owned() } else { tr(about(page).0).to_owned() },
             said,
             rows: rows.iter().skip(self.top).take(fits).map(|&r| self.line(r)).collect(),
+            whole: rows.len() <= fits,
             sel: (!choosing).then(|| self.sel - self.top),
             place: (rows.len() > fits && !choosing).then_some((self.sel + 1, rows.len())),
-            column: 186.0,
-            graph: None,
             help: if self.said.is_empty() { (if start { String::new() } else { self.label(row).2 }, None) } else { (tr(self.said).to_owned(), Some(Tone::Warn)) },
             more,
             hints,
+            slow: (!start).then(|| Slow {
+                name: tr(CHOICES[s::MENU_SLOW].label).to_owned(),
+                on: settings::value(s::MENU_SLOW) != 0,
+                key: Some(inputs::key(For::Slow).0).filter(|key| key != "off").unwrap_or_default(),
+                button: if more_keys() { inputs::pad(For::Slow).1.1 } else { 0 },
+            }),
+            next: rows.iter().filter_map(|r| if let Row::Open(page) = r { Some(tr(about(*page).0).to_owned()) } else { None }).collect(),
         }
     }
 
-    /// While the menu is closed: has the pictures made that it opens with, now and then.
+    /// While the menu is closed: has the pictures made that it opens with, now and then, and in between those of its sections,
+    /// one after the other.
     fn prepare(&mut self, api: &Api) {
         const EVERY: u32 = 64;
         self.frames = self.frames.wrapping_add(1);
-        if self.frames % EVERY == 0 && settings::value(s::PICTURE) != 0 {
-            let view = self.view();
-            panel::prepare(api, stand(self.page), &view, &["sunny", "storm", "snow"]);
+        if self.frames % EVERY != 0 {
+            return;
         }
+        let turn = (self.frames / EVERY) as usize;
+        let other = |page, sel| Menu { page, sel, sky: self.sky, ..CLOSED };
+        let view = match turn % 2 {
+            0 => {
+                let (sel, inside) = (turn / 4 % SECTIONS.len(), turn % 4 == 0);
+                Some(if inside { other(SECTIONS[sel].0, 0) } else { other(Page::Main, sel) })
+            }
+            _ => settings::first_start().then(|| other(Page::Start, 0)),
+        };
+        let (page, view) = view.map_or_else(|| (self.page, self.view()), |mut m| (m.page, m.view()));
+        panel::prepare(api, stand(page), &view);
     }
 }
 
@@ -1575,7 +1915,7 @@ mod tests {
     use super::*;
     use crate::art::tests::AT_ONCE;
     use crate::device::Device;
-    use crate::panel::tests::{WINDOW, drawn, faults};
+    use crate::panel::tests::{WINDOW, faults};
     use crate::vh::fake;
 
     fn press(keys: &[u32]) {
@@ -1613,6 +1953,7 @@ mod tests {
         settings::not_first();
         device::key();
         native::PRETEND.set(true);
+        crate::colours::PRETEND.set(true);
         settings::tests::start_with(Some("falling_snow = winter only\r\n"));
         (Held(one), CLOSED)
     }
@@ -1628,7 +1969,7 @@ mod tests {
     /// Switches on all that rows below it wait for.
     fn all_there() {
         settings::choose(s::FLOW_OVERRIDE, 1);
-        for i in [s::SNOW, s::SNOW_DRY, s::SNOW_MISSIONS] {
+        for i in [s::SNOW, s::SNOW_DRY, s::SNOW_MISSIONS, s::RARE] {
             settings::choose(i, 1);
         }
     }
@@ -1724,9 +2065,10 @@ mod tests {
         assert_eq!(all, pages(Page::Main));
         // The preview's own page is where it was left: on the weather it shows.
         settings::set_preview_type(Some(Menu::rows_of(Page::Winter).iter().find_map(|r| if let Row::Type(ty) = r { Some(*ty as i32) } else { None }).unwrap()));
-        m = Menu { page: Page::Snow, ..at_top() };
+        m = Menu { page: Page::SeasonsFirst, ..at_top() };
         m.act(Do::Section(1));
         assert_eq!((m.page, m.rows()[m.sel]), (Page::WeatherFirst, Row::Open(Page::Preview)));
+        let preview = m.sel;
         // Q and E, not again while they are held.
         let now = || { let m = MENU.lock().unwrap(); (m.page, m.sel) };
         *MENU.lock().unwrap() = at_top();
@@ -1738,11 +2080,58 @@ mod tests {
         (0..5).for_each(|_| key(VK_E, true, false));
         assert_eq!(now(), (Page::Main, 0));
         press(&[VK_RETURN, VK_DOWN, VK_E]);
-        assert_eq!(now(), (Page::Snow, 0));
+        assert_eq!(now(), (Page::WeatherFirst, preview));
         // Closed, they are the game's.
         MENU.lock().unwrap().open = false;
         press(&[VK_E]);
-        assert_eq!(now(), (Page::Snow, 0));
+        assert_eq!(now(), (Page::WeatherFirst, preview));
+    }
+
+    /// Among the sections, which stand side by side, Left and Right go to the one before and the next one, round their end;
+    /// Down and OK go into the rows, Up does nothing and Back closes. Mirrored, Left and Right follow what is seen, there and
+    /// in the rows.
+    #[test]
+    fn the_sections_are_side_by_side() {
+        let (_held, _) = updated();
+        let after = |sel: usize, keys: &[Do]| {
+            let mut m = Menu { sel, ..at_top() };
+            keys.iter().for_each(|&k| m.act(k));
+            (m.open, m.page, m.sel)
+        };
+        const MAIN: Page = Page::Main;
+        use Do::{Back, Default, Down, Left, Ok, Right, Up};
+        assert_eq!([0, 3, 4].map(|sel| after(sel, &[Right])), [(true, MAIN, 1), (true, MAIN, 4), (true, MAIN, 0)]);
+        assert_eq!([0, 1, 4].map(|sel| after(sel, &[Left])), [(true, MAIN, 4), (true, MAIN, 0), (true, MAIN, 3)]);
+        for (sel, (page, _)) in SECTIONS.into_iter().enumerate() {
+            assert_eq!([Down, Ok].map(|key| after(sel, &[key])), [(true, page, 0); 2]);
+            assert_eq!([Up, Default].map(|key| after(sel, &[key])), [(true, MAIN, sel); 2]);
+            assert_eq!((after(sel, &[Down, Down, Back]), after(sel, &[Back])), ((true, MAIN, sel), (false, MAIN, sel)));
+        }
+        // With the keys, with the pad, and held: not round the end, and on down the rows.
+        let now = || { let m = MENU.lock().unwrap(); (m.open, m.page, m.sel) };
+        *MENU.lock().unwrap() = at_top();
+        press(&[VK_RIGHT, VK_RIGHT, VK_LEFT, VK_UP]);
+        assert_eq!(now(), (true, MAIN, 1));
+        press(&[VK_DOWN, VK_DOWN]);
+        assert_eq!(now(), (true, Page::WeatherFirst, 1));
+        let held = |bit: u32| {
+            let (mut m, t0) = (Menu { sel: 2, ..at_top() }, Instant::now());
+            (0..2000).step_by(10).for_each(|ms| m.pad(if ms == 0 { bit } else { 0 }, bit, t0 + Duration::from_millis(ms)));
+            (m.open, m.page, m.sel)
+        };
+        assert_eq!([pad::RIGHT, pad::LEFT, pad::UP].map(held), [(true, MAIN, 4), (true, MAIN, 0), (true, MAIN, 2)]);
+        assert_eq!(held(pad::DOWN), (true, Page::TimeFirst, Menu::rows_of(Page::TimeFirst).len() - 1));
+        settings::choose(s::LANGUAGE, lang::CODES.iter().position(|c| *c == "ar").unwrap() as u8);
+        assert_eq!([Left, Right, Down].map(|key| after(1, &[key])), [(true, MAIN, 2), (true, MAIN, 0), (true, Page::WeatherFirst, 0)]);
+        assert_eq!([pad::RIGHT, pad::LEFT].map(held), [(true, MAIN, 0), (true, MAIN, 4)]);
+        let mut m = Menu { page: Page::Snow, sel: at(Page::Snow, Row::Choice(s::SNOW)), ..at_top() };
+        m.act(Left);
+        assert_eq!(settings::value(s::SNOW), 1, "the next one stands at the left");
+        m.sel = at(Page::Snow, Row::Open(Page::SnowFall));
+        m.act(Right);
+        assert_eq!(m.page, Page::Snow);
+        m.act(Left);
+        assert_eq!(m.page, Page::SnowFall, "so does the arrow of a row that opens a page");
     }
 
     /// L1 and R1 count as they are let go, soon after and with nothing else pressed meanwhile: held with Right, R1 opens and
@@ -1762,8 +2151,8 @@ mod tests {
         const MAIN: Page = Page::Main;
         assert_eq!(after(on(MAIN, 1), &[(R1, R1, 0), (0, R1, 100), (0, 0, 200)]), (true, MAIN, 2));
         assert_eq!(after(on(MAIN, 1), &[(L1, L1, 0), (0, 0, 490)]), (true, MAIN, 0));
-        assert_eq!(after(on(Page::SnowTracks, 1), &[(R1, R1, 0), (0, 0, 16)]), (true, Page::WeatherFirst, 0));
-        assert_eq!(after(on(Page::SnowTracks, 1), &[(L1, L1, 0), (0, 0, 16)]), (true, Page::SeasonsFirst, 0));
+        assert_eq!(after(on(Page::SnowTracks, 1), &[(R1, R1, 0), (0, 0, 16)]), (true, Page::Menu, 0));
+        assert_eq!(after(on(Page::SnowTracks, 1), &[(L1, L1, 0), (0, 0, 16)]), (true, Page::TimeFirst, 0));
         assert_eq!(after(on(MAIN, 1), &[(R1, R1, 0), (0, R1, 400), (0, 0, 510)]), (true, MAIN, 1), "held for long");
         // What closes the menu, and opens it.
         let combination = [(R1, R1, 0), (TOGGLE, R1 | RIGHT, 50), (0, R1 | RIGHT, 100), (0, R1, 150), (0, 0, 200)];
@@ -1773,7 +2162,7 @@ mod tests {
         assert_eq!(after(on(MAIN, 1), &twice), (true, MAIN, 1), "closed and opened again");
         // Another button pressed meanwhile does what it does.
         assert_eq!(after(on(Page::Menu, 1), &[(R1, R1, 0), (DOWN, R1 | DOWN, 50), (0, R1, 100), (0, 0, 150)]), (true, Page::Menu, 2));
-        assert_eq!(after(on(MAIN, 1), &[(DOWN, DOWN, 0), (R1, R1 | DOWN, 50), (0, DOWN, 100), (0, 0, 150)]), (true, MAIN, 3), "one held before counts for itself");
+        assert_eq!(after(on(MAIN, 1), &[(RIGHT, RIGHT, 0), (R1, R1 | RIGHT, 50), (0, RIGHT, 100), (0, 0, 150)]), (true, MAIN, 3), "one held before counts for itself");
         assert_eq!(after(on(MAIN, 1), &[(R1, R1, 0), (L1, L1 | R1, 50), (0, R1, 100), (0, 0, 150)]), (true, MAIN, 0), "the last of the two");
         assert_eq!(after(on(MAIN, 1), &[(L1 | R1, L1 | R1, 0), (0, 0, 50)]), (true, MAIN, 1));
         // Not from the first page.
@@ -1793,18 +2182,18 @@ mod tests {
             all
         };
         let flow = Row::Choice(s::FLOW);
-        let [seasons, snow, weather, menu] = [Page::SeasonsFirst, Page::Snow, Page::WeatherFirst, Page::Menu].map(Row::Open);
-        let [chances, rain, extras] = [Page::Chances, Page::Rain, Page::Extras].map(Row::Open);
-        assert_eq!(marks(&mut m), [seasons, snow, weather, menu], "nothing is new of the time");
+        let [seasons, snow, weather, time, menu] = [Page::SeasonsFirst, Page::Snow, Page::WeatherFirst, Page::TimeFirst, Page::Menu].map(Row::Open);
+        let [chances, rain, rare, extras] = [Page::Chances, Page::Rain, Page::RareFlow, Page::Extras].map(Row::Open);
+        assert_eq!(marks(&mut m), [seasons, weather, time, snow, menu]);
         assert_eq!(m.mark(Row::Open(Page::Main)), Some(Mark::New), "through the pages that open from one");
         native::PRETEND.set(false);
-        assert_eq!((marks(&mut m), on(&m, Page::WeatherFirst)), (vec![seasons, weather, menu], vec![flow, chances]), "nothing new of the snow and among the extras, and no rain");
+        assert_eq!((marks(&mut m), on(&m, Page::WeatherFirst)), (vec![seasons, weather, time, menu], vec![flow, rare, chances]), "nothing new of the snow and among the extras, and no rain");
         native::PRETEND.set(true);
         m.act(Do::Toggle);
         m.sel = at(Page::Main, weather);
         m.act(Do::Ok);
-        assert_eq!((m.page, on(&m, Page::WeatherFirst)), (Page::WeatherFirst, vec![flow, chances, rain, extras]));
-        for (page, new) in [(Page::Chances, 1), (Page::Rain, 7), (Page::Extras, 1)] {
+        assert_eq!((m.page, on(&m, Page::WeatherFirst)), (Page::WeatherFirst, vec![flow, rare, chances, rain, extras]));
+        for (page, new) in [(Page::Chances, 1), (Page::Rain, 7), (Page::RareFlow, 1), (Page::Extras, 1)] {
             assert!(marks(&mut m).contains(&weather));
             m.sel = at(Page::WeatherFirst, Row::Open(page));
             m.act(Do::Ok);
@@ -1813,15 +2202,19 @@ mod tests {
         }
         assert_eq!((m.page, on(&m, Page::WeatherFirst)), (Page::WeatherFirst, vec![flow]));
         m.act(Do::Back);
+        assert_eq!((m.page, marks(&mut m)), (Page::Main, vec![seasons, time, snow, menu]));
+        m.sel = at(Page::Main, time);
+        m.act(Do::Ok);
+        assert_eq!((m.page, on(&m, Page::TimeFirst)), (Page::TimeFirst, vec![Row::Choice(s::CLOCK_SPEED)]));
+        m.act(Do::Back);
         assert_eq!((m.page, marks(&mut m)), (Page::Main, vec![seasons, snow, menu]));
         m.sel = at(Page::Main, snow);
         m.act(Do::Ok);
-        let behind = [Page::SnowExtras, Page::SnowFall, Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble];
-        let mut left = vec![Row::Choice(s::SNOW_STRENGTH)];
-        left.extend(behind.map(Row::Open));
+        let behind = [Page::SnowFall, Page::SnowCars, Page::SnowTracks, Page::SnowMarks, Page::Bubble, Page::SnowExtras];
+        let mut left = [s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS].map(Row::Choice).into_iter().chain(behind.map(Row::Open)).collect::<Vec<_>>();
         assert_eq!((m.page, on(&m, Page::Snow)), (Page::Snow, left.clone()));
         // Opened, but not the pages behind it: marked until these are opened too.
-        for (page, new) in behind.into_iter().zip([1, 3, 7, 5, 2, 5]) {
+        for (page, new) in behind.into_iter().zip([3, 6, 9, 6, 5, 1]) {
             m.act(Do::Back);
             assert_eq!((m.page, marks(&mut m)), (Page::Main, vec![seasons, snow, menu]), "{page:?}");
             m.act(Do::Ok);
@@ -1834,7 +2227,7 @@ mod tests {
         }
         m.act(Do::Back);
         assert_eq!((m.page, marks(&mut m)), (Page::Main, vec![seasons, menu]));
-        assert_eq!(marks(&mut at_top()), [seasons, snow, weather, menu], "again after the next start, for what is still unseen");
+        assert_eq!(marks(&mut at_top()), [seasons, weather, time, snow, menu], "again after the next start, for what is still unseen");
         // Both: the new ones first.
         settings::tests::ALL.set(Some(Mark::Changed));
         assert_eq!(CLOSED.mark(snow), Some(Mark::Changed));
@@ -1902,7 +2295,7 @@ mod tests {
             let v = m.view();
             (v.rows[v.sel.unwrap()].star, v.more)
         };
-        let told = |value: &str| Some((format!("New default: {value}"), Tone::Cyan));
+        let told = |value: &str| Some((format!("New default: {value}"), Tone::Lit));
         assert_eq!(shows(s::SNOW_CARS, 0), (None, None));
         assert_eq!(shows(s::SNOW_QUICK, 0), (Some(Star::New), None));
         assert_eq!(shows(s::TRACKS, 2000), (Some(Star::Changed), told("Normal")));
@@ -1931,26 +2324,28 @@ mod tests {
             }
         }
         settings::choose(s::RAIN, 0);
-        assert_eq!([Row::Key, Row::Pad, Row::Reset, Row::PreviewOff, Row::Shuffle].map(times), [1; 5]);
-        // Those with rows chosen here are seen whole, the snow's also below the line that says why there is none.
+        assert_eq!([Row::Key(For::Menu), Row::Pad(For::Menu), Row::Reset, Row::PreviewOff, Row::Shuffle].map(times), [1; 5]);
+        // Those with rows chosen here are seen whole, the snow's also below the longest line that says why there is none.
+        WINDOW.set(Some((1920.0, 1080.0)));
         for (page, ..) in LISTS {
             let n = Menu::rows_of(page).len();
-            assert!(n >= 2 && panel::fits(n, page == Page::Snow, false) == n, "{page:?}: {n}");
+            let said = (page == Page::Snow).then_some("No snow now: it comes from 24 to 26 December. For more, set Snow to every season or winter only.");
+            assert!(n >= 2 && panel::fits(stand(page), said, n) == n, "{page:?}: {n}");
         }
-        // What stands above it is what the help of each of these speaks of.
-        for (page, of, it) in [(Page::Rain, s::ROADS_WET, s::WET_BY_WEATHER), (Page::Rain, s::ROADS_DRY, s::DRY_BY_WEATHER), (Page::Extras, s::BLOOD, s::MISSIONS)] {
-            assert_eq!(at(page, Row::Choice(it)), at(page, Row::Choice(of)) + 1);
+        // Right below each of these is the time that its help speaks of.
+        for (it, time) in [(s::WET_BY_WEATHER, s::ROADS_WET), (s::DRY_BY_WEATHER, s::ROADS_DRY)] {
+            assert_eq!(at(Page::Rain, Row::Choice(time)), at(Page::Rain, Row::Choice(it)) + 1);
         }
         // Without native snow what is only for it is nowhere, the rest as ever, the rain fix on the weather's first page.
         native::PRETEND.set(false);
         let gone = [Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble, Page::Rain];
-        let theirs = [s::SNOW_GROUND, s::SNOW_STRENGTH, s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR, s::DRY_SEA, s::BLOOD, s::RAIN_WHERE, s::LANGUAGE];
+        let theirs = [s::SNOW_GROUND, s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS, s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR, s::DRY_SEA, s::BLOOD, s::RAIN_WHERE, s::LANGUAGE];
         for (i, c) in CHOICES.iter().enumerate() {
             let missing = theirs.contains(&i) || (i != s::RAIN_FIX && LISTS.iter().any(|l| gone.contains(&l.0) && l.1.contains(&Row::Choice(i))));
             assert_eq!(times(Row::Choice(i)), usize::from(!missing), "{}", c.key);
         }
         assert_eq!(page_of(Row::Choice(s::RAIN_FIX)), Page::WeatherFirst);
-        assert_eq!(pages(Page::Snow), [Page::Snow, Page::SnowExtras, Page::SnowDry, Page::SnowMissions, Page::SnowFall, Page::SnowRain]);
+        assert_eq!(pages(Page::Snow), [Page::Snow, Page::SnowFall, Page::SnowRain, Page::SnowExtras, Page::SnowDry, Page::SnowMissions]);
     }
 
     /// Of a list with more rows than there is room for, the ones around the selected one are seen, and where that is among
@@ -1962,10 +2357,13 @@ mod tests {
         let mut m = Menu { page: Page::Autumn, ..at_top() };
         let all: Vec<_> = m.rows().into_iter().map(|r| m.label(r).0).collect();
         let n = all.len();
-        for problem in [None, Some(Problem::Failed)] {
+        WINDOW.set(Some((1920.0, 1080.0)));
+        for (problem, size) in [(None, 3), (Some(Problem::Failed), 3), (None, 6)] {
             m.problem = problem;
-            let fits = panel::fits(n, problem.is_some(), false);
-            assert!(n > 2 * fits);
+            settings::choose(s::SIZE, size);
+            let said = problem.map(|p| why_not(p, None));
+            let fits = panel::fits(stand(Page::Autumn), said.as_deref(), n);
+            assert!(n > 2 * fits && fits > 5);
             let mut top = 0;
             for sel in (0..n).chain((0..n).rev()) {
                 m.sel = sel;
@@ -1976,22 +2374,24 @@ mod tests {
             }
         }
         m.problem = None;
+        settings::choose(s::SIZE, 3);
         // From the end round to the beginning.
         m.sel = n - 1;
         m.act(Do::Down);
         let v = m.view();
         assert_eq!((v.sel, v.place, v.rows[0].label.as_str()), (Some(0), Some((1, n)), all[0].as_str()));
-        // One that is seen whole says nothing of it, neither does what stands beside the sections.
+        // One that is seen whole says nothing of it, neither does what stands below the sections.
         for page in [Page::Menu, Page::Seasons, Page::SnowCars] {
             m.go(page);
             assert_eq!((m.view().place, m.view().rows.len()), (None, m.rows().len()));
         }
-        m = Menu { sel: at(Page::Main, Row::Open(Page::Menu)), problem: Some(Problem::Failed), ..at_top() };
+        settings::choose(s::SIZE, 6);
+        m = Menu { sel: at(Page::Main, Row::Open(Page::Menu)), ..at_top() };
         let v = m.view();
-        assert!(v.choosing && v.sel.is_none() && v.place.is_none() && v.rows.len() < Menu::rows_of(Page::Menu).len());
+        assert!(v.choosing && !v.whole && v.sel.is_none() && v.place.is_none() && v.rows.len() < Menu::rows_of(Page::Menu).len());
     }
 
-    /// Beside the sections stands the page of the selected one, with the help of the row that opens it.
+    /// Below the sections stands the page of the selected one, with the help of the row that opens it.
     #[test]
     fn the_selected_sections_page_is_seen() {
         let (_held, _) = updated();
@@ -2017,23 +2417,83 @@ mod tests {
         let is = |row| {
             let l = m.line(row);
             let does = does(row).into_iter().map(|d| d.1).collect::<Vec<_>>().join(", ");
-            (l.label, l.note, l.value, l.kind, (l.changed, l.asleep), l.scale, does)
+            (l.label, l.note, l.value, l.kind, (l.off, l.asleep), l.scale.map(|s| (s.lit, s.many)), does)
         };
         let s_ = str::to_owned;
-        assert_eq!(is(Row::Choice(s::SNOW)), (s_("Snow"), s_("experimental"), s_("Winter only"), Kind::Choice, (true, false), None, s_("Change, Default")));
-        assert_eq!(is(Row::Choice(s::TRACKS)), (s_("Tire tracks"), s_("experimental"), s_("Normal"), Kind::Choice, (false, false), Some((2, 4)), s_("Change, Default")));
-        assert_eq!(is(Row::Choice(s::RAIN_LENGTH)), (s_("Rain length"), s_(""), s_("x1"), Kind::Choice, (false, false), Some((1, 4)), s_("Change, Default")));
+        assert_eq!(is(Row::Choice(s::SNOW)), (s_("Snow"), s_("(experimental)"), s_("Winter only"), Kind::Choice, (false, false), None, s_("Default")));
+        assert_eq!(is(Row::Choice(s::TRACKS)), (s_("Tire tracks"), s_("(experimental)"), s_("Normal"), Kind::Choice, (false, false), Some((2, 4)), s_("Default")));
+        assert_eq!(is(Row::Choice(s::RAIN_LENGTH)), (s_("Rain length"), s_(""), s_("x1"), Kind::Choice, (false, false), Some((1, 4)), s_("Default")));
         assert_eq!(is(Row::Choice(s::FLOW)).2, "Eventful (recommended)");
         settings::choose(s::HELI, 0);
         settings::choose(s::MARKS, 0);
-        assert_eq!(is(Row::Open(Page::SnowMarks)), (s_("Footprints and marks"), s_(""), s_("2 set"), Kind::Opens, (true, false), None, s_("Open")));
+        assert_eq!(is(Row::Open(Page::SnowMarks)), (s_("Footprints and marks"), s_(""), s_("1 on"), Kind::Opens, (false, false), None, s_("Open")));
         settings::choose(s::SNOW, 0);
         assert_eq!(is(Row::Open(Page::SnowMarks)), (s_("Footprints and marks"), s_(""), s_("\u{2013}"), Kind::Opens, (false, true), None, s_("")));
         assert_eq!((is(Row::Choice(s::SNOW_STRENGTH)).2, is(Row::Choice(s::SNOW_STRENGTH)).4), (s_("\u{2013}"), (false, true)));
         assert_eq!((is(Row::Shuffle).2, is(Row::Shuffle).3, is(Row::Shuffle).6), (s_("Shuffle"), Kind::Plain, s_("Shuffle")));
         assert_eq!((is(Row::Reset).2, is(Row::Reset).3, is(Row::Reset).6), (s_("Reset"), Kind::Plain, s_("Reset")));
         assert_eq!((is(Row::PreviewOff).2, is(Row::PreviewOff).3, is(Row::PreviewOff).6), (s_("Now"), Kind::Plain, s_("Choose")));
-        assert_eq!([Row::Key, Row::Pad].map(|r| (is(r).2, is(r).3)), [(s_("F12"), Kind::Choice), (s_("R1 + Right"), Kind::Choice)]);
+        assert_eq!([Row::Key(For::Menu), Row::Pad(For::Menu)].map(|r| (is(r).2, is(r).3)), [(s_("F12"), Kind::Choice), (s_("R1 + Right"), Kind::Choice)]);
+    }
+
+    /// A row that opens a page says what that is set to: by its main option where it has one, else how much there is changed.
+    /// What says that nothing is on is marked so.
+    #[test]
+    fn a_row_says_what_its_page_is_set_to() {
+        let (_held, m) = updated();
+        settings::choose(s::SNOW, 2);
+        let says = |page| { let l = m.line(Row::Open(page)); (l.value, l.off) };
+        let is = |value: &str, off| (value.to_owned(), off);
+        assert_eq!([Page::SnowFall, Page::SnowCars, Page::SnowTracks, Page::SnowMarks, Page::Bubble, Page::SnowExtras].map(says), [
+            is("Auto", false), is("Slippery: light", false), is("Normal", false), is("On", false), is("50 m", false), is("None on", true),
+        ]);
+        for (page, changes) in [
+            (Page::SnowFall, &[((s::SNOW_TYPE, 3), "Blizzard", false)][..]),
+            (Page::SnowCars, &[((s::SNOW_GRIP, 3), "Slippery: icy", false), ((s::SNOW_CARS, 0), "Slippery: icy", false), ((s::SNOW_GRIP, 0), "Slippery: off", false)]),
+            (Page::SnowMarks, &[((s::HELI, 0), "2 on", false), ((s::FOOTPRINTS, 0), "1 on", false), ((s::MARKS, 0), "Off", true)]),
+            (Page::Bubble, &[((s::BUBBLE_RADIUS, 3), "100 m", false), ((s::BUBBLE, 0), "Off", true)]),
+            (Page::SnowExtras, &[((s::CHRISTMAS, 1), "1 on", false), ((s::DRY_SEA, 1), "2 on", false), ((s::SNOW_DRY, 4), "3 on", false)]),
+            (Page::SnowTracks, &[((s::TRACKS, 4), "Ultra", false), ((s::TRACKS, 0), "Off", true)]),
+            (Page::Extras, &[((s::BLOOD, 0), "None on", true), ((s::BLOOD, 2), "1 on", false), ((s::MISSIONS, 1), "1 on", false), ((s::FLOW, 0), "2 on", false)]),
+            (Page::Chances, &[((s::STORMS, 3), "1 set", false)]),
+        ] {
+            for &((i, to), value, off) in changes {
+                settings::choose(i, to);
+                assert_eq!(says(page), is(value, off), "{}", CHOICES[i].key);
+            }
+        }
+        // Without tracks nothing is said of what needs them.
+        assert_eq!([Page::SnowMarks, Page::Bubble].map(says), [is("\u{2013}", false), is("\u{2013}", false)]);
+        // Without native snow there is no kind of it to choose.
+        native::PRETEND.set(false);
+        assert_eq!(says(Page::SnowFall), is("", false));
+    }
+
+    /// "Off", "0%" and what is not ticked say that nothing is on, whatever the language.
+    #[test]
+    fn a_value_that_is_off_is_marked_so() {
+        let (_held, m) = updated();
+        world();
+        settings::choose(s::SNOW, 2);
+        settings::choose(s::FLOW, 0);
+        for (language, off) in [(0, "Off"), (lang::CODES.iter().position(|c| *c == "de").unwrap() as u8, "Aus")] {
+            settings::choose(s::LANGUAGE, language);
+            for (i, c) in CHOICES.iter().enumerate().filter(|(i, _)| ![s::LANGUAGE, s::FLOW, s::SNOW, s::SNOW_GROUND].contains(i)) {
+                let was = settings::value(i);
+                for v in 0..c.choices.len() {
+                    settings::choose(i, v as u8);
+                    let l = m.line(Row::Choice(i));
+                    assert!(l.asleep || l.off == (l.value == off || l.value == "0%"), "{}: {}", c.key, l.value);
+                }
+                settings::choose(i, was);
+            }
+            assert!([Row::Season(3), Row::Comes(1), Row::ComesIn(3, 1), Row::Mission(1), Row::SnowMission(1), Row::Reset].iter().all(|&r| !m.line(r).off));
+            settings::step_season(3, 1);
+            settings::toggle(settings::Ticks::Missions, 1);
+            assert!([Row::Season(3), Row::Mission(1)].iter().all(|&r| { let l = m.line(r); l.off && l.value == off }));
+            settings::season_to_default(3);
+            settings::toggle(settings::Ticks::Missions, 1);
+        }
     }
 
     /// The line at the bottom has "default" and the sections where the device in use has keys for them.
@@ -2041,7 +2501,7 @@ mod tests {
     fn only_keys_that_can_be_used_are_told() {
         let (_held, _) = updated();
         let uses = || Menu { page: Page::Rain, ..at_top() }.view().hints.into_iter().map(|h| h.0).collect::<Vec<_>>();
-        const ALL: [Use; 4] = [Use::Ok, Use::Default, Use::Back, Use::Sections];
+        const ALL: [Use; 3] = [Use::Default, Use::Back, Use::Sections];
         assert_eq!((device::last(), uses()), (Device::Keyboard, ALL.to_vec()));
         device::pad(&fake::api(), true);
         assert_eq!((device::last(), uses()), (Device::PlayStation, ALL.to_vec()));
@@ -2072,7 +2532,7 @@ mod tests {
         let mut without = Vec::new();
         for (i, c) in CHOICES.iter().enumerate() {
             let n = c.choices.len();
-            let all: Vec<_> = (0..n).map(|v| { settings::choose(i, v as u8); scale(i) }).collect();
+            let all: Vec<_> = (0..n).map(|v| { settings::choose(i, v as u8); scale(i).map(|s| (s.lit, s.many)) }).collect();
             if n > 2 && all.iter().any(Option::is_some) {
                 let least = usize::from(!["off", "0%"].contains(&c.choices[0]));
                 assert!(all.iter().enumerate().all(|(v, is)| *is == Some((v + least, n - 1 + least))), "{}: {all:?}", c.key);
@@ -2084,45 +2544,52 @@ mod tests {
         // Names, and lists that begin or end with something else than a number.
         assert_eq!(without, [
             s::MODE, s::CHANCE, s::HURRICANES, s::FOG, s::CLOUDS, s::PLACE, s::RAIN, s::STORMS, s::LANGUAGE, s::AFTER, s::CLOCK, s::SNOW,
-            s::YOUR_TRACKS_STAY, s::YOUR_TRACKS_SNOWING, s::SNOW_TYPE, s::BLOOD, s::BUBBLE_STAY, s::BUBBLE_STAY_SNOWING, s::FLOW, s::MENU_SLOW,
+            s::YOUR_TRACKS_STAY, s::YOUR_TRACKS_SNOWING, s::SNOW_TYPE, s::BLOOD, s::BUBBLE_STAY, s::BUBBLE_STAY_SNOWING, s::FLOW, s::MENU_SLOW, s::RUTS, s::CLOCK_SPEED,
+            s::SNOW_GRIP, s::SUMMER_TIRES, s::RARE,
         ]);
     }
 
-    /// Every weather the game can have, by its name, has a picture and a sign that go with it.
+    /// Every weather the game can have, by its name, has the sign that goes with it.
     #[test]
-    fn each_weather_has_its_picture_and_sign() {
-        const SIGNS: [(&str, &str, &[&str]); 6] = [
-            ("sunny", "badge-sunny", &["Extra sunny", "Sunny", "Clear", "Clearing", "Fair", "High pressure", "Windy", "Wind", "Frost", "Cold", "Leaves", "Heat wave", "Hot", "Halloween", "Neutral"]),
-            ("sunny", "badge-cloud", &["Scattered clouds", "Clouds", "Cloudy", "Light overcast", "Overcast", "Dark overcast", "Partly cloudy", "High pressure (cloudy)", "Cirrocumulus"]),
-            ("sunny", "badge-fog", &["Haze", "Smog", "Misty", "Mist", "Fog", "Foggy", "Dust", "Sandstorm"]),
-            ("storm", "badge-rain", &["Drizzle", "Shower", "Showers", "Rain", "Heavy rain", "Hail"]),
-            ("storm", "badge-storm", &["Thunder", "Storm", "Thunderstorm", "Thunder & lightning", "Tropical storm", "Hurricane"]),
-            ("snow", "badge-snow", &["Light snow", "Snow", "Heavy snow", "Blizzard", "Christmas snow"]),
+    fn each_weather_has_its_sign() {
+        const SIGNS: [(Sign, &[&str]); 6] = [
+            (Sign::Sun, &["Extra sunny", "Sunny", "Clear", "Clearing", "Fair", "High pressure", "Windy", "Wind", "Frost", "Cold", "Leaves", "Heat wave", "Hot", "Halloween", "Neutral"]),
+            (Sign::Cloud, &["Scattered clouds", "Clouds", "Cloudy", "Light overcast", "Overcast", "Dark overcast", "Partly cloudy", "High pressure (cloudy)", "Cirrocumulus"]),
+            (Sign::Fog, &["Haze", "Smog", "Misty", "Mist", "Fog", "Foggy", "Dust", "Sandstorm"]),
+            (Sign::Rain, &["Drizzle", "Shower", "Showers", "Rain", "Heavy rain", "Hail"]),
+            (Sign::Storm, &["Thunder", "Storm", "Thunderstorm", "Thunder & lightning", "Tropical storm", "Hurricane"]),
+            (Sign::Snow, &["Light snow", "Snow", "Heavy snow", "Blizzard", "Christmas snow"]),
         ];
         let (_held, _) = updated();
         let of = |weather: &str| sky(&format!("Weather: {weather}   Season: Spring 1   Time: 10:30"));
-        let named = |name: &str| SIGNS.iter().find(|s| s.2.contains(&name)).map(|s| (s.0, s.1));
+        let named = |name: &str| SIGNS.iter().find(|s| s.1.contains(&name)).map(|s| s.0);
         for name in crate::sky::tests::names() {
             assert_eq!((of(name), name), (named(name), name));
         }
         // What falls as snow has the weather's own name behind it.
         for snow in &CHOICES[s::SNOW_TYPE].choices[1..] {
-            assert_eq!(["Rain", "Fog", "Thunder & lightning"].map(|own| of(&format!("{snow} ({own})"))), [named("Snow"); 3], "{snow}");
+            assert_eq!(["Rain", "Fog", "Thunder & lightning"].map(|own| of(&format!("{snow} ({own})"))), [Some(Sign::Snow); 3], "{snow}");
         }
         // Of two the one that is more than half there; the one held says nothing more.
-        assert_eq!([1, 49, 50, 99].map(|part| of(&format!("Sunny -> Rain {part}%"))), ["Sunny", "Sunny", "Rain", "Rain"].map(named));
-        assert_eq!((of("heavy snow (Rain) -> Thunder 7% (held: Fog)"), of("Fog (held: Rain)")), (named("Snow"), named("Fog")));
+        assert_eq!([1, 49, 50, 99].map(|part| of(&format!("Sunny -> Rain {part}%"))), [Sign::Sun, Sign::Sun, Sign::Rain, Sign::Rain].map(Some));
+        assert_eq!((of("heavy snow (Rain) -> Thunder 7% (held: Fog)"), of("Fog (held: Rain)")), (Some(Sign::Snow), Some(Sign::Fog)));
         // Snow lies: with it any dry sky is a snowy one.
         native::TOLD.set((true, false, 0));
-        assert_eq!(["Sunny", "Fog", "Cloudy", "Rain"].map(of), [named("Snow"), named("Snow"), Some(("snow", "badge-cloud")), named("Rain")]);
+        assert_eq!(["Sunny", "Fog", "Cloudy", "Rain"].map(of), [Sign::Snow, Sign::Snow, Sign::Cloud, Sign::Rain].map(Some));
         // Not known: what was shown last stays.
         assert_eq!([sky(""), sky("Weather: waiting for the world (load a save)")], [None; 2]);
         let mut m = at_top();
         settings::set_world_line("Weather: Drizzle   Season: Spring 1".into());
-        assert_eq!((m.view().scene, m.view().badge), (Some("storm"), Some("badge-rain")));
+        assert_eq!((m.view().sign, m.view().neon), (Some(Sign::Rain), true));
+        // A rare weather goes by its own name, not by that of the game's which it is made of.
+        assert_eq!(now()[0][0], "Drizzle");
+        wonders::toggle(1);
+        assert_eq!(now()[0][0], wonders::ALL[1].name);
+        wonders::toggle(1);
+        assert_eq!(now()[0][0], "Drizzle");
         settings::set_world_line(String::new());
         settings::choose(s::PICTURE, 0);
-        assert_eq!((m.view().scene, m.view().badge), (None, Some("badge-rain")), "the sign is there without the picture, too");
+        assert_eq!((m.view().sign, m.view().neon), (Some(Sign::Rain), false));
     }
 
     /// What only serves another option is there once that is on, below it.
@@ -2133,10 +2600,12 @@ mod tests {
         settings::choose(s::SNOW, 2);
         let rows = |page| Menu::rows_of(page);
         for (page, switch, off, on) in [
-            (Page::SnowTracks, s::TRACKS, 1, 7),
+            (Page::SnowTracks, s::TRACKS, 1, 9),
             (Page::Bubble, s::BUBBLE, 1, 5),
-            (Page::SnowCars, s::SNOW_CARS, 1, 2),
-            (Page::SnowMarks, s::HELI, 4, 5),
+            (Page::SnowCars, s::SNOW_CARS, 5, 6),
+            (Page::SnowCars, s::SNOW_GRIP, 4, 6),
+            (Page::SnowMarks, s::HELI, 5, 6),
+            (Page::SnowMarks, s::FOOTPRINTS, 5, 6),
             (Page::SnowExtras, s::SNOW_DRY, 4, 5),
             (Page::SnowExtras, s::SNOW_MISSIONS, 4, 5),
             (Page::SnowFall, s::SNOW_RAIN, 5, 6),
@@ -2168,7 +2637,7 @@ mod tests {
         set(0, 0, 1, 2);
         let mut m = Menu { page: Page::Snow, ..at_top() };
         let behind: Vec<Row> = of(Page::Snow).into_iter().filter(|r| ![Row::Choice(s::SNOW), Row::Open(Page::SnowExtras)].contains(r)).collect();
-        assert_eq!((asleep(&m), behind.len()), (behind.clone(), 7));
+        assert_eq!((asleep(&m), behind.len()), (behind.clone(), 9));
         let before = settings::tests::ini();
         for row in behind {
             m.sel = at(Page::Snow, row);
@@ -2187,17 +2656,263 @@ mod tests {
         set(2, 0, 1, 2);
         assert_eq!(asleep(&m), []);
         set(2, 0, 0, 2);
-        let ground = [Row::Choice(s::SNOW_STRENGTH), Row::Open(Page::SnowTracks), Row::Open(Page::SnowMarks), Row::Open(Page::SnowCars), Row::Open(Page::Bubble)];
+        let ground = [s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS].map(Row::Choice).into_iter().chain([Page::SnowCars, Page::SnowTracks, Page::SnowMarks, Page::Bubble].map(Row::Open)).collect::<Vec<_>>();
         assert_eq!(asleep(&m), ground);
         assert!(ground.iter().all(|&r| m.label(r).2 == NO_GROUND));
         set(2, 0, 1, 0);
-        assert_eq!(asleep(&m), ground[2..]);
-        assert!(ground[2..].iter().all(|&r| m.label(r).2 == NO_TRACKS));
+        assert_eq!(asleep(&m), [ground[2], ground[5], ground[6]]);
+        assert!(asleep(&m).iter().all(|&r| m.label(r).2 == NO_TRACKS));
+        m.go(Page::SnowCars);
+        assert_eq!(asleep(&m), [Row::Choice(s::SUMMER_TIRES), Row::Choice(s::POWDER)], "tyres slip and throw up snow without them, too, and what falls gathers on cars");
         m.go(Page::SnowExtras);
         assert_eq!(asleep(&m), [Row::Choice(s::DRY_SEA)]);
     }
 
-    /// With the keys, then with the pad: down every page and round its end, into each page
+    /// Goes over all combinations of these choices (which one, and the values it is to have); `look` gets the values chosen.
+    fn combinations(of: &[(usize, &[u8])], look: &mut dyn FnMut(&dyn Fn(usize) -> u8)) {
+        for n in 0..of.iter().map(|c| c.1.len()).product::<usize>() {
+            of.iter().fold(n, |n, (i, values)| {
+                settings::choose(*i, values[n % values.len()]);
+                n / values.len()
+            });
+            look(&settings::value);
+        }
+    }
+
+    /// Over all that can be chosen of when snow lies and falls and of what is on of it, a row is locked exactly while it lacks
+    /// something of what is told here, and says the first it lacks. A new option has to be put in here. Whether any snow falls
+    /// is asked of what the weather goes by.
+    #[test]
+    fn a_row_of_the_snow_is_locked_exactly_while_it_lacks_something() {
+        #[derive(Clone, Copy)]
+        enum Needs { Season, Snow, Ground, Tracks, TracksOrFall, Fall, Cars }
+        use Needs::{Cars, Fall, Ground, Season, Snow, Tracks, TracksOrFall};
+        const NEEDS: [(&[usize], &[Page], &[Needs]); 10] = [
+            (&[s::SNOW, s::CHRISTMAS], &[Page::SnowExtras], &[]),
+            (&[s::SNOW_DRY, s::SNOW_RAIN], &[], &[Season]),
+            (&[s::SNOW_GROUND, s::SNOW_MISSIONS], &[Page::SnowFall, Page::SnowDry, Page::SnowRain], &[Snow]),
+            (&[s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR], &[Page::SnowMissions], &[Snow, Fall]),
+            (&[s::SNOW_CITY, s::SNOW_STRENGTH, s::SNOW_GRIP, s::TIRE_FEEL, s::SNOW_FROM_WHEELS, s::TRACKS, s::TRACKS_STAY, s::TRACKS_CARS, s::YOUR_TRACKS_STAY, s::NEVER_BARE, s::RUTS, s::WET_ASPHALT],
+                &[Page::SnowCars, Page::SnowTracks], &[Snow, Ground]),
+            (&[s::TRACKS_SNOWING, s::YOUR_TRACKS_SNOWING], &[], &[Snow, Ground, Fall]),
+            (&[s::SNOW_CARS], &[], &[Snow, Ground, TracksOrFall]),
+            (&[s::POWDER, s::DRY_SEA, s::DRY_ROOFS, s::SUMMER_TIRES, s::FOOTPRINTS, s::MARKS, s::HELI, s::HELI_HIGH, s::BARE_STAYS, s::BUBBLE, s::BUBBLE_RADIUS, s::BUBBLE_STAY], &[Page::SnowMarks, Page::Bubble], &[Snow, Ground, Tracks]),
+            (&[s::BUBBLE_RADIUS_SNOWING, s::BUBBLE_STAY_SNOWING], &[], &[Snow, Ground, Tracks, Fall]),
+            (&[s::HAND_PRINTS], &[], &[Snow, Ground, Tracks, Cars]),
+        ];
+        let of = |row: Row| match row {
+            Row::SnowKind(_) => &[Snow][..],
+            Row::SnowMission(_) => &[Snow, Fall],
+            _ => NEEDS.iter().find(|n| n.0.iter().any(|&i| row == Row::Choice(i)) || n.1.iter().any(|&p| row == Row::Open(p))).unwrap_or_else(|| panic!("{row:?} is not in the list")).2,
+        };
+        let (_held, _) = updated();
+        world();
+        let m = at_top();
+        let mut locked = HashSet::new();
+        for winter in [true, false] {
+            settings::let_season_come(0, winter);
+            combinations(&[(s::SNOW, &[0, 1, 2]), (s::CHRISTMAS, &[0, 1]), (s::SNOW_GROUND, &[0, 1]), (s::TRACKS, &[0, 2]), (s::SNOW_DRY, &[0, 1, 8]), (s::SNOW_RAIN, &[0, 8]), (s::SNOW_MISSIONS, &[0, 1]), (s::SNOW_CARS, &[0, 1])], &mut |v| {
+                let (season, christmas) = (v(s::SNOW) == 2 || v(s::SNOW) == 1 && winter, v(s::CHRISTMAS) == 1);
+                let all = |christmas: bool| {
+                    use crate::snow::{Sky, snows};
+                    [Sky::Dry, Sky::Wet].into_iter().flat_map(|sky| (0..100).map(move |roll| snows(sky, &settings::snow(), roll, season, christmas))).collect::<Vec<_>>()
+                };
+                let falls = all(christmas).contains(&true);
+                let lacks = |need: Needs| {
+                    let (there, why) = match need {
+                        Season => (season, if v(s::SNOW) == 0 { NO_SNOW } else { NO_WINTER }),
+                        Snow => (season || christmas, if v(s::SNOW) == 0 { NO_SNOW } else { NO_WINTER }),
+                        Ground => (v(s::SNOW_GROUND) == 1, NO_GROUND),
+                        Tracks => (v(s::TRACKS) != 0, NO_TRACKS),
+                        TracksOrFall => (v(s::TRACKS) != 0 || falls, NO_TRACKS),
+                        Fall => (falls, NO_FALL[1]),
+                        Cars => (v(s::SNOW_CARS) == 1, NO_CARS),
+                    };
+                    (!there).then_some(why)
+                };
+                for row in pages(Page::Snow).into_iter().flat_map(Menu::rows_of) {
+                    let why = of(row).iter().find_map(|need| lacks(*need)).or(match row {
+                        // It changes nothing where all weathers of all seasons bring snow as well without it.
+                        Row::Choice(s::CHRISTMAS) if v(s::SNOW) == 2 && all(false) == all(true) => Some(ALWAYS_SNOWS),
+                        Row::Choice(s::SNOW_MISSIONS) if v(s::SNOW_GROUND) == 0 && !falls => Some(NONE_AT_ALL),
+                        _ => None,
+                    });
+                    assert_eq!(idle(row), why, "{row:?} {winter} {:?}", settings::snow());
+                    let l = m.line(row);
+                    assert!(l.asleep == why.is_some() && (!l.asleep || (l.value.as_str(), l.off) == ("\u{2013}", false) && m.label(row).2 == why.unwrap() && does(row).is_empty()), "{row:?}");
+                    locked.extend(why);
+                }
+            });
+        }
+        assert_eq!(locked.len(), 8, "{locked:?}");
+        // What is wet is what is bare.
+        settings::reset();
+        settings::choose(s::SNOW, 2);
+        combinations(&[(s::RUTS, &[0, 1, 2]), (s::NEVER_BARE, &[0, 1]), (s::MARKS, &[0, 1]), (s::HELI, &[0, 1])], &mut |v| {
+            let bares = v(s::RUTS) == 2 || v(s::NEVER_BARE) == 0 || v(s::MARKS) == 1 || v(s::HELI) == 1;
+            assert_eq!(idle(Row::Choice(s::WET_ASPHALT)), (!bares).then_some(NOTHING_BARE));
+        });
+        // Without native snow nothing lies, and the chance of a rain has another name.
+        settings::reset();
+        native::PRETEND.set(false);
+        settings::choose(s::SNOW, 2);
+        settings::choose(s::SNOW_MISSIONS, 1);
+        for (rain, why) in [(8, None), (0, Some(NO_FALL[0]))] {
+            settings::choose(s::SNOW_RAIN, rain);
+            assert_eq!([Row::Choice(s::SNOW_MISSIONS), Row::Open(Page::SnowMissions)].map(idle), [why; 2]);
+        }
+        assert!(WHY.iter().any(|w| NO_FALL[0] == *w) && CHOICES[s::SNOW_RAIN].label == "Snow instead of rain" && NO_FALL[0].contains(CHOICES[s::SNOW_RAIN].label));
+        native::PRETEND.set(true);
+        assert!(NO_FALL[1].contains(&m.label(Row::Choice(s::SNOW_RAIN)).0) && NO_FALL.iter().all(|w| w.contains(CHOICES[s::SNOW_DRY].label)));
+    }
+
+    /// The same of the sections of the weather, the time and the menu itself, with all seasons on: nothing else is ever locked.
+    #[test]
+    fn a_row_of_the_weather_is_locked_exactly_while_another_one_decides() {
+        let (_held, _) = updated();
+        settings::set_missions(vec![(1, "Airport Finale 1".into())]);
+        let mut locked = HashSet::new();
+        combinations(&[
+            (s::FLOW, &[0, 1, 2]), (s::FLOW_OVERRIDE, &[0, 1]), (s::RAIN, &[0, 1, 5]), (s::RAIN_WHERE, &[0, 1]), (s::STORMS, &[0, 1, 5]), (s::HURRICANES, &[0, 1, 3]), (s::MISSIONS, &[0, 1]),
+            (s::WET_BY_WEATHER, &[0, 1]), (s::DRY_BY_WEATHER, &[0, 1]), (s::MODE, &[0, 1, 2]),
+        ], &mut |v| {
+            let is_0 = |i: usize| CHOICES[i].choices[usize::from(v(i))] == "0%";
+            let rains = !is_0(s::RAIN) || v(s::RAIN_WHERE) == 1 || !is_0(s::STORMS) || v(s::FLOW) == 0 && v(s::HURRICANES) != 0;
+            for row in [Page::WeatherFirst, Page::TimeFirst, Page::Menu].into_iter().flat_map(pages).flat_map(Menu::rows_of) {
+                let why = match row {
+                    Row::Choice(s::MISSIONS) if v(s::FLOW) != 0 => Some(NO_MISSIONS),
+                    Row::Choice(s::RAIN_LENGTH) if !rains => Some(NO_RAIN),
+                    Row::Choice(s::ROADS_WET) if v(s::WET_BY_WEATHER) == 1 => Some(BY_WEATHER[0]),
+                    Row::Choice(s::ROADS_DRY) if v(s::DRY_BY_WEATHER) == 1 => Some(BY_WEATHER[1]),
+                    Row::Rare(which) if wonders::ALL[which].snow.is_some() => Some(NO_SNOW),
+                    _ => None,
+                };
+                assert_eq!(idle(row), why, "{row:?}");
+                locked.extend(why);
+            }
+        });
+        assert_eq!(locked.len(), 5);
+        // Each names the switch that decides instead.
+        assert!([s::WET_BY_WEATHER, s::DRY_BY_WEATHER].iter().zip(BY_WEATHER).all(|(i, why)| why.contains(CHOICES[*i].label)));
+    }
+
+    /// The same of the seasons, where it goes by which of them come: with the choices of each season (by rank, which of
+    /// [`settings::SEASON_CHANCES`]), the rainy season chance and the season now, these are locked, for these reasons.
+    #[test]
+    fn a_row_of_the_seasons_is_locked_exactly_while_the_seasons_decide() {
+        const RAIN: u32 = 0x54A6_9840;
+        const LENGTHS: [Row; 3] = [Row::Choice(s::DAYS), Row::Choice(s::AFTER), Row::Shuffle];
+        const CHANCE: Row = Row::Choice(s::CHANCE);
+        const FOR_DRY: [Row; 2] = [Row::Choice(s::RAIN_WHERE), Row::Choice(s::DRY_RAIN)];
+        let (_held, _) = updated();
+        settings::set_kinds(vec![(RAIN, Some("Rain")), (settings::HURRICANE_KIND, Some("Hurricane"))]);
+        settings::set_seasons_own(std::array::from_fn(|_| vec![RAIN]));
+        let rows: Vec<Row> = LENGTHS.into_iter().chain([CHANCE, Row::Open(Page::Seasons), Row::Season(0)]).chain(FOR_DRY)
+            .chain((0..4).flat_map(|season| [Row::Comes(season), Row::ComesIn(season, RAIN)])).collect();
+        let all = |some: &[Row], why: &str| some.iter().map(|r| format!("{r:?}: {why}")).collect::<Vec<_>>();
+        let never = |some: &[usize], [comes, comes_in]: [Option<&str>; 2]| {
+            let of = |n: usize| [comes.map(|why| all(&[Row::Comes(n)], why)), comes_in.map(|why| all(&[Row::ComesIn(n, RAIN)], why))];
+            some.iter().flat_map(|&n| of(n)).flatten().flatten().collect::<Vec<_>>()
+        };
+        const OFF: [Option<&str>; 2] = [None, Some(SEASON_OFF)];
+        const NOT: [Option<&str>; 2] = [Some(NEVER); 2];
+        for (mode, seasons, chance, now, locked) in [
+            (1, [0; 8], 0, None, vec![]),
+            (2, [0; 8], 5, Some(3), vec![]),
+            // The story's: whatever else is chosen.
+            (0, [1, 1, 1, 0, 1, 1, 1, 1], 1, None, [all(&LENGTHS, STORY), all(&[CHANCE, Row::Open(Page::Seasons), Row::Season(0)], STORY), all(&[0, 1, 2, 3].map(Row::Comes), STORY)].concat()),
+            // Only Winter 1 is on, or comes always.
+            (1, [0, 1, 1, 1, 1, 1, 1, 1], 0, None, [all(&LENGTHS, ONE_SEASON), all(&[CHANCE], ONE_SEASON), never(&[1, 2, 3], OFF)].concat()),
+            (2, [6, 0, 0, 0, 0, 0, 0, 0], 0, Some(0), [all(&LENGTHS, ONE_SEASON), all(&[CHANCE], ONE_SEASON), never(&[1, 2, 3], NOT)].concat()),
+            // It is still another one: how long that lasts, and a new one at once, count.
+            (1, [6, 0, 0, 0, 0, 0, 0, 0], 0, Some(5), [all(&[CHANCE], NO_DRAW), never(&[1, 3], NOT)].concat()),
+            // Nothing is left of 100% for the others.
+            (1, [4, 0, 0, 0, 0, 4, 0, 0], 0, None, [all(&[CHANCE], NO_DRAW), never(&[1, 3], NOT)].concat()),
+            // Neither of the rainy ones is left to the chance, but at 0% it leaves out others, too.
+            (1, [0, 0, 0, 0, 0, 1, 1, 0], 4, None, all(&[CHANCE], NO_DRAW)),
+            (2, [0, 0, 0, 0, 0, 3, 1, 0], 0, None, all(&[CHANCE], NO_DRAW)),
+            (1, [0, 0, 0, 0, 0, 1, 1, 0], 1, None, never(&[2, 3], NOT)),
+            // Only the rainy ones come.
+            (1, [1, 1, 1, 1, 1, 0, 0, 1], 0, None, [all(&[CHANCE], NO_DRAW), all(&FOR_DRY, ONLY_RAINY), never(&[0, 1], OFF)].concat()),
+            (1, [0; 8], 11, None, [all(&FOR_DRY, ONLY_RAINY), never(&[0, 1], NOT)].concat()),
+            // And none of them.
+            (1, [0; 8], 1, None, never(&[2, 3], NOT)),
+            (1, [0; 8], 1, Some(6), never(&[2], NOT)),
+            // Winter is off.
+            (1, [1, 1, 0, 0, 0, 0, 0, 0], 0, None, never(&[0], OFF)),
+        ] {
+            settings::reset();
+            settings::choose(s::MODE, mode);
+            settings::choose(s::CHANCE, chance);
+            for (rank, to) in seasons.into_iter().enumerate() {
+                (0..to).for_each(|_| _ = settings::step_season(rank as u8, 1));
+                assert_eq!(settings::season(rank as u8), to);
+            }
+            settings::set_world_line(now.map_or(String::new(), |rank: usize| format!("Weather: Sunny   Season: {}", SEASONS[rank])));
+            let is: HashSet<String> = rows.iter().filter_map(|&r| Some(all(&[r], idle(r)?))).flatten().collect();
+            assert_eq!(is, locked.into_iter().collect(), "{mode} {seasons:?} {chance} {now:?}");
+        }
+        // Hurricanes come by their own option, and what the game has not in a season by another one.
+        settings::reset();
+        settings::set_world_line(String::new());
+        settings::set_kinds(vec![(RAIN, Some("Rain")), (7, Some("Thunderstorm")), (settings::HURRICANE_KIND, Some("Hurricane"))]);
+        settings::set_seasons_own([vec![RAIN], vec![RAIN], vec![RAIN, 7], vec![RAIN, 7]]);
+        combinations(&[(s::HURRICANES, &[0, 1, 3]), (s::WEATHERS_FROM, &[0, 1]), (s::MODE, &[0, 1])], &mut |v| {
+            for season in 0..4 {
+                let every = v(s::WEATHERS_FROM) == 1;
+                let storm = (!every && season < 2).then_some(NOT_THEN);
+                let hurricane = if v(s::HURRICANES) == 0 { Some(NO_HURRICANES) } else { (v(s::HURRICANES) == 1 && !every && season < 2).then_some(NOT_THEN) };
+                assert_eq!([RAIN, 7, settings::HURRICANE_KIND].map(|kind| idle(Row::ComesIn(season, kind))), [None, storm, hurricane]);
+            }
+        });
+    }
+
+    /// Whatever is pressed on a locked row changes nothing, opens nothing and is answered with why. On any other one with
+    /// choices a step changes it.
+    #[test]
+    fn a_locked_row_stays_as_it_is() {
+        let (_held, _) = updated();
+        world();
+        settings::set_type_names(Vec::new());
+        const STATES: [&[(usize, u8)]; 9] = [
+            &[],
+            &[(s::SNOW, 2)],
+            &[(s::SNOW, 2), (s::SNOW_GROUND, 0)],
+            &[(s::SNOW, 2), (s::TRACKS, 0)],
+            &[(s::SNOW, 2), (s::SNOW_RAIN, 0), (s::SNOW_MISSIONS, 1)],
+            &[(s::SNOW, 2), (s::SNOW_DRY, 8), (s::RUTS, 1), (s::MARKS, 0), (s::HELI, 0)],
+            &[(s::MODE, 0), (s::FLOW, 0), (s::HURRICANES, 0), (s::CHRISTMAS, 1)],
+            &[(s::FLOW_OVERRIDE, 1), (s::RAIN, 1), (s::STORMS, 1), (s::WET_BY_WEATHER, 0), (s::DRY_BY_WEATHER, 0)],
+            &[(s::FLOW, 0), (s::MISSIONS, 1), (s::RAIN, 5), (s::CHANCE, 11), (s::WEATHERS_FROM, 1)],
+        ];
+        let mut why = HashSet::new();
+        for state in STATES {
+            settings::reset();
+            state.iter().for_each(|&(i, v)| settings::choose(i, v));
+            for page in pages(Page::Main) {
+                for (sel, row) in Menu::rows_of(page).into_iter().enumerate() {
+                    let mut m = Menu { page, sel, ..at_top() };
+                    let before = settings::tests::ini();
+                    if let Some(says) = idle(row) {
+                        for what in [Do::Ok, Do::Left, Do::Right, Do::Default] {
+                            m.act(what);
+                            assert_eq!((m.page, m.sel, m.said, m.dirty), (page, sel, says, false), "{row:?} {what:?}");
+                        }
+                        assert_eq!(settings::tests::ini(), before, "{row:?}");
+                        why.insert(says);
+                    } else if let Row::Choice(i) = row {
+                        m.act(Do::Right);
+                        assert!(settings::tests::ini() != before && m.dirty && m.said.is_empty(), "{}", CHOICES[i].key);
+                        m.act(Do::Left);
+                        assert_eq!(settings::tests::ini(), before, "{}", CHOICES[i].key);
+                    }
+                }
+            }
+        }
+        assert_eq!(why.len(), 14, "{why:?}");
+    }
+
+    /// With the keys, then with the pad: past the sections, down every page and round its end, into each page
     /// from its row and back onto that row.
     #[test]
     fn every_page_opens_from_its_row_and_goes_back_to_it() {
@@ -2216,14 +2931,14 @@ mod tests {
                     go(Do::Back);
                     assert_eq!(now(), (page, i), "from {to:?}");
                 }
-                go(Do::Down);
+                go(if page == Page::Main { Do::Right } else { Do::Down });
             }
             assert_eq!(now(), (page, 0), "round the end");
             n
         }
-        let keys = |what| press(&[match what { Do::Ok => VK_RETURN, Do::Back => VK_BACK, _ => VK_DOWN }]);
+        let keys = |what| press(&[match what { Do::Ok => VK_RETURN, Do::Back => VK_BACK, Do::Right => VK_RIGHT, _ => VK_DOWN }]);
         let pad = |what| {
-            let bit = match what { Do::Ok => pad::A, Do::Back => pad::B, _ => pad::DOWN };
+            let bit = match what { Do::Ok => pad::A, Do::Back => pad::B, Do::Right => pad::RIGHT, _ => pad::DOWN };
             let mut m = MENU.lock().unwrap();
             m.pad(bit, bit, Instant::now());
             m.pad(0, 0, Instant::now());
@@ -2289,13 +3004,21 @@ mod tests {
         m.sel = 0;
         m.act(Do::Ok);
         assert_eq!(settings::preview_type(), None, "off with its first row, too");
-        // Before the world is loaded there is nothing to open.
+        // One of our own is picked there as well.
+        let says = |m: &Menu| [Page::Preview, Page::Rare].map(|page| m.label(Row::Open(page)).1);
+        assert_eq!(says(&m), ["", ""]);
+        wonders::toggle(1);
+        assert_eq!(says(&m), ["on", "now"]);
+        m.sel = 0;
+        m.act(Do::Ok);
+        assert_eq!((wonders::on(), says(&m)), (None, ["", ""].map(str::to_owned)));
+        // Before the world is loaded only the weathers of our own are there.
         settings::set_type_names(Vec::new());
         settings::set_kinds(Vec::new());
-        assert_eq!(Menu::rows_of(Page::Preview), [Row::PreviewOff]);
+        assert_eq!(Menu::rows_of(Page::Preview), [Row::PreviewOff, Row::Open(Page::Rare)]);
     }
 
-    const SAID: [&str; 13] = [
+    const SAID: [&str; 11] = [
         "Done. You can change everything here.",
         "Back to the default.",
         "One season has to stay on.",
@@ -2303,12 +3026,15 @@ mod tests {
         "Wait a moment before the next shuffle.",
         "Everything is as on the first start.",
         "Press again to reset all settings of this mod.",
-        "The list comes once the world is loaded.",
         "One weather has to stay on.",
-        "The game has none in this season. For it, set Weathers from to every season.",
-        "Hurricanes are off. Turn them on in Weather, Weather chances.",
         UNCHANGED,
-        SAVED,
+        SAVED[0],
+        SAVED[1],
+    ];
+    /// Why a row is locked: all that [`idle`] can say.
+    const WHY: [&str; 26] = [
+        STORY, ONE_SEASON, NO_DRAW, ONLY_RAINY, SEASON_OFF, NEVER, NO_HURRICANES, NOT_THEN, NO_MISSIONS, NO_RAIN, BY_WEATHER[0], BY_WEATHER[1], NO_SNOW, NO_WINTER, NO_GROUND, NO_TRACKS, NO_CARS,
+        NO_FALL[0], NO_FALL[1], NONE_AT_ALL, ALWAYS_SNOWS, NOTHING_BARE, NOT_LOADED, NOT_SO_YET, NO_PICTURE, NO_SNOW_NOW,
     ];
 
     /// Goes over every page with every season mode, weather flow and state of the snow, waiting for a key and not: `look`
@@ -2338,22 +3064,26 @@ mod tests {
             if state == 8 {
                 settings::step(s::TRACKS, 3);
             }
-            // The rows that wait for others.
+            // The rows that wait for others, and those that others lock.
             if state % 3 == 0 {
                 [s::SNOW_DRY, s::SNOW_MISSIONS].iter().for_each(|&i| settings::choose(i, 1));
+            }
+            if state % 4 == 2 {
+                [s::WET_BY_WEATHER, s::DRY_BY_WEATHER].iter().for_each(|&i| settings::choose(i, 0));
+                (inputs::set_key(For::Slow, "Page Down"), inputs::set_pad(For::Slow, "Touchpad")).0;
             }
             for page in pages(Page::Main) {
                 let mut m = Menu { page, ..at_top() };
                 let rows = m.rows();
                 for (sel, row) in rows.iter().enumerate() {
-                    let last = sel + 1 == rows.len() || (sel + 1) % panel::fits(rows.len(), false, false) == 0;
+                    let last = sel + 1 == rows.len() || (sel + 1) % panel::fits(stand(page), None, rows.len()) == 0;
                     if matches!(row, Row::Type(_)) && !last {
                         continue;
                     }
                     m.sel = sel;
                     look(&mut m);
-                    if [Row::Key, Row::Pad].contains(row) {
-                        m.asks = Some(Asks { pad: *row == Row::Pad, until: Instant::now(), ready: false, held: Vec::new() });
+                    if let Row::Key(of) | Row::Pad(of) = *row {
+                        m.asks = Some(Asks { of, pad: *row == Row::Pad(of), until: Instant::now(), ready: false, held: Vec::new() });
                         look(&mut m);
                         m.asks = None;
                     }
@@ -2368,6 +3098,8 @@ mod tests {
 
     /// Chooses of every choice the value with the widest text; of one that rows wait for, the widest with which they are there.
     fn longest() {
+        crate::clock::tests::pretend(Some(23 * 3600));
+        crate::clock::pick(-4);
         const WAITED_FOR: [usize; 14] = [
             s::MODE, s::FLOW, s::FLOW_OVERRIDE, s::RAIN, s::SNOW, s::SNOW_GROUND, s::SNOW_DRY, s::SNOW_RAIN, s::SNOW_MISSIONS, s::TRACKS, s::HELI,
             s::MARKS, s::SNOW_CARS, s::BUBBLE,
@@ -2415,8 +3147,8 @@ mod tests {
         settings::set_next_season(Some(5));
         settings::set_world_line("Weather: heavy snow (Rain) -> Fog 45% (held: Mist)   Season: Autumn 2\nHurricane!".into());
         let _ = at_top().view();
-        SAID.iter().chain(&inputs::REFUSED).chain(&crate::update::HELLOS).for_each(|t| _ = tr(t));
-        CHOICES.iter().flat_map(|c| c.choices).for_each(|t| _ = tr(t));
+        SAID.iter().chain(&WHY).chain(&inputs::REFUSED).chain(&crate::update::HELLOS).for_each(|t| _ = tr(t));
+        CHOICES.iter().flat_map(|c| c.choices.iter().chain([&c.help])).for_each(|t| _ = tr(t));
         ["{} is out, yours is {}", "Menu: {} or {}", "NOT running"].iter().for_each(|t| _ = tr(t));
         [None, Some("Launcher.exe"), Some("Other.asi")].iter().for_each(|by| _ = why_not(Problem::Taken, *by));
         [Problem::OtherBuild, Problem::Failed].iter().for_each(|p| _ = why_not(*p, None));
@@ -2428,40 +3160,48 @@ mod tests {
         assert!(missing.is_empty(), "{missing:#?}");
     }
 
-    /// Every page, in every state, with the longest values and with stars, in every window, with pictures and without them: no
-    /// text leaves the panel, runs into another one or is too small to be read, and nothing is left out. All of that in
-    /// English; in the other languages a part of the states, and every page with the longest values.
+    /// Every page, in every state, with the longest values and with marks, in every window and in three sizes, with light and
+    /// without, with pictures and without them: no text leaves its place on the card, runs into another one or is too small to
+    /// be read, and nothing is left out. All of that in English; in the other languages a part of the states, and every page
+    /// with the longest values.
     #[test]
     fn every_text_has_its_room() {
         const WINDOWS: [(f32, f32); 4] = [(1280.0, 720.0), (1920.0, 1080.0), (3440.0, 1440.0), (1280.0, 960.0)];
         const DEVICES: [Device; 4] = [Device::Keyboard, Device::PlayStation, Device::Xbox, Device::Nintendo];
+        /// As choices of the menu's size: 100%, 130% and 70%.
+        const SIZES: [u8; 3] = [3, 6, 0];
         let (_held, _) = updated();
         world();
         AT_ONCE.set(true);
         let hooks = [fake::api(), fake::without_pictures()];
         let mut wrong = Vec::new();
-        // Draws a view as it is in each language, and in each window if `whole`. `turn` is another one each time: by it one in
-        // three goes on to the other languages, there in one of the windows and one in four without pictures, too.
+        // Draws a view as it is in each language, and in each window and size if `whole`. `turn` is another one each time: by it
+        // one in three goes on to the other languages, there in one of the windows and sizes and one in four without pictures, too.
         let mut look = |turn: usize, whole: bool, view: &mut dyn FnMut() -> (Page, View)| {
             for (code, name) in lang::CODES.iter().enumerate().skip(1) {
-                let english = *name == "en";
-                if !english && !whole && (turn + code) % 3 != 0 {
+                let (all, from) = (*name == "en" || whole, turn + code);
+                if !all && from % 3 != 0 {
                     continue;
                 }
                 settings::choose(s::LANGUAGE, code as u8);
-                let (page, v) = view();
-                let from = turn + code;
-                for n in from..from + if english || whole { WINDOWS.len() } else { 1 } {
-                    let (window, device) = (WINDOWS[n % 4], DEVICES[n / 4 % 4]);
-                    WINDOW.set(Some(window));
-                    for (i, api) in hooks.iter().enumerate().take(if english || (n + n / 4) % 4 == 0 { 2 } else { 1 }) {
-                        let faults = faults(api, stand(page), device, &v);
-                        wrong.extend(faults.into_iter().map(|f| format!("{name} {page:?} {:?} {window:?} {device:?} {i}: {f}", v.sel)));
+                for (i, size) in SIZES.into_iter().enumerate().filter(|(i, _)| all || from / 3 % 3 == *i) {
+                    settings::choose(s::SIZE, size);
+                    WINDOW.set(Some(WINDOWS[(from + i) % 4]));
+                    let (page, v) = view();
+                    for n in from + i..from + i + if all { WINDOWS.len() } else { 1 } {
+                        let (window, device) = (WINDOWS[n % 4], DEVICES[n / 4 % 4]);
+                        WINDOW.set(Some(window));
+                        let v = View { neon: n % 5 != 0, ..v.clone() };
+                        for (i, api) in hooks.iter().enumerate().take(if *name == "en" || (n + n / 4) % 4 == 0 { 2 } else { 1 }) {
+                            let faults = faults(api, stand(page), device, &v);
+                            wrong.extend(faults.into_iter().map(|f| format!("{name} {page:?} {:?} {size} {window:?} {device:?} {i}: {f}", v.sel)));
+                        }
                     }
                 }
                 lang::MISSING.lock().unwrap().clear();
             }
             settings::choose(s::LANGUAGE, 0);
+            settings::choose(s::SIZE, 3);
         };
         // What there is to say of a changed default is one line more.
         settings::tests::ALL.set(Some(Mark::Changed));
@@ -2491,7 +3231,7 @@ mod tests {
             look(turn, false, &mut || (page, Menu { page, ..at_top() }.view()));
         }
         // What is answered in the help's place, why the mod does not run, and the first page.
-        for (turn, said) in SAID.into_iter().chain(inputs::REFUSED).enumerate() {
+        for (turn, said) in SAID.into_iter().chain(WHY).chain(inputs::REFUSED).enumerate() {
             look(turn, false, &mut || (Page::Rain, Menu { page: Page::Rain, said, ..at_top() }.view()));
         }
         let by = ["AProgramWithAVeryLongNameIndeed.exe", "SomeOtherModForTheWeather.asi"].map(Some);
@@ -2516,6 +3256,27 @@ mod tests {
             look(turn, true, &mut || (Page::Main, at_top().view()));
         }
         assert!(wrong.is_empty(), "{} {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+    }
+
+    /// What turns slow motion off and on is said beside a weather, a season and a time as they usually are, in every language and on every device.
+    #[test]
+    fn slow_motion_is_told_beside_the_weather() {
+        let (_held, _) = updated();
+        WINDOW.set(Some((1920.0, 1080.0)));
+        AT_ONCE.set(true);
+        let api = fake::api();
+        for (code, name) in lang::CODES.iter().enumerate().skip(1) {
+            settings::choose(s::LANGUAGE, code as u8);
+            for (weather, season) in [("light snow", "Winter 1"), ("Partly cloudy", "Summer 2"), ("Overcast", "Autumn 2")] {
+                settings::set_world_line(format!("Weather: {weather}   Season: {season}   Time: 10:30"));
+                for device in [Device::Keyboard, Device::PlayStation, Device::Xbox, Device::Nintendo] {
+                    let m = &mut Menu { page: Page::Snow, ..at_top() };
+                    assert!(panel::tests::tells_slow(&api, stand(m.page), device, &m.view()), "{name} {weather} {device:?}");
+                }
+            }
+        }
+        settings::set_world_line(String::new());
+        settings::reset();
     }
 
     /// Vanilla seasons: what is only for the mod's own says so, stays as it is and opens nothing.
@@ -2594,34 +3355,34 @@ mod tests {
         let t0 = Instant::now();
         let pad = |held: u32, ms: u64| MENU.lock().unwrap().pad(0, held, t0 + Duration::from_millis(ms));
         const F8: u32 = 0x77;
-        open(Row::Key);
+        open(Row::Key(For::Menu));
         press(&[VK_RETURN]);
         assert_eq!(said(), ("", true, true));
-        assert_eq!(MENU.lock().unwrap().label(Row::Key).1, "press a key");
+        assert_eq!(MENU.lock().unwrap().label(Row::Key(For::Menu)).1, "press a key");
         // The menu's own are refused, and it goes on waiting.
         for key in [VK_DOWN, VK_RETURN, VK_BACK, VK_DELETE] {
             press(&[key]);
-            assert_eq!((said(), inputs::key().0), ((inputs::REFUSED[0], true, true), "F12".to_owned()));
+            assert_eq!((said(), inputs::key(For::Menu).0), ((inputs::REFUSED[0], true, true), "F12".to_owned()));
         }
-        assert_eq!(MENU.lock().unwrap().sel, at(Page::Menu, Row::Key));
+        assert_eq!(MENU.lock().unwrap().sel, at(Page::Menu, Row::Key(For::Menu)));
         press(&[F8]);
-        assert_eq!((said(), inputs::key()), ((SAVED, false, true), ("F8".to_owned(), F8)));
+        assert_eq!((said(), inputs::key(For::Menu)), ((SAVED[0], false, true), ("F8".to_owned(), F8)));
         press(&[0x7B]);
         assert!(said().2, "the old one is none any more");
         press(&[F8]);
         assert!(!said().2);
         // Esc, or a while without an answer: as it was.
-        open(Row::Key);
+        open(Row::Key(For::Menu));
         press(&[VK_RETURN, VK_ESCAPE, VK_RETURN]);
-        assert_eq!((said().1, inputs::key().0.as_str()), (true, "F8"));
+        assert_eq!((said().1, inputs::key(For::Menu).0.as_str()), (true, "F8"));
         pad(0, 1000);
         assert!(said().1);
         pad(0, 60_000);
         assert_eq!(said(), (UNCHANGED, false, true));
         // The pad: held from before does not count, one of the menu's alone neither.
-        open(Row::Pad);
+        open(Row::Pad(For::Menu));
         press(&[VK_RETURN]);
-        assert_eq!(MENU.lock().unwrap().label(Row::Pad).1, "press the buttons");
+        assert_eq!(MENU.lock().unwrap().label(Row::Pad(For::Menu)).1, "press the buttons");
         for (held, waits) in [(pad::A, true), (0, true), (pad::LEFT, true), (0, true)] {
             pad(held, 100);
             assert_eq!(said().1, waits);
@@ -2632,14 +3393,96 @@ mod tests {
         }
         assert!(said().1);
         pad(pad::Y, 300);
-        assert_eq!((said(), inputs::pad()), ((SAVED, false, true), ("L1 + Triangle".to_owned(), (pad::L1, pad::Y))));
+        assert_eq!((said(), inputs::pad(For::Menu)), ((SAVED[0], false, true), ("L1 + Triangle".to_owned(), (pad::L1, pad::Y))));
         // Without pressing one: the next of a few, and back to the first.
-        open(Row::Key);
-        inputs::set_key("F12");
+        open(Row::Key(For::Menu));
+        inputs::set_key(For::Menu, "F12");
         press(&[VK_RIGHT, 0x7B]);
-        assert!(said().2 && inputs::key().0 == "F3", "F12 is none any more");
+        assert!(said().2 && inputs::key(For::Menu).0 == "F3", "F12 is none any more");
         press(&[VK_DELETE, VK_DOWN, VK_DELETE]);
-        assert_eq!((inputs::key().1, inputs::pad().0.as_str()), (0x7B, "R1 + Right"));
+        assert_eq!((inputs::key(For::Menu).1, inputs::pad(For::Menu).0.as_str()), (0x7B, "R1 + Right"));
+    }
+
+    /// Left and right only pick a time. It is set by choosing it, and gone with the selection.
+    #[test]
+    fn the_clock_is_set_once_the_time_is_chosen() {
+        let (_held, _) = updated();
+        crate::clock::tests::pretend(Some(17 * 3600 + 47 * 60));
+        let mut m = Menu { page: Page::TimeFirst, sel: at(Page::TimeFirst, Row::Clock), ..at_top() };
+        let says = |m: &Menu| (m.label(Row::Clock).1, does(Row::Clock).into_iter().map(|d| d.1).collect::<String>());
+        assert_eq!(says(&m), ("17:47".to_owned(), String::new()));
+        m.act(Do::Ok);
+        (m.act(Do::Right), m.act(Do::Right)).0;
+        assert_eq!((says(&m), crate::clock::tests::asked()), (("17:47 \u{2192} 18:30".to_owned(), "Set the clock".to_owned()), None));
+        m.act(Do::Ok);
+        assert_eq!((says(&m), crate::clock::tests::asked()), (("18:30".to_owned(), String::new()), Some("18:30".to_owned())));
+        crate::clock::tests::pretend(None);
+        assert_eq!(says(&m).0, "-");
+    }
+
+    /// One press on any page, with the pad and with the keyboard. It comes back as slow as it was, and the closed menu has nothing to do with it.
+    #[test]
+    fn slow_motion_goes_off_and_on_from_every_page() {
+        let (_held, _) = updated();
+        let is = || (settings::value(s::MENU_SLOW), MENU.lock().unwrap().view().slow.map(|slow| (slow.on, slow.key, slow.button)));
+        let key = inputs::key(For::Slow).1;
+        for (n, page) in pages(Page::Main).into_iter().filter(|&page| !Menu::rows_of(page).is_empty()).enumerate() {
+            *MENU.lock().unwrap() = Menu { page, sel: 0, ..at_top() };
+            let how = (page, MENU.lock().unwrap().sel);
+            let press_it = |pad: bool| if pad { MENU.lock().unwrap().pad(pad::SLOW, pad::Y, Instant::now()) } else { press(&[key]) };
+            for (at, on) in [(0, false), (4, true)] {
+                press_it(n % 2 == 0);
+                assert_eq!(is(), (at, Some((on, "T".to_owned(), pad::Y))), "{page:?}");
+            }
+            let m = MENU.lock().unwrap();
+            assert!(m.dirty && m.open && (m.page, m.sel) == how, "{page:?}");
+        }
+        settings::choose(s::MENU_SLOW, 2);
+        press(&[key, key]);
+        assert_eq!(is().0, 2, "as slow as it was");
+        *MENU.lock().unwrap() = CLOSED;
+        press(&[key]);
+        assert_eq!(settings::value(s::MENU_SLOW), 2);
+        // Another key and button, or none of them.
+        assert!(inputs::set_key(For::Slow, "off") && inputs::set_pad(For::Slow, "L3"));
+        *MENU.lock().unwrap() = at_top();
+        assert_eq!(is().1, Some((true, String::new(), pad::L3)));
+        assert!(settings::tests::ini().contains("\r\nmenu_slow_motion_key = off\r\nmenu_slow_motion_pad = L3\r\n"));
+        settings::reset();
+    }
+
+    /// The menu is gone before the game's own one comes over it: as another window comes to the front, with the keys that open that one, and at the latest once
+    /// scripts run again.
+    #[test]
+    fn the_menu_makes_way_for_the_games_own() {
+        let (_held, _) = updated();
+        const FRAME: Duration = Duration::from_millis(16);
+        let mut m = at_top();
+        assert!(!m.is_left(false, FRAME), "it was never in front: another one shows the game");
+        assert!(!m.is_left(true, FRAME) && !m.is_left(true, FRAME * 30) && m.is_left(false, FRAME));
+        m.close();
+        assert!(!m.is_left(false, FRAME) && !m.front, "it is closed");
+        assert!(at_top().is_left(true, Duration::from_secs(5)));
+        let t0 = Instant::now();
+        for (pressed, open) in [(pad::OPTIONS, false), (pad::Y, true)] {
+            let mut m = at_top();
+            m.pad(pressed, pressed, t0);
+            assert_eq!(m.open, open, "{pressed}");
+        }
+        let mut m = CLOSED;
+        m.pad(pad::OPTIONS, pad::OPTIONS, t0);
+        assert!(!m.open, "it opens nothing");
+        // Where it is a part of what opens the menu it is only that.
+        assert!(inputs::set_pad(For::Menu, "Options + Cross"));
+        let mut m = at_top();
+        m.pad(pad::OPTIONS, pad::OPTIONS, t0);
+        assert!(m.open);
+        settings::reset();
+        *MENU.lock().unwrap() = at_top();
+        press(&[VK_ESCAPE]);
+        assert!(!MENU.lock().unwrap().open);
+        press(&[VK_ESCAPE]);
+        assert!(!MENU.lock().unwrap().open);
     }
 
     /// With the weather flow the chances are there only once they are to count instead of its own; what one of them
@@ -2663,6 +3506,12 @@ mod tests {
         m.act(Do::Right);
         assert_eq!((settings::value(s::FLOW_OVERRIDE), settings::value(s::RAIN), m.sel, m.rows().len()), (1, 5, 0, 8));
         assert_eq!(says(&m), "2 set");
+        // A % of rain for the rainy seasons only: in the dry ones the flow goes by the dry season rain, the title's schedule by
+        // its own.
+        settings::choose(s::RAIN_WHERE, 1);
+        assert!(has(s::RAIN_WHERE) && has(s::DRY_RAIN));
+        settings::choose(s::FLOW, 0);
+        assert!(has(s::RAIN_WHERE) && !has(s::DRY_RAIN));
     }
 
     /// Holds the down arrow from 0 ms to `up`, a frame every `frame` ms until `end`; `tell`:
@@ -2746,7 +3595,7 @@ mod tests {
     #[test]
     fn a_held_arrow_stops_with_another_key_and_at_the_end() {
         let (_held, _) = updated();
-        let (mut m, t0) = (at_top(), Instant::now());
+        let (mut m, t0) = (Menu { page: Page::Menu, ..at_top() }, Instant::now());
         let at = |ms| t0 + Duration::from_millis(ms);
         m.key_down(VK_UP, false, at(0));
         m.held_key(at(500), FIRST, |_| true);
@@ -2876,7 +3725,7 @@ mod tests {
             settings::choose(s::MODE, 0);
             settings::choose(s::HURRICANES, 0);
             settings::step_season(3, 1);
-            inputs::set_key("F8");
+            inputs::set_key(For::Menu, "F8");
         };
         change();
         let changed = settings::tests::ini();
@@ -2892,7 +3741,7 @@ mod tests {
         m.dirty = false;
         m.act(Do::Ok);
         m.act(Do::Ok);
-        assert_eq!((m.said, m.dirty, inputs::key().0.as_str()), ("Everything is as on the first start.", true, "F12"));
+        assert_eq!((m.said, m.dirty, inputs::key(For::Menu).0.as_str()), ("Everything is as on the first start.", true, "F12"));
         assert_eq!((settings::weather_seasons(), settings::seasons_allowed(), settings::season_days()), (Some(2), 0xFF, Some(2)));
         // The florida overhaul, its own weather in every season, rare hurricanes.
         let florida = settings::Types { florida: true, ..settings::Types::default() };
@@ -2939,8 +3788,8 @@ mod tests {
             assert_eq!(others(&m), was);
             m.act(Do::Back);
             assert_eq!((m.page, m.sel), (from, at(from, Row::Open(page))));
-            // (Among the extras, that the missions' weathers come counts as well.)
-            assert_eq!((none.as_str(), m.label(Row::Open(page)).1.as_str()), if page == Page::Extras { ("1 set", "2 set") } else { ("", "1 set") });
+            // (Among the extras it is said that the missions' weathers come.)
+            assert_eq!((none.as_str(), m.label(Row::Open(page)).1.as_str()), if page == Page::Extras { ("1 on", "1 on") } else { ("", "1 set") });
         }
         assert_eq!([Missions, SnowKinds, SnowMissions].map(settings::off_count), [1, 2, 1]);
         // The weather flow has none of the missions' weathers: neither the list nor a way to switch them on.
@@ -3049,7 +3898,7 @@ mod tests {
         assert_eq!((m.page, m.sel), (Page::SeasonSettings, at(Page::SeasonSettings, Row::Open(Page::Weathers))));
     }
 
-    /// Snow by its own name in the line above the title, with the weather's behind it.
+    /// Snow by its own name in the line below the title, with the weather's behind it.
     #[test]
     fn the_weather_now_is_named() {
         let (_held, _) = updated();
@@ -3064,32 +3913,35 @@ mod tests {
         }
     }
 
-    /// Above the title: the weather with what comes next. Below the sections: the season with the game's time, the PC's,
-    /// both or none.
+    /// Below the title: the weather with what comes next, and the season with the game's time, the PC's, both or none.
     #[test]
     fn the_weather_and_the_season_are_told() {
         let (_held, mut m) = updated();
-        let mut tells = || { let v = m.view(); (v.crumb, v.status) };
-        assert_eq!(tells(), ("Weather: waiting for the world".to_owned(), String::new()));
+        let mut tells = || m.view().status;
+        let parts = |now: &[&str], when: &[&str]| [now, when].map(|all| all.iter().map(|&t| t.to_owned()).collect::<Vec<_>>());
+        assert_eq!(tells(), parts(&["Weather: waiting for the world"], &[]));
         settings::set_world_line("Weather: waiting for the world (load a save)".into());
-        assert_eq!(tells().0, "Weather: waiting for the world");
+        assert_eq!(tells()[0], ["Weather: waiting for the world"]);
+        settings::set_world_line("Weather: light snow (Drizzle)   Season: Winter 1   Time: 10:30".into());
+        assert_eq!(tells(), parts(&["Light snow (Drizzle)"], &["Winter 1", "10:30"]));
         settings::set_world_line("Weather: Sunny -> Thunderstorm 45%   Season: Spring 1   Time: 10:30\nDynamic Weather & Seasons   Hurricane!".into());
         settings::set_next_season(Some(5));
-        assert_eq!(tells(), ("Weather: Sunny \u{2192} Thunderstorm 45%   Next: Summer 2 (waits)   Hurricane!".to_owned(), "Spring 1   10:30".to_owned()));
+        assert_eq!(tells(), parts(&["Sunny \u{2192} Thunderstorm 45%", "Next: Summer 2 (waits)", "Hurricane!"], &["Spring 1", "10:30"]));
         settings::set_next_season(None);
         // The line is broken where it gets too long.
         settings::set_world_line("Weather: Thunder & lightning -> Scattered clouds 45% (held: Hurricane)\nSeason: Autumn 1   Time: 01:05\nDynamic Weather & Seasons   Hurricanes on".into());
-        assert_eq!(tells(), ("Weather: Thunder & lightning \u{2192} Scattered clouds 45% (held: Hurricane)".to_owned(), "Autumn 1   01:05".to_owned()));
+        assert_eq!(tells(), parts(&["Thunder & lightning \u{2192} Scattered clouds 45% (held: Hurricane)"], &["Autumn 1", "01:05"]));
         let is_time = |t: &str| t.len() == 5 && t.char_indices().all(|(i, c)| if i == 2 { c == ':' } else { c.is_ascii_digit() });
-        for (clock, game) in [(0, ""), (2, ""), (3, "01:05 / ")] {
+        for (clock, game) in [(2, ""), (3, "01:05 / ")] {
             settings::choose(s::CLOCK, clock);
-            let status = tells().1;
-            let real = status.strip_prefix("Autumn 1").unwrap().trim_start().strip_prefix(game).unwrap().to_owned();
-            assert!(if clock == 0 { real.is_empty() } else { is_time(&real) }, "{status}");
+            let [_, when] = tells();
+            assert!(when.len() == 2 && when[0] == "Autumn 1" && when[1].strip_prefix(game).is_some_and(is_time), "{when:?}");
         }
+        settings::choose(s::CLOCK, 0);
+        assert_eq!(tells()[1], ["Autumn 1"]);
         settings::choose(s::CLOCK, 1);
         settings::choose(s::LANGUAGE, lang::CODES.iter().position(|c| *c == "ar").unwrap() as u8);
-        assert!(tells().0.contains(" \u{2190} "), "from right to left");
+        assert!(tells()[0][0].contains(" \u{2190} "), "from right to left");
     }
 
     /// Why the mod does not run is said on every page, before anything else.
@@ -3114,23 +3966,45 @@ mod tests {
         assert!(taken(Some("AProgramWithAVeryLongNameIndeed.exe")).starts_with("Not running: AProgramWithAVeryLongNameIn... already"));
     }
 
-    /// While the menu is closed the pictures are made that it opens with: its first frame has all of them.
+    /// While the menu is closed the pictures are made that it opens with, and those of the sections: the first frame of each
+    /// has all of them.
     #[test]
     fn the_pictures_are_there_as_the_menu_opens() {
         let (_held, _) = updated();
         WINDOW.set(Some((1280.0, 720.0)));
         let api = fake::api();
-        let pictures = |m: &mut Menu| drawn(&api, stand(m.page), Device::PlayStation, &m.view()).into_iter().filter(|p| p.text.is_empty()).collect::<Vec<_>>();
+        // Where each picture is and how large. Which one it is cannot be seen from its file.
+        let pictures = |m: &mut Menu, device| {
+            fake::DRAWN.lock().unwrap().clear();
+            panel::draw(&api, stand(m.page), device, &m.view());
+            let all = fake::DRAWN.lock().unwrap();
+            all.iter().filter(|l| l.starts_with('I')).map(|l| l.splitn(8, ' ').take(7).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+        };
+        let mut views: Vec<Menu> = vec![at_top()];
+        views.extend((0..SECTIONS.len()).map(|sel| Menu { sel, ..at_top() }));
+        views.extend(SECTIONS.map(|section| Menu { page: section.0, ..at_top() }));
         AT_ONCE.set(true);
-        let all = pictures(&mut at_top());
+        let all: Vec<_> = views.iter_mut().map(|m| [Device::PlayStation, Device::Keyboard].map(|device| pictures(m, device))).collect();
         AT_ONCE.set(false);
         let mut m = CLOSED;
-        (0..64).for_each(|_| m.prepare(&api));
+        (0..64 * 4 * SECTIONS.len()).for_each(|_| m.prepare(&api));
         crate::art::tests::settle();
-        m.act(Do::Toggle);
-        assert_eq!(pictures(&mut m), all);
-        // The scene, the title and its badge, the stars of four sections and of a row, that row's arrow, and two keys.
-        assert_eq!(all.len(), 3 + 4 + 2 + 2);
+        for (m, all) in views.iter_mut().zip(all) {
+            for (device, all) in [Device::PlayStation, Device::Keyboard].into_iter().zip(all) {
+                assert_eq!(pictures(m, device), all, "{:?} {} {device:?}", m.page, m.sel);
+            }
+        }
+        // The first page comes with all of its own, too.
+        settings::tests::first();
+        (0..128).for_each(|_| m.prepare(&api));
+        crate::art::tests::settle();
+        let start = || Menu { page: Page::Start, ..at_top() };
+        AT_ONCE.set(true);
+        let all = pictures(&mut start(), Device::Xbox);
+        AT_ONCE.set(false);
+        assert_eq!(pictures(&mut start(), Device::Xbox), all);
+        settings::not_first();
+        assert!(all.len() > 10, "the light, seven parts of the tube, the title, the tube of the selected row and two keys: {}", all.len());
     }
 
     /// A frame of the script, from the pad to the picture.
@@ -3140,6 +4014,7 @@ mod tests {
         AT_ONCE.set(true);
         WINDOW.set(Some((1920.0, 1080.0)));
         let api = fake::api();
+        // How many texts there are.
         let shot = || {
             fake::DRAWN.lock().unwrap().clear();
             frame(&api);
@@ -3149,11 +4024,11 @@ mod tests {
         // What was pressed before is of other tests.
         pad::poll(&api);
         assert_eq!(shot(), 0);
-        press(&[inputs::key().1]);
-        assert!(shot() > 30);
-        press(&[VK_DOWN, VK_RETURN]);
-        assert!(shot() > 30 && MENU.lock().unwrap().page == Page::Snow);
-        press(&[inputs::key().1]);
+        press(&[inputs::key(For::Menu).1]);
+        assert!(shot() > 15);
+        press(&[VK_RIGHT, VK_RETURN]);
+        assert!(shot() > 15 && MENU.lock().unwrap().page == Page::WeatherFirst);
+        press(&[inputs::key(For::Menu).1]);
         assert_eq!(shot(), 0);
     }
 }

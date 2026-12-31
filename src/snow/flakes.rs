@@ -607,6 +607,7 @@ unsafe extern "C" fn my_numbers() {
     }
     make_larger(base, TOLD.larger.load(Ordering::Acquire), unpacked(TOLD.shape.load(Ordering::Acquire)), &HERE);
     super::showers::frame(base);
+    super::sights::frame(base);
     super::powder::goes(base);
     TOLD.frames.fetch_add(1, Ordering::AcqRel);
 }
@@ -633,6 +634,11 @@ unsafe extern "C" fn my_keeps(passed: f32, kind: i32, begins: u8, hard: f32, thi
     }
 }
 
+/// Whether what is ours in each frame has its turn.
+pub(super) fn has_frames() -> bool {
+    ORIG_NUMBERS.load(Ordering::Acquire) != 0
+}
+
 /// The game's function for a record, for other flakes of ours ([`super::powder`]).
 pub(super) fn keeper() -> Option<impl Fn(super::powder::Asks, *mut usize)> {
     let orig = Some(ORIG_KEEPS.load(Ordering::Acquire)).filter(|at| *at != 0)?;
@@ -645,6 +651,11 @@ pub(super) fn keeper() -> Option<impl Fn(super::powder::Asks, *mut usize)> {
 /// In which boxes beyond the first our snow falls now, a bit for each of [`BEYOND`].
 pub(super) fn falls_beyond() -> u32 {
     TOLD.farther.load(Ordering::Acquire)
+}
+
+/// Has the game empty the list with the next frame.
+fn empties(base: usize, m: &Mem) -> bool {
+    (m.byte)(base + RVA_EMPTY, 1)
 }
 
 /// Whether so little rain falls that it is none.
@@ -956,7 +967,7 @@ impl Larger {
     fn turn(&mut self, base: usize, to: f32, alone: bool, m: &Mem, copy: Copy) -> bool {
         if self.is != Some(to) {
             if !self.empty {
-                (m.byte)(base + RVA_EMPTY, 1);
+                empties(base, m);
                 (self.empty, self.turns) = (true, Some(self.frame()));
             } else if self.waited() {
                 if !self.put(to, copy) {
@@ -994,8 +1005,8 @@ pub(super) struct Far {
     is: Fall,
     /// When the list's number was changed, while it is not emptied yet.
     changed: Option<u64>,
-    /// When our snow stopped.
-    ended: Option<u64>,
+    /// Once our snow has stopped: when that was last looked at, and how long ago it was by the game's time (ms).
+    ended: Option<(u64, f32)>,
     /// How often they could not be put in, and how often in a row the table was made anew.
     failed: u32,
     anew: u32,
@@ -1170,7 +1181,7 @@ impl Far {
             return true;
         }
         self.larger.afresh();
-        let last = now < *self.ended.get_or_insert(now) + LAST && last_ones(base, m);
+        let last = self.ended_for(now, crate::slow::speed()) < LAST as f32 && last_ones(base, m);
         if last && self.own.is_some() && !self.larger.empty {
             return true;
         }
@@ -1186,6 +1197,13 @@ impl Far {
         self.restore(base, m, copy);
         self.list(base, now, resting(self.rain), m);
         last
+    }
+
+    /// How long ago our snow stopped, by the game's time (ms): the flakes live by that, also while the game goes slower.
+    fn ended_for(&mut self, now: u64, speed: f32) -> f32 {
+        let (at, gone) = self.ended.get_or_insert((now, 0.0));
+        *gone += now.saturating_sub(std::mem::replace(at, now)) as f32 * speed;
+        *gone
     }
 
     /// Makes none larger any more; whether that is so in all frames.
@@ -1216,7 +1234,7 @@ impl Far {
     /// it goes by the new number with as many free places as by the old one. A frame just begun
     /// may empty it by the old number, so it is told once more a moment later.
     fn list(&mut self, base: usize, now: u64, to: u32, m: &Mem) {
-        if self.changed.is_some_and(|t| now >= t + MOMENT) && (m.byte)(base + RVA_EMPTY, 1) {
+        if self.changed.is_some_and(|t| now >= t + MOMENT) && empties(base, m) {
             self.changed = None;
         }
         let Some(made) = made(base, m) else { return };
@@ -1224,7 +1242,7 @@ impl Far {
         if let Some(is) = m.word(at).filter(|n| ROOMS.contains(n) && *n != to && to <= made)
             && (m.write)(at, to)
         {
-            (m.byte)(base + RVA_EMPTY, 1);
+            empties(base, m);
             self.changed = Some(now);
             tracing::info!("snow: the list of particles is for {to} now, not {is}");
         }
@@ -1848,6 +1866,15 @@ mod tests {
             let down = (t - 2) * 500 >= LAST;
             assert_eq!((last, w.now() == own, w.room() == OWN_ROOM, far.depth().is_none()), (!down, down, down, down), "{t}");
         }
+    }
+
+    /// The last flakes are there as long as they live in the game's time, however slow that goes meanwhile.
+    #[test]
+    fn the_last_flakes_live_by_the_games_time() {
+        let mut far = Far::default();
+        let looks: Vec<f32> = [(1000, 1.0), (2000, 1.0), (4000, 0.1), (14_000, 0.1), (15_000, 0.5), (15_000, 1.0), (14_000, 1.0), (16_000, 1.0)].map(|(now, speed)| far.ended_for(now, speed)).into();
+        let right = [0.0, 1000.0, 1200.0, 2200.0, 2700.0, 2700.0, 2700.0, 4700.0];
+        assert!(looks.iter().zip(right).all(|(is, right)| (is - right).abs() < 0.1), "{looks:?}");
     }
 
     #[test]

@@ -46,7 +46,7 @@ const HAIL: [f32; 3] = [0.15, 0.3, 0.36];
 
 /// Where the sun is, as the game works it out each frame: a direction, the third number is up. Cars
 /// put their lights on by that, the first at 0.045 and all by -0.02.
-const RVA_SUN: usize = 0x861_7FD0;
+pub(super) const RVA_SUN: usize = 0x861_7FD0;
 /// How much a flake glows by the sun's height: as many times as by day, in between in proportion.
 /// It is to be a little less bright than the snow on the ground. That was 0.11 of white at -0.11
 /// (6 degrees under the horizon, in rain), and 0.02 in a night without lamps; the glow by day is

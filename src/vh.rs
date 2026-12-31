@@ -59,7 +59,7 @@ pub(crate) struct Api {
     pub vise: Option<u64>,
 }
 
-type Native = (unsafe extern "C" fn(u64), unsafe extern "C" fn(u64), unsafe extern "C" fn() -> *const u64, unsafe extern "C" fn(u64) -> i32);
+pub(crate) type Native = (unsafe extern "C" fn(u64), unsafe extern "C" fn(u64), unsafe extern "C" fn() -> *const u64, unsafe extern "C" fn(u64) -> i32);
 
 // SAFETY: plain function addresses and a module handle.
 unsafe impl Send for Api {}
@@ -223,9 +223,10 @@ impl Api {
     pub fn texture(&self, path: &str) -> i32 {
         self.create_texture.map_or(-1, |f| unsafe { f(c(path).as_ptr()) })
     }
-    pub fn image(&self, texture: i32, x: f32, y: f32, w: f32, h: f32) {
+    /// `opacity`: from 0 to 1.
+    pub fn image(&self, texture: i32, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
         if let Some(f) = self.draw_image {
-            unsafe { f(texture, x, y, w, h, 1.0) }
+            unsafe { f(texture, x, y, w, h, opacity) }
         }
     }
     pub fn notify(&self, text: &str) {
@@ -375,6 +376,11 @@ pub(crate) mod fake {
     /// The same as a newer one: it tells that its pad is of the kind `K`, and it can hold single buttons of it or not.
     pub(crate) fn newer<const K: i32>(api: Api, holds: bool) -> Api {
         Api { pad_kind: Some(kind::<K>), hold_pad: if holds { Some(hold) } else { None }, ..api }
+    }
+
+    /// One that calls natives so.
+    pub(crate) fn with_natives(native: Native) -> Api {
+        Api { native: Some(native), ..api() }
     }
 
     pub(crate) fn api() -> Api {

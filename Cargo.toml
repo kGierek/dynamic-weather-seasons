@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-weather-seasons"
-version = "0.9.5"
+version = "0.9.6"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [lib]
 name = "DynamicWeatherSeasons"
 crate-type = ["cdylib", "rlib"]
+
 
 [dependencies]
 blake3 = "1.8"

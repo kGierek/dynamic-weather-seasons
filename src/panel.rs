@@ -1,94 +1,102 @@
-//! The menu's panel: where everything stands and how it is drawn. What it shows comes from the menu, as a [`View`].
-//! The same file is part of Dynamic Weather & Seasons and of Enhanced DualSense.
-#![allow(dead_code)]
+//! The menu's panel: a card with a tube of light around it and a title that stands over its edge as a sign. Where
+//! everything stands on it and how it is drawn. What it shows comes from the menu, as a [`View`].
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::art::{self, Image, Picture};
+use crate::art::{self, Hue, Image, Mark, Part, Picture, Sign};
 use crate::device::Device;
-use crate::lang;
 use crate::vh::Api;
+use crate::{lang, pad};
 
-// Lengths are in units of the panel.
+// Lengths are in units of the card: at a size of 100% the window is 900 of them high.
 
-/// One of them in thousandths of the window's height, at a size of 100%.
-const SCALE: f32 = 0.85;
+/// The card's size. It is less high where the window has no room for all of it.
+const WIDE: f32 = art::CARD;
+const HIGH: f32 = 806.0;
+/// How far the title reaches above it.
+const ABOVE: f32 = 36.0;
+/// What stays free beside it, in 900ths of the window's height; above the title and below the card, and the least of that.
+const BESIDE: f32 = 40.0;
+const FREE: [f32; 2] = [30.0, 28.0];
+const LEAST_FREE: [f32; 2] = [16.0, 20.0];
 
-/// The panel's size.
-const WIDE: f32 = 1080.0;
-const HIGH: f32 = 750.0;
-/// What stays free around it, in thousandths of the window's height.
-const EDGE: f32 = 40.0;
-/// The rounding of its corners.
-const ROUND: f32 = 6.0;
-/// The picture at the left. Its right side slants from here at the top to there at the bottom.
-const SCENE: f32 = 750.0;
-const SLANT: (f32, f32) = (344.0, 284.0);
-/// The width of the plain column that stands there without a picture, and of its white edge.
-const COLUMN: f32 = 316.0;
-const RIM: f32 = 5.0;
-/// Where texts begin and end at the right of it.
-const LEFT: f32 = 386.0;
-const RIGHT: f32 = 1036.0;
-/// The room of a title with a badge beside it.
-const BESIDE_BADGE: f32 = 535.0;
-/// The rows: from here, or from there under a line that is said before them, to the line above the help.
-const TOP: f32 = 164.0;
-const TOP_SAID: f32 = 218.0;
-const BOTTOM: f32 = 614.0;
-/// The distance of the lines said before the rows.
-const SAID: f32 = 23.0;
-/// The height of a row: at most, and at least where there are many; beside a graph; with a second line, and with a third.
-const ROW: f32 = 50.0;
-const ROW_LEAST: f32 = 40.5;
-const ROW_GRAPH: f32 = 56.0;
-const ROW_TALL: f32 = 84.0;
-const ROW_TALLER: f32 = 106.0;
-/// How far the label of a row under a switch is indented.
-const INSET: f32 = 24.0;
-/// The right end of the values' column.
-const VALUES: f32 = 1018.0;
-/// The room of an arrow beside it.
-const ARROW: f32 = 44.0;
+/// Where texts begin and end, and where the values end: behind them is room for an arrow.
+const LEFT: f32 = 34.0;
+const RIGHT: f32 = WIDE - LEFT;
+const VALUES: f32 = 442.0;
+/// How far what is selected stands out of these on both sides.
+const OUT: f32 = 14.0;
+/// The middle of the line of the weather, and of the sections.
+const STATUS: f32 = 138.0;
+const TABS: f32 = 177.0;
+/// Where the rows begin, and on a card without sections.
+const TOP: f32 = 202.0;
+const TOP_ALONE: f32 = 142.0;
+/// Where they end, from the lower edge of the card; where the help begins and ends there, and the middle of the keys.
+const BOTTOM: f32 = 129.0;
+const BOTTOM_ALONE: f32 = 76.0;
+const HELP: [f32; 2] = [124.0, 62.0];
+const KEYS: f32 = 44.0;
+
+/// The height of a row, of one that opens a page below the others, the least of the first, and that of one in a list that
+/// scrolls.
+const ROW: f32 = 42.0;
+const ROW_OPENS: f32 = 39.0;
+const ROW_LEAST: f32 = 32.5;
+const ROW_LISTED: f32 = 38.0;
+/// What the selected one is higher, and what the line takes before those that open pages.
+const MORE: f32 = 14.0;
+const RULE: f32 = 17.0;
+/// The height of the tube around it, and where the rows are low.
+const PILL: u16 = 50;
+const PILL_LOW: u16 = 46;
+/// The size of the rows' texts.
+const TEXT: f32 = 19.0;
+/// No text is smaller than this.
+const SMALLEST: f32 = 12.5;
+
+/// Where the first tube of a scale stands at least, the distance of its tubes at most and at least, and how far the last one
+/// is from the first at most.
+const SCALES: f32 = 248.0;
+const BAR: f32 = 12.0;
+const BAR_LEAST: f32 = 7.5;
+const BARS: f32 = 84.0;
 
 /// Colours as 0xRRGGBB.
-const BACK: u32 = 0x14225C;
-const BAND: u32 = 0xDB3A95;
-const INK: u32 = 0x0B1036;
-const CREAM: u32 = 0xFFF4E4;
+const INK: u32 = 0x080A1E;
 const WHITE: u32 = 0xFFFFFF;
-const PLAIN: u32 = 0x0F1A4A;
-const LIT: u32 = 0x61C2F7;
-const UNLIT: u32 = 0x2D4C93;
-const UNLIT_ON_BAND: u32 = 0x8E2466;
-const TITLE: u32 = 0xFF96E1;
-const HELD_BACK: u32 = 0xB9CBF2;
-/// [`Tone::Warn`] on the band.
-const WARN_ON_BAND: u32 = 0xFFE27A;
+const LABEL: u32 = 0xEEF0FF;
+const AQUA: u32 = 0xA6F6F4;
+const TUBE: u32 = 0x1FCFD6;
+const PINK: u32 = 0xFFE1F4;
+const PINK_LIGHT: u32 = 0xFF2EAA;
+const LAVENDER: u32 = 0x9AA3D0;
+const TAB: u32 = 0x8D96C4;
+const CALM: u32 = 0xB9C0E6;
+const UNLIT: u32 = 0x6F78A8;
+const UNLIT_BAR: u32 = 0x4A527F;
+const LINE: u32 = 0x343B66;
 
-/// The colours of texts.
+/// The colours of what is said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tone {
-    Bright,
-    Text,
+    Plain,
     Dim,
-    Cyan,
-    Pink,
+    Lit,
     Warn,
 }
 
 impl Tone {
     fn rgb(self) -> u32 {
         match self {
-            Tone::Bright => WHITE,
-            Tone::Text => 0xDCE6FF,
-            Tone::Dim => HELD_BACK,
-            Tone::Cyan => 0x8AD3FA,
-            Tone::Pink => 0xFFB3E9,
+            Tone::Plain => 0xD5DAF6,
+            Tone::Dim => CALM,
+            Tone::Lit => AQUA,
             Tone::Warn => 0xFFC65C,
         }
     }
@@ -111,24 +119,18 @@ pub(crate) struct Section {
 pub(crate) enum Kind {
     /// One of several values: with arrows beside it while the row is selected.
     Choice,
-    /// The same, for a row that belongs to a switch above it: its label is indented.
-    Inset,
-    /// The same, with a value that cannot stay as it is: in the colour of warnings.
-    Clash,
     /// Opens a page; its value says something about that page.
     Opens,
-    /// Names the rows below it. It is never selected.
-    Heading,
     #[default]
     Plain,
 }
 
-/// What a colour looks like, beside its value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Sample {
-    Colour(u32),
-    /// An empty frame: no light.
-    Frame,
+/// For values on a scale: how many of how many tubes are lit, and the widest value there is, in parts of the font's size.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Scale {
+    pub lit: usize,
+    pub many: usize,
+    pub widest: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -141,22 +143,11 @@ pub(crate) struct Line {
     pub under: String,
     pub value: String,
     pub kind: Kind,
-    /// Not as at first: the value has another colour.
-    pub changed: bool,
+    /// The value says that nothing is on.
+    pub off: bool,
     /// Has no effect now.
     pub asleep: bool,
-    /// For values on a scale: how many of how many bars are lit.
-    pub scale: Option<(usize, usize)>,
-    pub sample: Option<Sample>,
-}
-
-/// How hard a trigger pushes back in each tenth of its way (in half steps, 0 to 16), how far it is pulled (0 to 1), and what
-/// is written below its two ends.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Graph {
-    pub force: [u8; 10],
-    pub pulled: Option<f32>,
-    pub ends: [String; 2],
+    pub scale: Option<Scale>,
 }
 
 /// What a key does, for the line at the bottom.
@@ -168,38 +159,46 @@ pub(crate) enum Use {
     Sections,
 }
 
+/// The menu's slow motion: its name, whether it is on, and the key and the pad's button that turn it off and on (none: empty, 0).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Slow {
+    pub name: String,
+    pub on: bool,
+    pub key: String,
+    pub button: u32,
+}
+
 /// All that the panel shows.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct View {
-    /// The mod's name, the sections below it, and the one that is open.
-    pub name: &'static str,
+    /// The sections side by side, and the one that is open.
     pub sections: Vec<Section>,
     pub section: usize,
     /// The selection is among the sections, not in the rows.
     pub choosing: bool,
-    /// At the bottom left, after a light of this colour.
-    pub status: String,
-    pub light: Option<u32>,
-    /// The picture at the left and the one beside the title: files of `art`.
-    pub scene: Option<&'static str>,
-    pub badge: Option<&'static str>,
-    /// Above the title.
-    pub crumb: String,
+    /// The weather with what comes next, and the season with the time, each in parts that stand side by side.
+    pub status: [Vec<String>; 2],
+    /// Beside the title.
+    pub sign: Option<Sign>,
+    /// With light and the sign; else plain lines.
+    pub neon: bool,
     pub title: String,
-    /// Between the title and the rows; a `|` begins a new line. Two lines at most, above rows with a second line up to six.
+    /// Above the rows; a `|` begins a new line.
     pub said: Option<(String, Tone)>,
-    /// The rows on the screen, and the selected one of them.
+    /// The rows on the screen, whether these are all, and the selected one of them.
     pub rows: Vec<Line>,
+    pub whole: bool,
     pub sel: Option<usize>,
     /// Where the selected one is among all, if not all are on the screen.
     pub place: Option<(usize, usize)>,
-    /// The width of the values' column.
-    pub column: f32,
-    pub graph: Option<Graph>,
     /// Below the rows, and what stands in lines of its own after that.
     pub help: (String, Option<Tone>),
     pub more: Option<(String, Tone)>,
     pub hints: Vec<(Use, String)>,
+    /// Beside the line of the weather.
+    pub slow: Option<Slow>,
+    /// The titles of the pages that open from here.
+    pub next: Vec<String>,
 }
 
 /// How the panel stands in the window: its size as a factor, its place (top left, bottom left, middle, top right, bottom
@@ -211,10 +210,11 @@ pub(crate) struct Stand {
     pub alpha: u32,
 }
 
-/// How many of `total` rows are on the screen at once.
-pub(crate) fn fits(total: usize, said: bool, graph: bool) -> usize {
-    let room = BOTTOM - if said { TOP_SAID } else { TOP };
-    if graph { total.min(6) } else { total.min((room / ROW_LEAST) as usize) }
+/// How many of `total` rows are on the screen at once, below what is said before them.
+pub(crate) fn fits(stand: Stand, said: Option<&str>, total: usize) -> usize {
+    let card = Card::new(stand, measured().unwrap_or(USUAL), HIGH);
+    let room = card.high / card.k - BOTTOM - TOP - said_high(said.unwrap_or_default());
+    if total as f32 * ROW_LEAST + MORE + RULE <= room { total } else { total.min(((room - MORE) / ROW_LISTED).max(1.0) as usize) }
 }
 
 // ---- Texts ------------------------------------------------------------------
@@ -279,24 +279,33 @@ fn flow(text: &str, size: f32, room: f32) -> Vec<String> {
     lines
 }
 
-/// `text` in at most two lines, with their size: this one, or as much less as that takes.
-fn in_two(text: &str, mut size: f32, room: f32) -> (Vec<String>, f32) {
+/// `text` in as many lines as it takes at this size, or at a smaller one at which these are not higher than `high`: with the
+/// distance of the lines `step` times their size. The lines and their size.
+fn flow_in(text: &str, size: f32, room: f32, high: f32, step: f32) -> (Vec<String>, f32) {
+    let mut size = size;
     loop {
         let lines = flow(text, size, room);
-        if lines.len() <= 2 || size < 12.0 {
+        if lines.len() as f32 * size * step <= high || size <= SMALLEST {
             return (lines, size);
         }
-        size -= 0.5;
+        size = (size - 0.5).max(SMALLEST);
     }
 }
 
-/// `text` in one line of at most `size`, or in two smaller ones where one would be hard to read, and the size it has.
-fn one_or_two(text: &str, size: f32, room: f32) -> (Vec<String>, f32) {
-    let one = fit(text, size, room);
-    if one >= 15.0 { (vec![text.to_owned()], one) } else { in_two(text, 17.0, room) }
-}
-
 // ---- Drawing ----------------------------------------------------------------
+
+/// The window until its size is known.
+const USUAL: (f32, f32) = (1920.0, 1080.0);
+
+/// Whether the window in front is the game's.
+pub(crate) fn in_front() -> bool {
+    let mut pid = 0;
+    // SAFETY: only queries.
+    unsafe {
+        let window = GetForegroundWindow();
+        !window.is_null() && GetWindowThreadProcessId(window, &mut pid) != 0 && pid == GetCurrentProcessId()
+    }
+}
 
 /// The size of the game's window in pixels. While another window is in front, what it was before; `None` until it was.
 fn measured() -> Option<(f32, f32)> {
@@ -323,16 +332,53 @@ fn measured() -> Option<(f32, f32)> {
     *last
 }
 
-/// Draws in the panel's units from its top left corner, on whole pixels.
-struct Pen<'a> {
-    api: &'a Api,
-    /// The window's size and the panel's corner in pixels, and the pixels of one unit.
-    window: (f32, f32),
+/// Where the card stands in the window, in pixels, and how many of these a unit has.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Card {
     x: f32,
     y: f32,
+    wide: f32,
+    high: f32,
     k: f32,
+}
+
+impl Card {
+    /// `most`: the height it has where there is room for it.
+    fn new(stand: Stand, (w, h): (f32, f32), most: f32) -> Self {
+        let part = h / 900.0;
+        // Never wider than the window.
+        let k = ((stand.size * part).min(w / (WIDE + 2.0 * BESIDE)) * 1024.0).floor() / 1024.0;
+        let [above, below] = LEAST_FREE.map(|free| free * part);
+        let (wide, high) = ((WIDE * k).round(), (most * k).min(h - ABOVE * k - above - below).floor());
+        let left = (BESIDE * part).min((w - wide) / 2.0);
+        let free = h - ABOVE * k - high;
+        let top = ABOVE * k + (FREE[0] * part).min(free - below);
+        let bottom = h - high - (FREE[1] * part).min(free - above);
+        let (x, y) = match stand.place {
+            1 => (left, bottom),
+            2 => ((w - wide) / 2.0, (top + bottom) / 2.0),
+            3 => (w - wide - left, top),
+            4 => (w - wide - left, bottom),
+            _ => (left, top),
+        };
+        Self { x: x.round(), y: y.round(), wide, high, k }
+    }
+}
+
+/// Draws in units from the card's top left corner, on whole pixels.
+struct Pen<'a> {
+    api: &'a Api,
+    window: (f32, f32),
+    card: Card,
     /// Mirrored, for a language written from right to left.
     mirror: bool,
+    /// Tubes and texts give light.
+    neon: bool,
+    /// How much more of the game's picture is seen through the card than texts bear as they are: from there on they have a
+    /// shadow, and are this much nearer to white.
+    clear: f32,
+    /// Draws nothing: only has the pictures made that it would show.
+    dry: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,123 +389,131 @@ enum Align {
 }
 
 impl<'a> Pen<'a> {
-    fn new(api: &'a Api, stand: Stand, (w, h): (f32, f32)) -> Self {
-        // Never larger than the window.
-        let k = (stand.size * SCALE * h / 1000.0).min(h / (HIGH + 2.0 * EDGE)).min(w / (WIDE + 2.0 * EDGE));
-        let edge = EDGE * h / 1000.0;
-        let (left, right) = (edge.min((w - WIDE * k) / 2.0), (w - WIDE * k - edge).max((w - WIDE * k) / 2.0));
-        let (top, bottom) = (edge.min((h - HIGH * k) / 2.0), (h - HIGH * k - edge).max((h - HIGH * k) / 2.0));
-        let (x, y) = match stand.place {
-            1 => (left, bottom),
-            2 => ((left + right) / 2.0, (top + bottom) / 2.0),
-            3 => (right, top),
-            4 => (right, bottom),
-            _ => (left, top),
-        };
-        Self { api, window: (w, h), x: x.round(), y: y.round(), k, mirror: lang::rtl() }
+    fn new(api: &'a Api, stand: Stand, window: (f32, f32), view: &View) -> Self {
+        let card = Card::new(stand, window, high(view));
+        const SOLID: f32 = 224.0;
+        let clear = (1.0 - stand.alpha as f32 / SOLID).max(0.0) * 0.9;
+        Self { api, window, card, mirror: lang::rtl(), neon: view.neon, clear, dry: false }
     }
 
-    /// A rectangle in pixels, as it is.
+    /// The card's height.
+    fn high(&self) -> f32 {
+        self.card.high / self.card.k
+    }
+
+    /// As many whole pixels.
+    fn px(&self, units: f32) -> f32 {
+        (units * self.card.k).round()
+    }
+
+    /// A rectangle in pixels of the card.
     fn fill(&self, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
-        let (ww, wh) = self.window;
-        self.api.rect(x / ww, y / wh, w / ww, h / wh, rgba);
-    }
-
-    /// The pixels from `x` to `x + w`.
-    fn span(&self, x: f32, w: f32) -> (f32, f32) {
-        let x = if self.mirror { WIDE - x - w } else { x };
-        ((self.x + x * self.k).round(), (self.x + (x + w) * self.k).round())
+        if !self.dry && w > 0.0 && h > 0.0 {
+            let ((ww, wh), card) = (self.window, self.card);
+            let x = if self.mirror { card.wide - x - w } else { x };
+            self.api.rect((card.x + x) / ww, (card.y + y) / wh, w / ww, h / wh, rgba);
+        }
     }
 
     fn rect(&self, x: f32, y: f32, w: f32, h: f32, rgb: u32, alpha: u32) {
-        let (l, r) = self.span(x, w);
-        let (t, b) = ((self.y + y * self.k).round(), (self.y + (y + h) * self.k).round());
-        self.fill(l, t, (r - l).max(1.0), (b - t).max(1.0), rgb << 8 | alpha);
+        let (l, t) = (self.px(x), self.px(y));
+        self.fill(l, t, (self.px(x + w) - l).max(1.0), (self.px(y + h) - t).max(1.0), rgb << 8 | alpha);
     }
 
-    /// A rectangle whose corners at the chosen sides are rounded by [`ROUND`].
-    fn rounded(&self, x: f32, w: f32, sides: (bool, bool), rgb: u32, alpha: u32) {
-        let (l, r) = self.span(x, w);
-        let sides = if self.mirror { (sides.1, sides.0) } else { sides };
-        let (t, b) = (self.y, self.y + (HIGH * self.k).round());
-        let round = (ROUND * self.k).round().max(1.0);
-        let rgba = rgb << 8 | alpha;
-        // One line of pixels at a time; where a line ends within a pixel, that pixel is covered in part.
-        for i in 0..round as u32 {
-            let i = i as f32;
-            let off = round - (round * round - (round - i - 0.5).powi(2)).max(0.0).sqrt();
-            let (from, to) = (l + if sides.0 { off } else { 0.0 }, r - if sides.1 { off } else { 0.0 });
-            self.fill(from, t + i, to - from, 1.0, rgba);
-            self.fill(from, b - i - 1.0, to - from, 1.0, rgba);
+    /// The four sides of a rectangle, as wide as this many units.
+    fn edges(&self, x: f32, y: f32, w: f32, h: f32, line: f32, rgb: u32) {
+        for (x, y, w, h) in [(x, y, w, line), (x, y + h - line, w, line), (x, y + line, line, h - 2.0 * line), (x + w - line, y + line, line, h - 2.0 * line)] {
+            self.rect(x, y, w, h, rgb, 0xFF);
         }
-        self.fill(l, t + round, r - l, b - t - 2.0 * round, rgba);
     }
 
-    /// A line of text whose middle is at the height `mid`, without its shadow.
-    fn bare(&self, text: &str, x: f32, mid: f32, size: f32, rgb: u32, align: Align, off: f32) {
+    fn get(&self, picture: &Picture) -> Option<Image> {
+        // Letters are never mirrored.
+        art::get(self.api, picture, self.card.k, self.mirror && !matches!(picture, Picture::Title(..)))
+    }
+
+    /// A picture in this rectangle, in pixels of the card.
+    fn stretched(&self, image: Image, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
+        if !self.dry && w > 0.0 && h > 0.0 {
+            let ((ww, wh), card) = (self.window, self.card);
+            let x = if self.mirror { card.wide - x - w } else { x };
+            self.api.image(image.texture, (card.x + x) / ww, (card.y + y) / wh, w / ww, h / wh, opacity);
+        }
+    }
+
+    /// A picture whose point to hang at is there. `false` while there is none.
+    fn show(&self, picture: &Picture, x: f32, y: f32, opacity: f32) -> bool {
+        let Some(image) = self.get(picture) else { return false };
+        self.stretched(image, self.px(x) - image.left as f32, self.px(y) - image.top as f32, image.wide as f32, image.high as f32, opacity);
+        true
+    }
+
+    /// The light behind a text of this width whose middle is there.
+    fn haze(&self, x: f32, mid: f32, wide: f32, high: f32, hue: Hue, opacity: f32) {
+        if self.neon
+            && let Some(image) = self.get(&Picture::Haze(hue))
+        {
+            // Two thirds of the picture are as wide as the text.
+            let (w, h) = (self.px(1.5 * wide.max(30.0)), self.px(high));
+            self.stretched(image, self.px(x) - (w / 2.0).round(), self.px(mid + 1.0) - (h / 2.0).round(), w, h, opacity);
+        }
+    }
+
+    /// A line of text whose middle is at the height `mid`, this many pixels to the right and down.
+    fn bare(&self, text: &str, x: f32, mid: f32, size: f32, rgba: u32, align: Align, off: (f32, f32)) {
+        if self.dry || text.is_empty() {
+            return;
+        }
+        let (k, card) = (self.card.k, self.card);
         // ViceHook takes the top of the line, which is 1.33 of the size high.
-        let y = (self.y + mid * self.k - 0.665 * size * self.k).round() + off;
+        let y = (card.y + mid * k - 0.665 * size * k).round() + off.1;
         let (x, align) = if self.mirror { (WIDE - x, 2 - align as i32) } else { (x, align as i32) };
-        let x = (self.x + x * self.k).round() + off;
+        let x = (card.x + x * k).round() + off.0;
         // Marked, so that numbers and names in it keep their order.
         let marked = self.mirror.then(|| format!("\u{202B}{text}\u{202C}"));
-        self.api.text(marked.as_deref().unwrap_or(text), x / self.window.0, y / self.window.1, size * self.k / self.window.1, rgb << 8 | 0xFF, align);
+        self.api.text(marked.as_deref().unwrap_or(text), x / self.window.0, y / self.window.1, size * k / self.window.1, rgba, align);
     }
 
     fn text(&self, text: &str, x: f32, mid: f32, size: f32, rgb: u32, align: Align) {
-        if !text.is_empty() {
-            self.bare(text, x, mid, size, INK, align, (2.0 * self.k).round().max(1.0));
-            self.bare(text, x, mid, size, rgb, align, 0.0);
+        if self.clear > 0.0 {
+            let off = (1.4 * self.card.k).round().max(1.0);
+            self.bare(text, x, mid, size, INK << 8 | 0xFF, align, (off, off));
         }
+        let light = |at: u32| ((rgb >> at & 0xFF) as f32 * (1.0 - self.clear) + 255.0 * self.clear).round() as u32;
+        self.bare(text, x, mid, size, light(16) << 24 | light(8) << 16 | light(0) << 8 | 0xFF, align, (0.0, 0.0));
     }
 
-    /// A picture `high` units high, with its top left corner there. Returns its width; `None` while there is none.
-    fn image(&self, picture: &Picture, x: f32, y: f32, high: f32) -> Option<f32> {
-        let Image { texture, wide, high } = art::get(self.api, picture, (high * self.k).round() as u32)?;
-        let (ww, wh) = self.window;
-        let (w, h) = (wide as f32, high as f32);
-        let left = if self.mirror { self.x + (WIDE - x) * self.k - w } else { self.x + x * self.k };
-        self.api.image(texture, left.round() / ww, (self.y + y * self.k).round() / wh, w / ww, h / wh);
-        Some(w / self.k)
-    }
-
-    /// A small drawing beside text whose middle is there: a little lower, where small letters have theirs. `turns`: it is
-    /// mirrored with the panel.
-    fn icon(&self, name: &'static str, x: f32, mid: f32, size: (f32, f32), turns: bool) -> bool {
-        self.image(&Picture::File(name, turns && self.mirror), x - size.0 / 2.0, mid + 2.0 - size.1 / 2.0, size.1).is_some()
-    }
-
-    fn star(&self, star: Star, x: f32, mid: f32, on_band: bool) {
-        let name = match star {
-            _ if on_band => "star-white",
-            Star::New => "star-pink",
-            Star::Changed => "star-cyan",
-        };
-        if !self.icon(name, x + 10.0, mid, (22.0, 22.0), false) {
-            self.text("*", x, mid + 3.0, 25.0, if star == Star::New { TITLE } else { Tone::Cyan.rgb() }, Align::Left);
+    /// Faint copies of a text around it, this many units off: its light where that is no picture.
+    fn around(&self, text: &str, x: f32, mid: f32, size: f32, rgb: u32, alpha: u32, align: Align, off: f32) {
+        if self.neon {
+            let off = (off * self.card.k).max(1.0);
+            for i in 0..8u8 {
+                let (sin, cos) = (f32::from(i) * std::f32::consts::FRAC_PI_4).sin_cos();
+                self.bare(text, x, mid, size, rgb << 8 | alpha, align, ((off * cos).round(), (off * sin).round()));
+            }
         }
     }
 }
 
-/// A key's mark: a cap with its name, a letter on a disc, or a drawing.
+/// A key's mark: a cap with its name, or a round button with a letter or a drawing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Key {
-    Cap(&'static str),
+enum Key<'a> {
+    Cap(&'a str),
     Letter(&'static str),
-    Shape(&'static str),
+    Shape(Mark),
 }
 
 /// The keys of a device that do this. On a Nintendo pad the button at the bottom is B, on the others it is A.
-fn keys(device: Device, what: Use) -> &'static [Key] {
+fn keys(device: Device, what: Use) -> &'static [Key<'static>] {
     use Key::*;
     match (device, what) {
         (Device::Keyboard, Use::Ok) => &[Cap("Enter")],
         (Device::Keyboard, Use::Default) => &[Cap("Del")],
         (Device::Keyboard, Use::Back) => &[Cap("Backspace")],
         (Device::Keyboard, Use::Sections) => &[Cap("Q"), Cap("E")],
-        (Device::PlayStation, Use::Ok) => &[Shape("cross")],
-        (Device::PlayStation, Use::Default) => &[Shape("square")],
-        (Device::PlayStation, Use::Back) => &[Shape("ring")],
+        (Device::PlayStation, Use::Ok) => &[Shape(Mark::Cross)],
+        (Device::PlayStation, Use::Default) => &[Shape(Mark::Square)],
+        (Device::PlayStation, Use::Back) => &[Shape(Mark::Circle)],
         (Device::PlayStation, Use::Sections) => &[Cap("L1"), Cap("R1")],
         (Device::Xbox, Use::Ok) | (Device::Nintendo, Use::Back) => &[Letter("A")],
         (Device::Xbox, Use::Back) | (Device::Nintendo, Use::Ok) => &[Letter("B")],
@@ -470,400 +524,671 @@ fn keys(device: Device, what: Use) -> &'static [Key] {
     }
 }
 
-/// Has the pictures of the first view and all of `scenes` made, so that they are there when the menu opens. Not before the
-/// size of the game's window is known.
-pub(crate) fn prepare(api: &Api, stand: Stand, view: &View, scenes: &[&'static str]) {
-    let Some(size) = measured() else { return };
-    let pen = Pen::new(api, stand, size);
-    let px = |units: f32| (units * pen.k).round() as u32;
-    for scene in view.scene.iter().chain(scenes.iter().filter(|_| view.scene.is_some())) {
-        art::get(api, &Picture::File(scene, pen.mirror), px(SCENE));
-    }
-    if art::writes(&view.title) {
-        art::get(api, &Picture::Title(view.title.clone()), px(title_size(&view.title, view.badge.is_some()) * art::TITLE_HIGH));
-    }
-    for (name, high) in [("left", 22.0), ("right", 22.0), ("open-pink", 24.0), ("open-cyan", 24.0), ("open-white", 24.0)] {
-        art::get(api, &Picture::File(name, pen.mirror), px(high));
-    }
-    for (name, high) in [("cross", 22.0), ("square", 22.0), ("ring", 22.0), ("disc", 30.0), ("star-pink", 22.0), ("star-cyan", 22.0), ("star-white", 22.0)] {
-        art::get(api, &Picture::File(name, false), px(high));
-    }
-    if let Some(badge) = view.badge {
-        art::get(api, &Picture::File(badge, false), px(60.0));
-    }
+/// What turns the menu's slow motion off and on, on this device. None: nothing on it does.
+fn slow_key<'a>(device: Device, slow: &'a Slow) -> Option<Key<'a>> {
+    use Key::*;
+    Some(match (device, slow.button) {
+        (Device::Keyboard, _) => return Some(Cap(&slow.key)).filter(|_| !slow.key.is_empty()),
+        (Device::PlayStation, pad::Y) => Shape(Mark::Triangle),
+        (Device::Xbox, pad::Y) => Letter("Y"),
+        (Device::Nintendo, pad::Y) => Letter("X"),
+        (Device::PlayStation, pad::L3) => Cap("L3"),
+        (Device::PlayStation, pad::R3) => Cap("R3"),
+        (_, pad::L3) => Cap("LS"),
+        (_, pad::R3) => Cap("RS"),
+        (Device::PlayStation, pad::SHARE) => Cap("Create"),
+        (Device::Xbox, pad::SHARE) => Cap("View"),
+        (Device::Nintendo, pad::SHARE) => Cap("\u{2212}"),
+        (Device::PlayStation, pad::TOUCH) => Cap("Touchpad"),
+        _ => return None,
+    })
 }
 
-/// The size of the title's font: smaller where the title is long.
-pub(crate) fn title_size(title: &str, badge: bool) -> f32 {
-    /// The room above the baseline, to the line above the title.
-    const ABOVE: f32 = 80.0;
-    let room = if badge { BESIDE_BADGE } else { RIGHT - LEFT };
-    104.0f32.min(room / art::title_width(title).max(0.1)).min(ABOVE / art::title_top(title).max(0.1))
+/// Has the pictures of a view made, with the keys of every device, so that they are there when the menu opens. Not before
+/// the size of the game's window is known.
+pub(crate) fn prepare(api: &Api, stand: Stand, view: &View) {
+    let Some(window) = measured() else { return };
+    let pen = Pen { dry: true, ..Pen::new(api, stand, window, view) };
+    paint(&pen, stand.alpha, Device::Keyboard, view);
+    for device in [Device::PlayStation, Device::Xbox, Device::Nintendo] {
+        status(&pen, view, device);
+        foot(&pen, view, device);
+    }
 }
 
 pub(crate) fn draw(api: &Api, stand: Stand, device: Device, view: &View) {
-    /// The scene shown last. It stays until the picture of another one is made.
-    static SHOWN: Mutex<Option<&'static str>> = Mutex::new(None);
-    let pen = Pen::new(api, stand, measured().unwrap_or((1920.0, 1080.0)));
-    let mut last = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let made = |s: &&'static str| art::get(api, &Picture::File(s, pen.mirror), (SCENE * pen.k).round() as u32).is_some();
-    let scene = view.scene.and_then(|s| Some(s).filter(made).or_else(|| last.filter(made)));
-    *last = scene.or(*last);
-    // Without a picture the left side is a plain column.
-    let (scene, shown) = (scene.map(|s| Picture::File(s, pen.mirror)), scene.is_some());
-    if shown {
-        pen.rounded(0.0, WIDE, (true, true), BACK, stand.alpha);
+    /// The title shown last, its size and whether it gave light.
+    static LAST: Mutex<(String, f32, bool)> = Mutex::new((String::new(), 0.0, false));
+    let pen = Pen::new(api, stand, measured().unwrap_or(USUAL), view);
+    paint(&pen, stand.alpha, device, view);
+    // The titles of the pages that can be opened from this one are made ahead.
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if (last.0.as_str(), last.1, last.2) != (view.title.as_str(), pen.card.k, pen.neon) {
+        *last = (view.title.clone(), pen.card.k, pen.neon);
+        let pen = Pen { dry: true, ..pen };
+        view.next.iter().for_each(|title| head(&pen, title, view.sign));
+    }
+}
+
+fn paint(pen: &Pen, alpha: u32, device: Device, view: &View) {
+    ground(pen, alpha);
+    head(pen, &view.title, view.sign);
+    status(pen, view, device);
+    sections(pen, view);
+    said(pen, view);
+    rows(pen, view);
+    help(pen, view);
+    foot(pen, view, device);
+}
+
+/// The card itself. The steps of its corners are below the tube.
+fn ground(pen: &Pen, alpha: u32) {
+    let (w, h, round) = (pen.card.wide, pen.card.high, pen.px(art::ROUND));
+    let rgba = INK << 8 | alpha;
+    let step = pen.card.k.round().max(1.0);
+    let steps = (round / step).ceil();
+    for i in 0..steps as u32 {
+        let (from, to) = (i as f32 * step, ((i + 1) as f32 * step).min(round));
+        let off = (round - (round * round - (round - (from + to) / 2.0).powi(2)).max(0.0).sqrt()).round();
+        pen.fill(off, from, w - 2.0 * off, to - from, rgba);
+        pen.fill(off, h - to, w - 2.0 * off, to - from, rgba);
+    }
+    pen.fill(0.0, round, w, h - 2.0 * round, rgba);
+}
+
+// ---- The title --------------------------------------------------------------
+
+/// How a title stands on the card's edge.
+#[derive(Clone, PartialEq, Debug)]
+struct Head {
+    /// Its lines, their size, where the first one begins and the line it is written on.
+    lines: Vec<String>,
+    size: f32,
+    x: f32,
+    base: f32,
+    /// In the font of the titles.
+    drawn: bool,
+    /// The ends of the tube on both sides of it, from the card's left edge.
+    gap: [f32; 2],
+    /// The width of the sign beside it.
+    sign: Option<u16>,
+}
+
+/// The largest size of a title, where it is and that of one in two lines.
+const TITLE: f32 = 158.0;
+const TITLE_BASE: f32 = 79.0;
+const TITLE_TWO: f32 = 84.0;
+/// Where its first letter begins, and where the last one ends at most: beside the sign, and without it.
+const TITLE_LEFT: f32 = 68.0;
+const TITLE_ENDS: [f32; 2] = [387.0, 438.0];
+/// How much further one may go that has its full size then.
+const TITLE_MORE: f32 = 6.0;
+/// The middle of the sign and its width.
+const SIGN: (f32, f32, u16) = (434.8, 58.8, 66);
+/// The least distance of a letter from the ends of the tube.
+const APART: f32 = 18.0;
+
+impl Head {
+    /// The best of the ways to write it: in one line or two, with the sign or without.
+    fn new(title: &str, sign: bool, mirror: bool) -> Self {
+        if !art::writes(title) {
+            return Self::plain(title, sign);
+        }
+        let breaks = title.match_indices(' ').map(|(at, _)| vec![&title[..at], &title[at + 1..]]);
+        let ways = std::iter::once(vec![title]).chain(breaks);
+        let mut best: Option<(f32, Self)> = None;
+        for lines in ways {
+            let inks: Vec<_> = lines.iter().filter_map(|l| art::title_ink(l, f32::MIN, f32::MAX)).collect();
+            if inks.len() < lines.len() {
+                continue;
+            }
+            let two = lines.len() > 1;
+            let wide = inks.iter().map(|ink| ink[1] - inks[0][0]).fold(0.1, f32::max);
+            for beside in [true, false] {
+                if beside && !sign {
+                    continue;
+                }
+                let room = TITLE_ENDS[usize::from(!beside)] - TITLE_LEFT;
+                // The first line reaches as far above the card as there is room.
+                let (most, more) = if two { (TITLE_TWO, 0.0) } else { (TITLE, TITLE_MORE) };
+                let size = if most * wide <= room + more { most } else { room / wide };
+                let base = if two { 26.0 } else { TITLE_BASE - 0.36 * (TITLE - size) };
+                let size = size.min((base + ABOVE) / inks[0][2].max(0.1));
+                let worth = size * if beside { 1.25 } else { 1.0 } * if two { 0.87 } else { 1.0 };
+                if best.as_ref().is_none_or(|b| worth > b.0) {
+                    let lines: Vec<String> = lines.iter().map(|&l| l.to_owned()).collect();
+                    let (x, gap) = (TITLE_LEFT - inks[0][0] * size, [0.0; 2]);
+                    best = Some((worth, Self { lines, size, x, base, drawn: true, gap, sign: beside.then_some(SIGN.2) }));
+                }
+            }
+        }
+        let Some((_, mut head)) = best else { return Self::plain(title, sign) };
+        head.gap = head.gap(mirror);
+        head
+    }
+
+    /// Where the tube has to end on both sides: apart from all letters that cross it.
+    fn gap(&self, mirror: bool) -> [f32; 2] {
+        const TUBE: f32 = 2.0;
+        let ink = |from: f32, to: f32| {
+            let of = |(i, line): (usize, &String)| {
+                let base = self.base + art::TITLE_LINE * self.size * i as f32;
+                let ink = art::title_ink(line, (base - to) / self.size, (base - from) / self.size)?;
+                Some([self.x + ink[0] * self.size, self.x + ink[1] * self.size])
+            };
+            self.lines.iter().enumerate().filter_map(of).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+        };
+        let all = ink(f32::MIN, f32::MAX).unwrap_or([TITLE_LEFT; 2]);
+        // Mirrored, the tube is, and the letters are not: apart from all of them.
+        let near = if mirror { Some(all) } else { ink(TUBE - APART, TUBE + APART) }.unwrap_or([all[0] + APART, all[0]]);
+        let end = near[1].max(all[1] - APART - 34.0 * self.size / TITLE) + APART;
+        [near[0] - APART, end].map(|x| x.clamp(art::ROUND + 6.0, WIDE - art::ROUND - 6.0).round())
+    }
+
+    /// In the font of all other texts.
+    fn plain(title: &str, sign: bool) -> Self {
+        let room = TITLE_ENDS[usize::from(!sign)] - TITLE_LEFT;
+        let one = fit(title, 74.0, room);
+        let (lines, size) = if one >= 36.0 { (vec![title.to_owned()], one) } else { flow_in(title, 46.0, room, 94.0, 1.0) };
+        let wide = lines.iter().map(|l| wide(l) * size).fold(0.0, f32::max);
+        let base = if lines.len() > 1 { 12.0 } else { 18.0 };
+        Self { lines, size, x: TITLE_LEFT - 4.0, base, drawn: false, gap: [TITLE_LEFT - 4.0 - APART, TITLE_LEFT + wide.min(room) + 4.0].map(f32::round), sign: sign.then_some(SIGN.2) }
+    }
+}
+
+/// The light behind the title, the tube around the card, the title and the sign.
+fn head(pen: &Pen, title: &str, sign: Option<Sign>) {
+    type Known = HashMap<(String, bool, bool), Arc<Head>>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let sign = sign.filter(|_| pen.neon);
+    let head = if pen.api.has_images() {
+        let of = (title.to_owned(), sign.is_some(), pen.mirror);
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry(of).or_insert_with(|| Arc::new(Head::new(title, sign.is_some(), pen.mirror))).clone()
     } else {
-        pen.rounded(0.0, COLUMN, (true, false), PLAIN, stand.alpha.max(0xD0));
-        pen.rounded(COLUMN, WIDE - COLUMN, (false, true), BACK, stand.alpha);
-    }
-    rows(&pen, view, if shown { SLANT.1 } else { COLUMN });
-    match &scene {
-        Some(scene) if shown => _ = pen.image(scene, 0.0, 0.0, SCENE),
-        _ => pen.rect(COLUMN - RIM, 0.0, RIM, HIGH, WHITE, 0xFF),
-    }
-    sections(&pen, view, shown);
-    head(&pen, view);
-    if let Some(g) = &view.graph {
-        graph(&pen, g);
-    }
-    help(&pen, view);
-    foot(&pen, view, device);
-}
-
-/// The mod's name, the sections and the status, over the picture.
-fn sections(pen: &Pen, view: &View, picture: bool) {
-    pen.text(view.name, 36.0, 45.0, fit(view.name, 19.0, 258.0), 0xE3ECFF, Align::Left);
-    let high = if view.sections.len() > 4 { 44.0 } else { 48.0 };
-    let mut at = 84.0;
-    for (i, section) in view.sections.iter().enumerate() {
-        let open = i == view.section;
-        let (size, tall) = if open { (33.0, 52.0) } else { (25.0, high) };
-        let mid = at + tall / 2.0;
-        let band = open && view.choosing;
-        // How far the column reaches at the lower end of this one.
-        let end = if picture { SLANT.0 - (SLANT.0 - SLANT.1) * (at + tall) / SCENE - 14.0 } else { COLUMN - RIM };
-        if band {
-            pen.rect(0.0, at, end, tall, BAND, 0xFF);
-        }
-        let size = fit(&section.name, size, end - 36.0 - 34.0);
-        pen.text(&section.name, 36.0, mid, size, if open { WHITE } else { 0xFFC4EC }, Align::Left);
-        if let Some(star) = section.star {
-            pen.star(star, 36.0 + wide(&section.name) * size + 10.0, mid, band);
-        }
-        at += tall;
-    }
-    let from = match view.light {
-        Some(rgb) => {
-            pen.rect(38.0, 724.5, 34.0, 9.0, INK, 0xFF);
-            pen.rect(36.0, 722.5, 34.0, 9.0, rgb, 0xFF);
-            82.0
-        }
-        None => 36.0,
+        Arc::new(Head::plain(title, false))
     };
-    let room = SLANT.1 - from - 8.0;
-    let (lines, size) = one_or_two(&view.status, 18.0, room);
-    let first = 727.0 - 0.6 * size * (lines.len() as f32 - 1.0);
+    if pen.neon {
+        pen.show(&Picture::Light, 0.0, 0.0, 1.0);
+    }
+    tube(pen, head.gap);
+    if let (Some(sign), Some(size)) = (sign, head.sign) {
+        pen.show(&Picture::Sign(sign, size), SIGN.0, SIGN.1, 1.0);
+    }
+    if head.drawn {
+        let picture = Picture::Title(head.lines.join("|"), (head.size * 10.0) as u16, pen.neon);
+        // Until it is made there is none. Where it cannot be, it is a text as all others.
+        if pen.show(&picture, head.x, head.base, 1.0) || art::coming(pen.api, &picture, pen.card.k, false) {
+            return;
+        }
+    }
+    let plain = if head.drawn { &Head::plain(title, sign.is_some()) } else { &*head };
+    for (i, line) in plain.lines.iter().enumerate() {
+        let (x, mid) = (plain.x, plain.base + plain.size * i as f32);
+        let width = wide(line) * plain.size;
+        pen.haze(x + width / 2.0, mid, width, 2.6 * plain.size, Hue::Pink, 0.6);
+        pen.around(line, x, mid, plain.size, PINK_LIGHT, 0x24, Align::Left, 4.0);
+        pen.around(line, x, mid, plain.size, 0xFF49BB, 0x50, Align::Left, 1.8);
+        pen.text(line, x, mid, plain.size, PINK, Align::Left);
+    }
+}
+
+/// The parts of the tube around the card: its corners, the upper two with their ends, and the sides between them.
+fn parts(pen: &Pen, gap: [f32; 2]) -> Option<([Image; 4], [Image; 3])> {
+    let get = |part| pen.get(&Picture::Frame(part, pen.neon));
+    // All of them are asked for, also where one is not there yet.
+    let corners = [Part::TopLeft(gap[0] as u16), Part::TopRight((WIDE - gap[1]) as u16), Part::BottomLeft, Part::BottomRight].map(get);
+    let sides = [Part::Left, Part::Right, Part::Bottom].map(get);
+    let ([Some(a), Some(b), Some(c), Some(d)], [Some(left), Some(right), Some(bottom)]) = (corners, sides) else { return None };
+    Some(([a, b, c, d], [left, right, bottom]))
+}
+
+/// The tube around the card, open between these two places at the top. Until that is made it stays as it was before.
+fn tube(pen: &Pen, gap: [f32; 2]) {
+    static LAST: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = parts(pen, gap);
+    if pen.dry {
+        return;
+    }
+    if now.is_some() {
+        *last = Some(gap);
+    }
+    let Some(([a, b, c, d], [left, right, bottom])) = now.or_else(|| parts(pen, (*last)?)) else {
+        return outline(pen, gap);
+    };
+    let (w, h) = (pen.card.wide, pen.card.high);
+    for (image, x, y) in [(a, 0.0, 0.0), (b, w, 0.0), (c, 0.0, h), (d, w, h)] {
+        pen.stretched(image, x - image.left as f32, y - image.top as f32, image.wide as f32, image.high as f32, 1.0);
+    }
+    let below = |image: Image| image.high as f32 - image.top as f32;
+    pen.stretched(left, -left.left as f32, below(a), left.wide as f32, h - c.top as f32 - below(a), 1.0);
+    pen.stretched(right, w - right.left as f32, below(b), right.wide as f32, h - d.top as f32 - below(b), 1.0);
+    let from = c.wide as f32 - c.left as f32;
+    pen.stretched(bottom, from, h - bottom.top as f32, w - d.left as f32 - from, bottom.high as f32, 1.0);
+}
+
+/// The same as a plain line, without pictures.
+fn outline(pen: &Pen, gap: [f32; 2]) {
+    let (w, h, round) = (pen.card.wide, pen.card.high, pen.px(art::ROUND));
+    let line = pen.px(2.0).max(1.0);
+    let rgba = TUBE << 8 | 0xFF;
+    let off = |i: f32| (round - (round * round - (round - i - 0.5).powi(2)).max(0.0).sqrt()).round();
+    for i in 0..round as u32 {
+        let i = i as f32;
+        // As far as the line above ends, so that there is no gap between them.
+        let wide = if i < 1.0 { round - off(i) } else { (off(i - 1.0) - off(i)).max(line) };
+        for (x, y) in [(off(i), i), (w - off(i) - wide, i), (off(i), h - i - 1.0), (w - off(i) - wide, h - i - 1.0)] {
+            pen.fill(x, y, wide, 1.0, rgba);
+        }
+    }
+    let [from, to] = gap.map(|x| pen.px(x));
+    for (x, y, wide, high) in [(round, 0.0, from - round, line), (to, 0.0, w - round - to, line), (round, h - line, w - 2.0 * round, line), (0.0, round, line, h - 2.0 * round), (w - line, round, line, h - 2.0 * round)] {
+        pen.fill(x, y, wide, high, rgba);
+    }
+}
+
+// ---- The lines below it -----------------------------------------------------
+
+/// The weather and the season, in as few lines as there is room for, and at their end what turns slow motion off and on: lit while it is on.
+fn status(pen: &Pen, view: &View, device: Device) {
+    const SIZE: f32 = 17.0;
+    const SMALL: f32 = 14.5;
+    const GAP: f32 = 22.0 / SIZE;
+    /// The size of the hint, its cap's name, and what is free before it and after its mark.
+    const HINT: f32 = 15.0;
+    const NAME: f32 = 14.0;
+    const BEFORE: f32 = 18.0;
+    const AFTER: f32 = 7.0;
+    let room = RIGHT - LEFT;
+    let wide_of = |parts: &[String]| parts.iter().map(|p| wide(p)).sum::<f32>() + GAP * parts.len().saturating_sub(1) as f32;
+    let line = |parts: &[String], mid: f32, size: f32| {
+        parts.iter().fold(LEFT, |x, part| {
+            pen.text(part, x, mid, size, CALM, Align::Left);
+            x + (wide(part) + GAP) * size
+        });
+    };
+    let [now, when] = &view.status;
+    let all = [now.as_slice(), when].concat();
+    let slow = view.slow.as_ref().and_then(|slow| slow_key(device, slow).map(|key| (slow, key)));
+    let mark = slow.map_or(0.0, |(_, key)| if let Key::Cap(name) = key { (wide(name) * NAME + 14.0).max(25.0).round() } else { 24.0 });
+    let taken = slow.map_or(0.0, |(slow, _)| BEFORE + mark + AFTER + wide(&slow.name) * HINT);
+    let hint = |mid: f32| {
+        let Some((slow, key)) = slow else { return };
+        let x = RIGHT - taken + BEFORE;
+        hint(pen, key, x, mid, mark, NAME);
+        if slow.on {
+            pen.haze(RIGHT - wide(&slow.name) * HINT / 2.0, mid, wide(&slow.name) * HINT + 8.0, 40.0, Hue::Aqua, 0.4);
+        }
+        pen.text(&slow.name, RIGHT, mid, HINT, if slow.on { AQUA } else { UNLIT }, Align::Right);
+    };
+    let fits = |parts: &[String], taken: f32| (room - taken) / wide_of(parts).max(0.1);
+    let (one, two) = (fits(&all, taken), fits(now, 0.0).min(fits(when, taken)));
+    if one >= if slow.is_some() { SMALL } else { SIZE } {
+        line(&all, STATUS, one.min(SIZE));
+        hint(STATUS);
+    } else if two >= SMALL {
+        let size = two.min(SIZE - 1.0);
+        line(now, STATUS - 9.5, size);
+        line(when, STATUS + 9.5, size);
+        hint(STATUS + 9.5);
+    } else if fits(&all, 0.0) >= SIZE {
+        line(&all, STATUS, SIZE);
+    } else if fits(now, 0.0).min(fits(when, 0.0)) >= SMALL {
+        let size = fits(now, 0.0).min(fits(when, 0.0)).min(SIZE - 1.0);
+        line(now, STATUS - 9.5, size);
+        line(when, STATUS + 9.5, size);
+    } else {
+        let (lines, size) = flow_in(&all.join("   "), SMALL, room, 48.0, 1.25);
+        let first = STATUS + 1.0 - 0.625 * size * (lines.len() as f32 - 1.0);
+        for (i, text) in lines.iter().enumerate() {
+            pen.text(text.trim(), LEFT, first + 1.25 * size * i as f32, fit(text, size, room), CALM, Align::Left);
+        }
+    }
+}
+
+/// The sections side by side, the open one lit. Where the selection is among them, it stands in the tube.
+fn sections(pen: &Pen, view: &View) {
+    const SIZE: f32 = 18.0;
+    /// The least room between two, that of a mark after one, and the height of the tube around the one selected.
+    const BETWEEN: f32 = 14.0;
+    const DOT: f32 = 14.0;
+    const PILL: u16 = 34;
+    let Some(gaps) = view.sections.len().checked_sub(1) else { return };
+    let dot = |s: &Section| if s.star.is_some() { DOT } else { 0.0 };
+    let (names, dots) = view.sections.iter().fold((0.0, 0.0), |(names, dots), s| (names + wide(&s.name), dots + dot(s)));
+    let size = SIZE.min((RIGHT - LEFT - dots - BETWEEN * gaps as f32) / names.max(0.1));
+    let gap = (RIGHT - LEFT - dots - names * size) / gaps.max(1) as f32;
+    let mut x = LEFT;
+    for (i, section) in view.sections.iter().enumerate() {
+        let (open, width) = (i == view.section, wide(&section.name) * size);
+        if open && view.choosing {
+            let out = OUT.min(gap * 0.6);
+            tubed(pen, x - out, TABS, width + dot(section) + 2.0 * out, PILL, true);
+        }
+        if open {
+            pen.haze(x + width / 2.0, TABS, width + 8.0, 50.0, Hue::Pink, 0.5);
+            pen.around(&section.name, x, TABS, size, PINK_LIGHT, 0x14, Align::Left, 1.8);
+            pen.around(&section.name, x, TABS, size, 0xFF5CC0, 0x28, Align::Left, 0.8);
+        }
+        pen.text(&section.name, x, TABS, size, if open { 0xFFE6F6 } else { TAB }, Align::Left);
+        if let Some(star) = section.star {
+            mark(pen, star, x + width + 9.0, TABS);
+        }
+        x += width + dot(section) + gap;
+    }
+}
+
+/// The tube around what is selected, or what stands in its place while there is no picture.
+fn tubed(pen: &Pen, x: f32, mid: f32, wide: f32, high: u16, lit: bool) {
+    let (top, wide) = (mid - f32::from(high) / 2.0, wide.round());
+    if !pen.show(&Picture::Pill { wide: wide as u16, high, lit, glow: pen.neon }, x, top, 1.0) {
+        let high = f32::from(high);
+        if lit {
+            pen.rect(x, top, wide, high, PINK_LIGHT, 0x30);
+        }
+        pen.edges(x, top, wide, high, 2.0, if lit { PINK } else { UNLIT });
+    }
+}
+
+/// The dot after what is new or changed.
+fn mark(pen: &Pen, star: Star, x: f32, mid: f32) {
+    let (hue, rgb) = if star == Star::New { (Hue::Aqua, 0xE6FFFE) } else { (Hue::Pink, 0xFF7ACB) };
+    if !pen.show(&Picture::Dot(hue), x, mid + 1.0, 1.0) {
+        pen.rect(x - 3.0, mid - 2.0, 6.0, 6.0, rgb, 0xFF);
+    }
+}
+
+/// Where the first line of the rows' part begins.
+fn top(view: &View) -> f32 {
+    if view.sections.is_empty() { TOP_ALONE } else { TOP }
+}
+
+/// The height of the card: without sections only as much as its rows need.
+fn high(view: &View) -> f32 {
+    if view.sections.is_empty() {
+        let rows: f32 = view.rows.iter().map(|r| natural(r, false)).sum();
+        (from(view) + rows + MORE + BOTTOM_ALONE).min(HIGH)
+    } else {
+        HIGH
+    }
+}
+
+/// Where the rows begin.
+fn from(view: &View) -> f32 {
+    top(view) + view.said.as_ref().map_or(0.0, |s| said_high(&s.0))
+}
+
+/// The size of what is said above the rows, and the distance of its lines in parts of that.
+const SAID: f32 = 16.0;
+const SAID_STEP: f32 = 1.3;
+
+fn said_lines(text: &str) -> (Vec<String>, f32) {
+    flow_in(text, SAID, RIGHT - LEFT, 4.0 * SAID * SAID_STEP, SAID_STEP)
+}
+
+/// How much room is taken by what is said above the rows.
+fn said_high(text: &str) -> f32 {
+    let (lines, size) = said_lines(text);
+    if lines.is_empty() { 0.0 } else { lines.len() as f32 * size * SAID_STEP + 8.0 }
+}
+
+fn said(pen: &Pen, view: &View) {
+    let Some((text, tone)) = &view.said else { return };
+    let (lines, size) = said_lines(text);
     for (i, line) in lines.iter().enumerate() {
-        pen.text(line, from, first + 1.2 * size * i as f32, fit(line, size, room), WHITE, Align::Left);
+        pen.text(line, LEFT, top(view) + (i as f32 + 0.5) * size * SAID_STEP, fit(line, size, RIGHT - LEFT), tone.rgb(), Align::Left);
     }
 }
 
-/// The line above the title, the title, and the badge beside it.
-fn head(pen: &Pen, view: &View) {
-    let room = if view.badge.is_some() { BESIDE_BADGE } else { RIGHT - LEFT };
-    // Broken in two where it would get smaller than this.
-    const SMALL: f32 = 14.0;
-    let size = fit(&view.crumb, 20.0, RIGHT - LEFT);
-    let (lines, size) = if size < SMALL { in_two(&view.crumb, SMALL, RIGHT - LEFT) } else { (vec![view.crumb.clone()], size) };
-    let first = if lines.len() > 1 { 30.0 } else { 39.0 };
-    for (i, line) in lines.iter().enumerate() {
-        pen.text(line, LEFT, first + 18.0 * i as f32, size, Tone::Cyan.rgb(), Align::Left);
-    }
-    const BASE: f32 = 134.6;
-    let size = title_size(&view.title, view.badge.is_some());
-    let (picture, high) = (Picture::Title(view.title.clone()), size * art::TITLE_HIGH);
-    let drawn = art::writes(&view.title) && pen.image(&picture, LEFT - 6.0 - art::TITLE_LEFT * size, BASE - art::TITLE_BASE * size, high).is_some();
-    // In letters the font of the titles does not have, and where it gets no picture. Else it comes with its picture.
-    if !drawn && !(art::writes(&view.title) && art::coming(pen.api, &picture, (high * pen.k).round() as u32)) {
-        pen.text(&view.title, LEFT, 104.0, fit(&view.title, 62.0, room), TITLE, Align::Left);
-    }
-    if let Some(badge) = view.badge {
-        pen.image(&Picture::File(badge, false), 960.0, 74.0, 60.0);
-    }
-    let (lines, size) = said(view);
-    let first = if lines.len() > 1 { 178.0 } else { 188.0 };
-    for (i, (line, tone)) in lines.iter().enumerate() {
-        pen.text(line, LEFT, first + SAID * i as f32, fit(line, size, RIGHT - LEFT), tone.rgb(), Align::Left);
-    }
-}
+// ---- The rows ---------------------------------------------------------------
 
-/// Whether the rows have more than one line.
-fn tall(view: &View) -> bool {
-    view.rows.iter().any(|r| !r.under.is_empty())
-}
-
-/// The lines between the title and the rows, and their size: two at most, above rows with a second line up to six.
-fn said(view: &View) -> (Vec<(String, Tone)>, f32) {
-    let Some((text, tone)) = &view.said else { return (Vec::new(), 0.0) };
-    let (mut lines, size) = if tall(view) { (flow(text, 18.0, RIGHT - LEFT), 18.0) } else { in_two(text, 18.0, RIGHT - LEFT) };
-    lines.truncate(if tall(view) { 6 } else { 2 });
-    (lines.into_iter().map(|line| (line, *tone)).collect(), size)
-}
+/// The distance of the lines below a label, in parts of their size.
+const UNDER: f32 = 1.3;
 
 /// What stands below a label, and the size of these lines.
 fn under(text: &str) -> (Vec<String>, f32) {
-    one_or_two(text, 19.0, RIGHT - LEFT)
+    flow_in(text, 16.0, RIGHT - LEFT, 2.0 * 16.0 * UNDER, UNDER)
 }
 
-/// The rows, whose bands begin at `from`: below the picture's edge, which is drawn over them.
-fn rows(pen: &Pen, view: &View, from: f32) {
-    let top = if view.said.is_some() { TOP_SAID + SAID * said(view).0.len().saturating_sub(2) as f32 } else { TOP };
-    let n = view.rows.len().max(1) as f32;
+/// The height of a row where there is room for all. `page`: it is one of those below the line.
+fn natural(row: &Line, page: bool) -> f32 {
+    match page {
+        _ if !row.under.is_empty() => 52.0 + under(&row.under).0.len() as f32 * 16.0 * UNDER,
+        true => ROW_OPENS,
+        false => ROW,
+    }
+}
+
+/// The middle and the height of each row, and where a line stands before those that open pages.
+fn places(view: &View, from: f32, to: f32) -> (Vec<(f32, f32)>, Option<f32>) {
+    let n = view.rows.len();
+    // The pages below everything else.
+    let pages = n - view.rows.iter().rev().take_while(|r| r.kind == Kind::Opens).count();
+    let rule = Some(pages).filter(|&at| view.whole && at > 0 && at < n);
+    let sel = view.sel.filter(|_| !view.choosing);
+    let natural = |i: usize| natural(&view.rows[i], rule.is_some_and(|at| i >= at));
+    let spare = MORE + rule.map_or(0.0, |_| RULE);
+    let all: f32 = (0..n).map(natural).sum();
+    let part = ((to - from - spare) / all.max(1.0)).min(1.0);
+    let (mut y, mut line) = (from, None);
+    let places = (0..n).map(|i| {
+        if rule == Some(i) {
+            line = Some(y + RULE / 2.0);
+            y += RULE;
+        }
+        let high = natural(i) * part;
+        let whole = high + if sel == Some(i) { MORE } else { 0.0 };
+        y += whole;
+        (y - whole / 2.0, high)
+    });
+    (places.collect(), line)
+}
+
+fn rows(pen: &Pen, view: &View) {
+    let (places, rule) = places(view, from(view), pen.high() - if view.sections.is_empty() { BOTTOM_ALONE } else { BOTTOM });
+    if let Some(y) = rule {
+        pen.rect(LEFT, y, RIGHT - LEFT, 1.0, LINE, 0xFF);
+    }
+    let scales = scales(view);
     // What stands below the labels has the same size in all rows.
     let unders: Vec<_> = view.rows.iter().map(|r| under(&r.under)).collect();
     let small = unders.iter().map(|u| u.1).fold(f32::MAX, f32::min);
-    let high = match () {
-        _ if view.graph.is_some() => ROW_GRAPH,
-        _ if unders.iter().any(|u| u.0.len() > 1) => ((BOTTOM - top) / n).clamp(ROW_TALL, ROW_TALLER),
-        _ if tall(view) => ROW_TALL,
-        _ => ((BOTTOM - top) / n).min(ROW),
-    };
-    for (i, row) in view.rows.iter().enumerate() {
+    for (i, (row, &(mid, high))) in view.rows.iter().zip(&places).enumerate() {
         let sel = view.sel == Some(i) && !view.choosing;
-        let at = top + high * i as f32;
+        let lines = &unders[i].0;
         if sel {
-            pen.rect(from, at, WIDE - from, high, BAND, 0xFF);
-        } else if view.sel != Some(i + 1) || view.choosing {
-            pen.rect(LEFT, at + high - 1.0, RIGHT - LEFT, 0.7, 0x8AB0FF, 0x48);
+            let pill = if lines.is_empty() { if high >= ROW - 5.5 { PILL } else { PILL_LOW } } else { (high + 6.0) as u16 };
+            tubed(pen, LEFT - OUT, mid, WIDE - 2.0 * (LEFT - OUT), pill, !row.asleep);
         }
-        line(pen, view, row, at, high, sel);
-        let first = if unders[i].0.len() > 1 { 55.0 } else { 58.0 };
-        for (n, text) in unders[i].0.iter().enumerate() {
-            pen.text(text, LEFT, at + first + 21.0 * n as f32, fit(text, small, RIGHT - LEFT), if sel { WHITE } else { HELD_BACK }, Align::Left);
+        let step = small * UNDER;
+        let label = mid - step * lines.len() as f32 / 2.0;
+        line(pen, row, label, scales, sel);
+        for (n, text) in lines.iter().enumerate() {
+            pen.text(text, LEFT, label + 24.0 + step * n as f32, fit(text, small, RIGHT - LEFT), if sel { 0xF3D3E7 } else { TAB }, Align::Left);
         }
     }
 }
 
-fn line(pen: &Pen, view: &View, row: &Line, at: f32, high: f32, sel: bool) {
-    let size = 25.0f32.min(high * 0.56);
-    let mid = at + if row.under.is_empty() { high / 2.0 } else { 28.0 };
-    let from = LEFT + if row.kind == Kind::Inset { INSET } else { 0.0 };
-    if row.kind == Kind::Heading {
-        let size = size * 0.84;
-        pen.text(&row.label, from, mid + 3.0, fit(&row.label, size, RIGHT - from), Tone::Cyan.rgb(), Align::Left);
-        return;
-    }
-    let asleep = match (row.asleep, sel) {
-        (true, true) => Some(0xF7C3E2),
-        (true, false) => Some(0x7F90C4),
-        _ => None,
+/// Where the scales of all rows begin: behind the longest label of one that has a scale, if they have room there.
+fn scales(view: &View) -> f32 {
+    let ends = view.rows.iter().filter(|r| r.scale.is_some()).map(|r| LEFT + after(r) + wide(&r.label) * TEXT + BEFORE_BARS);
+    ends.filter(|&end| end < SCALES + 46.0).fold(SCALES, f32::max)
+}
+
+/// The least distance of the first tube of a scale from what stands before it.
+const BEFORE_BARS: f32 = 10.0;
+/// The size of the small word after a label.
+const NOTE: f32 = 14.0;
+
+/// The room of what stands behind a label.
+fn after(row: &Line) -> f32 {
+    let note = if row.note.is_empty() { 0.0 } else { wide(&row.note) * NOTE + 9.0 };
+    note + if row.star.is_some() { 19.0 } else { 0.0 }
+}
+
+fn line(pen: &Pen, row: &Line, mid: f32, scales: f32, sel: bool) {
+    // An arrow stands on both sides of a value that can be changed.
+    let arrow = if row.kind == Kind::Choice { 24.0 } else { 0.0 };
+    let gap = if row.value.is_empty() { 0.0 } else { 14.0 };
+    let room = VALUES - LEFT - after(row) - arrow - gap;
+    let size = TEXT.min(room / (wide(&row.label) + wide(&row.value)).max(0.1));
+    let value = VALUES - wide(&row.value) * size;
+    let asleep = if sel { TAB } else { UNLIT };
+    let label = match (row.asleep, sel) {
+        (true, _) => asleep,
+        (_, true) => WHITE,
+        _ => LABEL,
     };
-    let tone = asleep.unwrap_or(match () {
-        _ if row.kind == Kind::Clash => if sel { WARN_ON_BAND } else { Tone::Warn.rgb() },
-        _ if sel => WHITE,
-        _ if row.changed => Tone::Cyan.rgb(),
-        _ if row.kind == Kind::Opens => HELD_BACK,
-        _ => Tone::Pink.rgb(),
-    });
-    // The value, from the right; `end` is where the label has to stop.
-    let column = VALUES - view.column;
-    let mut end = RIGHT;
-    match row.kind {
-        _ if row.value.is_empty() && row.kind != Kind::Opens => {}
-        Kind::Opens => {
-            if row.asleep {
-                pen.text(&row.value, VALUES, mid, 20.0, tone, Align::Right);
-                end = VALUES - wide(&row.value) * 20.0;
-            } else {
-                let arrow = if sel { "open-white" } else if row.changed { "open-cyan" } else { "open-pink" };
-                if !pen.icon(arrow, 1040.0, mid, (18.0, 24.0), true) {
-                    pen.text("\u{203A}", 1040.0, mid - 3.0, 34.0, tone, Align::Middle);
-                }
-                let small = fit(&row.value, 20.0, view.column + ARROW);
-                pen.text(&row.value, VALUES, mid + 1.0, small, tone, Align::Right);
-                end = VALUES - wide(&row.value) * small;
-            }
-        }
-        _ => {
-            let sample = row.sample.map_or(0.0, |_| 34.0);
-            let size = fit(&row.value, size - 1.0, view.column - sample);
-            let middle = VALUES - view.column / 2.0;
-            pen.text(&row.value, middle + sample / 2.0, mid, size, tone, Align::Middle);
-            let x = middle + sample / 2.0 - wide(&row.value) * size / 2.0 - sample;
-            match row.sample {
-                Some(Sample::Colour(rgb)) => {
-                    pen.rect(x + 2.0, mid - 5.0, 24.0, 14.0, INK, 0xFF);
-                    // As faint as the texts of a row without effect.
-                    pen.rect(x, mid - 7.0, 24.0, 14.0, if row.asleep { half(rgb, BACK) } else { rgb }, 0xFF);
-                }
-                Some(Sample::Frame) => {
-                    for (x, y, w, h) in [(x, -7.0, 24.0, 2.0), (x, 5.0, 24.0, 2.0), (x, -5.0, 2.0, 10.0), (x + 22.0, -5.0, 2.0, 10.0)] {
-                        pen.rect(x, mid + y, w, h, tone, 0xFF);
-                    }
-                }
-                None => {}
-            }
-            if matches!(row.kind, Kind::Choice | Kind::Inset | Kind::Clash) {
-                end = column - ARROW;
-                if sel && !row.asleep {
-                    for (name, sign, x) in [("left", "<", column - ARROW / 2.0), ("right", ">", 1040.0)] {
-                        if !pen.icon(name, x, mid, (18.0, 22.0), true) {
-                            pen.text(sign, x, mid, 25.0, WHITE, Align::Middle);
-                        }
-                    }
-                }
-            } else {
-                end = middle - wide(&row.value) * size / 2.0;
-            }
-        }
-    }
-    // The label, a small word after it, its mark, and the bars of a scale where there is room for them.
-    let after = wide(&row.note) * 18.0 + if row.note.is_empty() { 0.0 } else { 10.0 } + if row.star.is_some() { 32.0 } else { 0.0 };
-    let size = fit(&row.label, size, end - from - after - 12.0);
-    pen.text(&row.label, from, mid, size, asleep.unwrap_or(WHITE), Align::Left);
-    let mut x = from + wide(&row.label) * size + 10.0;
+    pen.text(&row.label, LEFT, mid, size, label, Align::Left);
+    let mut x = LEFT + wide(&row.label) * size;
     if !row.note.is_empty() {
-        pen.text(&row.note, x, mid + 2.5, 18.0, asleep.unwrap_or(if sel { 0xFFE3F4 } else { Tone::Cyan.rgb() }), Align::Left);
-        x += wide(&row.note) * 18.0 + 10.0;
+        pen.text(&row.note, x + 9.0, mid + 2.0, NOTE, if row.asleep { asleep } else if sel { 0xE9B9D8 } else { TAB }, Align::Left);
+        x += 9.0 + wide(&row.note) * NOTE;
     }
     if let Some(star) = row.star {
-        pen.star(star, x, mid, sel);
-        x += 22.0;
+        mark(pen, star, x + 15.5, mid);
+        x += 19.0;
     }
-    if let Some((lit, many)) = row.scale.filter(|_| !row.asleep) {
-        bars(pen, x + 14.0, end - 6.0, mid, lit, many, sel);
+    if let Some(scale) = row.scale.filter(|_| !row.asleep) {
+        bars(pen, scale, x, mid, scales, sel);
     }
-}
-
-/// The colour in the middle of two others.
-fn half(a: u32, b: u32) -> u32 {
-    [16, 8, 0].iter().fold(0, |all, &at| all | ((a >> at & 255) + (b >> at & 255)).div_ceil(2) << at)
-}
-
-/// The bars of a scale, which end at `right`: narrower ones where there is little room, and none where those would reach over
-/// `left` too.
-fn bars(pen: &Pen, left: f32, right: f32, mid: f32, lit: usize, many: usize, sel: bool) {
-    let (sizes, step): ([(f32, f32); 3], f32) = match many {
-        0..=3 => ([(18.0, 4.0), (12.0, 4.0), (9.0, 4.0)], 7.0),
-        4..=10 => ([(9.0, 4.0), (6.0, 3.0), (4.0, 3.0)], 2.0),
-        _ => ([(6.0, 3.0), (4.0, 3.0), (4.0, 2.0)], 20.0 / (many - 1) as f32),
+    let lit = !row.asleep && !row.off;
+    if lit && !sel && row.kind != Kind::Opens && !row.value.is_empty() {
+        pen.haze(value + wide(&row.value) * size / 2.0, mid, wide(&row.value) * size, 40.0, Hue::Aqua, 0.26);
+    }
+    let tone = match (row.kind, sel) {
+        _ if row.asleep => asleep,
+        (_, true) => if lit { WHITE } else { 0xC99BBC },
+        _ if row.off => UNLIT,
+        (Kind::Opens, _) => LAVENDER,
+        _ => AQUA,
     };
-    let start = |(wide, gap): (f32, f32)| right - many as f32 * (wide + gap) + gap;
-    let Some((wide, gap)) = sizes.into_iter().find(|&size| many > 0 && start(size) >= left) else { return };
-    let from = start((wide, gap));
-    for i in 0..many {
-        let high = 26.0 - (many - 1 - i) as f32 * step;
-        let (x, y) = (from + i as f32 * (wide + gap), mid + 13.0 - high);
-        let rgb = match (i < lit, sel) {
-            (true, true) => WHITE,
-            (true, false) => LIT,
-            (false, true) => UNLIT_ON_BAND,
-            (false, false) => UNLIT,
-        };
-        pen.rect(x + 2.0, y + 2.0, wide, high, INK, 0xFF);
-        pen.rect(x, y, wide, high, rgb, 0xFF);
+    pen.text(&row.value, VALUES, mid, size, tone, Align::Right);
+    match row.kind {
+        Kind::Opens => {
+            let rgb = if row.asleep { UNLIT_BAR } else if sel { PINK } else { LAVENDER };
+            if !pen.show(&Picture::Chevron(rgb), RIGHT - 5.0, mid + 1.0, 1.0) {
+                pen.text("\u{203A}", RIGHT - 5.0, mid - 2.0, 26.0, rgb, Align::Middle);
+            }
+        }
+        Kind::Choice if sel && !row.asleep => {
+            for (picture, sign, x) in [(Picture::ArrowLeft, "<", value - 18.5), (Picture::ArrowRight, ">", VALUES + 18.5)] {
+                if !pen.show(&picture, x, mid + 1.0, 1.0) {
+                    pen.text(sign, x, mid, TEXT, PINK, Align::Middle);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-fn graph(pen: &Pen, graph: &Graph) {
-    const FROM: f32 = 518.0;
-    if let Some(pulled) = graph.pulled {
-        let x = LEFT + 304.0 * pulled.clamp(0.06, 0.94);
-        pen.text(&format!("{:.0}%", pulled * 100.0), x, FROM + 10.0, 18.0, WHITE, Align::Middle);
-        for i in 0..5 {
-            let half = 6.0 - 1.2 * i as f32;
-            pen.rect(x - half, FROM + 22.0 + 1.6 * i as f32, 2.0 * half, 1.6, TITLE, 0xFF);
+/// The tubes of a scale: closer together where there are many or the value is wide, and none where they would not even fit
+/// then or would reach over `left`.
+fn bars(pen: &Pen, scale: Scale, left: f32, mid: f32, from: f32, sel: bool) {
+    let room = VALUES - scale.widest * TEXT - 24.0 - 8.0 - from;
+    let gaps = scale.many.saturating_sub(1).max(1) as f32;
+    let step = BAR.min(room.min(BARS) / gaps);
+    if step < BAR_LEAST || left + BEFORE_BARS > from + 0.1 {
+        return;
+    }
+    // All of them the same whole pixels apart: the next lower number where the nearest one takes more than the room.
+    let near = pen.px(step) / pen.card.k;
+    let step = if near * gaps > room.min(BARS + 6.0) { (step * pen.card.k).floor() / pen.card.k } else { near };
+    let (lit, light) = if sel { (Hue::Pink, 0xFFB0E0) } else { (Hue::Aqua, AQUA) };
+    let hue = |i: usize| if i < scale.lit { lit } else { Hue::Unlit };
+    if pen.neon && scale.lit > 0 {
+        // Their light is below all of them. That of the lit ones falls on the others, too.
+        for i in 0..scale.many {
+            pen.show(&Picture::Around(lit), from + step * i as f32, mid, if i < scale.lit { 0.9 } else { 0.45 });
         }
     }
-    for (i, &force) in graph.force.iter().enumerate() {
-        let hit = graph.pulled.is_some_and(|p| p * 10.0 >= i as f32 + 0.5);
-        let high = if force > 0 { 12.0 + 3.5 * f32::from(force) } else { 6.0 };
-        let (x, y) = (LEFT + 31.0 * i as f32, FROM + 104.0 - high);
-        let rgb = match (force > 0, hit) {
-            (true, true) => LIT,
-            (false, true) => HELD_BACK,
-            _ => UNLIT,
-        };
-        pen.rect(x + 2.0, y + 2.0, 25.0, high, INK, 0xFF);
-        pen.rect(x, y, 25.0, high, rgb, 0xFF);
-    }
-    for (text, x, align) in [(&graph.ends[0], LEFT, Align::Left), (&graph.ends[1], LEFT + 304.0, Align::Right)] {
-        pen.text(text, x, FROM + 123.0, fit(text, 18.0, 148.0), HELD_BACK, align);
+    for i in 0..scale.many {
+        let x = from + step * i as f32;
+        if !pen.show(&Picture::Bar(hue(i)), x, mid, 1.0) {
+            pen.rect(x - 1.5, mid - 9.0, 3.0, 18.0, if i < scale.lit { light } else { UNLIT_BAR }, 0xFF);
+        }
     }
 }
 
-/// What the selected row does, below the rows or beside the graph.
+// ---- Below the rows ---------------------------------------------------------
+
+/// What the selected row does.
 fn help(pen: &Pen, view: &View) {
-    let (x, room, top, high) = if view.graph.is_some() { (722.0, 322.0, 512.0, 140.0) } else { (LEFT, RIGHT - LEFT + 8.0, 620.0, 72.0) };
+    const SIZE: f32 = 16.0;
+    const STEP: f32 = 23.0;
+    let [from, to] = HELP.map(|up| pen.high() - up);
     let (text, tone) = &view.help;
-    let tone = tone.unwrap_or(Tone::Text);
-    let mut size = 19.0f32;
+    let mut size = SIZE;
     let lines = loop {
-        let mut lines: Vec<_> = flow(text, size, room).into_iter().map(|l| (l, tone)).collect();
-        lines.extend(view.more.iter().flat_map(|(text, tone)| flow(text, size, room).into_iter().map(|l| (l, *tone))));
-        if lines.len() as f32 * size * 1.38 <= high || size <= 12.0 {
+        let mut lines: Vec<_> = flow(text, size, RIGHT - LEFT).into_iter().map(|l| (l, tone.unwrap_or(Tone::Plain))).collect();
+        lines.extend(view.more.iter().flat_map(|(text, tone)| flow(text, size, RIGHT - LEFT).into_iter().map(|l| (l, *tone))));
+        if lines.len() as f32 * size * 1.26 <= to - from || size <= SMALLEST {
             break lines;
         }
-        size -= 0.5;
+        size = (size - 0.5).max(SMALLEST);
     };
-    let step = size * 1.38;
-    let first = top + high / 2.0 - step * (lines.len() as f32 - 1.0) / 2.0;
+    // Up to two lines begin a little lower, with more between them.
+    let few = lines.len() <= 2;
+    let (first, step) = if few { (from + 18.0, STEP) } else { (from + 0.5 * (to - from) / lines.len() as f32, (to - from) / lines.len() as f32) };
     for (i, (line, tone)) in lines.iter().enumerate() {
-        pen.text(line, x, first + step * i as f32, fit(line, size, room), tone.rgb(), Align::Left);
+        pen.text(line, LEFT, first + step * i as f32, fit(line, size, RIGHT - LEFT), tone.rgb(), Align::Left);
     }
 }
 
 /// The keys of the device in use and what they do, and where the selection is in a long list.
 fn foot(pen: &Pen, view: &View, device: Device) {
-    const MID: f32 = 718.0;
-    const TEXT: f32 = 19.0;
-    let width = |key: &Key| match key {
-        Key::Cap(name) => (wide(name) * 16.0 + 16.0).max(27.0),
-        Key::Letter(_) => 28.0,
-        Key::Shape(_) => 21.0,
-    };
+    const SIZE: f32 = 15.0;
+    /// The size of a cap's name.
+    const NAME: f32 = 14.0;
+    /// Between two hints, at most and at least.
+    const GAPS: [f32; 2] = [20.0, 9.0];
+    let mid = pen.high() - KEYS;
     let place = view.place.map_or(String::new(), |(at, of)| format!("{at} / {of}"));
     let hints: Vec<_> = view.hints.iter().map(|(what, text)| (keys(device, *what), text)).collect();
-    let whole: f32 = hints.iter().map(|(keys, text)| keys.iter().map(|k| width(k) + 9.0).sum::<f32>() + wide(text) * TEXT).sum();
-    let room = RIGHT - LEFT - if place.is_empty() { 0.0 } else { wide(&place) * TEXT + 16.0 };
-    let gap = ((room - whole) / (hints.len().max(2) - 1) as f32).clamp(10.0, 26.0);
-    // In a language with long words all of it is written closer.
-    let k = (room / (whole + gap * hints.len().saturating_sub(1) as f32)).min(1.0);
+    let texts: f32 = hints.iter().map(|(_, text)| wide(text)).sum();
+    let gaps = hints.len().saturating_sub(1).max(1) as f32;
+    // In a language with long words they stand closer, then their texts are smaller, and at last the caps narrower.
+    let fitted = |least: f32, beside: f32, after: f32| {
+        let width = move |key: &Key| if let Key::Cap(name) = key { (wide(name) * NAME + beside).max(least).round() } else { 24.0 };
+        let marks: f32 = hints.iter().map(|(keys, _)| keys.iter().map(|k| width(k) + after).sum::<f32>()).sum();
+        let room = RIGHT - LEFT - marks - if place.is_empty() { 0.0 } else { wide(&place) * NAME + 14.0 };
+        let gap = ((room - texts * SIZE) / gaps).clamp(GAPS[1], GAPS[0]);
+        (width, after, gap, SIZE.min((room - gap * gaps) / texts.max(0.1)))
+    };
+    let usual = fitted(32.0, 16.0, 8.0);
+    let (width, after, gap, size) = if usual.3 < SMALLEST { fitted(25.0, 9.0, 6.0) } else { usual };
     let mut x = LEFT;
     for (keys, text) in hints {
         for key in keys {
-            let w = width(key) * k;
-            match key {
-                Key::Cap(name) => {
-                    pen.rect(x + 2.0, MID - 10.0, w, 26.0, INK, 0xFF);
-                    pen.rect(x + 1.0, MID - 13.0, w - 2.0, 26.0, CREAM, 0xFF);
-                    pen.rect(x, MID - 12.0, w, 24.0, CREAM, 0xFF);
-                    pen.bare(name, x + w / 2.0, MID - 0.5, 16.0 * k, INK, Align::Middle, 0.0);
-                }
-                Key::Letter(name) => {
-                    if !pen.icon("disc", x + w / 2.0 + 1.5, MID - 1.0, (30.0, 30.0), false) {
-                        pen.rect(x, MID - 13.0, w, 26.0, CREAM, 0xFF);
-                    }
-                    pen.bare(name, x + w / 2.0, MID - 0.5, 18.0 * k, INK, Align::Middle, 0.0);
-                }
-                Key::Shape(name) => {
-                    if !pen.icon(name, x + w / 2.0, MID, (22.0, 22.0), false) {
-                        let sign = match *name {
-                            "cross" => "\u{00D7}",
-                            "square" => "\u{25A1}",
-                            _ => "\u{25CB}",
-                        };
-                        pen.text(sign, x + w / 2.0, MID, 22.0 * k, CREAM, Align::Middle);
-                    }
-                }
-            }
-            x += w + 9.0 * k;
+            let w = width(key);
+            hint(pen, *key, x, mid, w, NAME);
+            x += w + after;
         }
-        pen.text(text, x, MID, TEXT * k, HELD_BACK, Align::Left);
-        x += wide(text) * TEXT * k + gap * k;
+        pen.text(text, x, mid, size, CALM, Align::Left);
+        x += wide(text) * size + gap;
     }
-    pen.text(&place, RIGHT, MID, TEXT, Tone::Cyan.rgb(), Align::Right);
+    pen.text(&place, RIGHT, mid, NAME, TAB, Align::Right);
+}
+
+/// A key's mark, which begins at `x` and is this wide, with its name in this size.
+fn hint(pen: &Pen, key: Key, x: f32, mid: f32, wide: f32, size: f32) {
+    let middle = x + wide / 2.0;
+    // What is said where there are no pictures.
+    let (picture, sign, always) = match key {
+        Key::Cap(name) => (Picture::Cap(wide as u16), name, true),
+        Key::Letter(name) => (Picture::Button(Mark::Letter), name, true),
+        Key::Shape(mark @ Mark::Cross) => (Picture::Button(mark), "\u{00D7}", false),
+        Key::Shape(mark @ Mark::Square) => (Picture::Button(mark), "\u{25A1}", false),
+        Key::Shape(mark @ Mark::Triangle) => (Picture::Button(mark), "\u{25B3}", false),
+        Key::Shape(mark) => (Picture::Button(mark), "\u{25CB}", false),
+    };
+    let drawn = pen.show(&picture, middle, mid, 1.0);
+    if !drawn {
+        pen.edges(x, mid - art::CAP / 2.0, wide, art::CAP, 1.0, TAB);
+    }
+    if always || !drawn {
+        pen.text(sign, middle, mid - 0.5, size, WHITE, Align::Middle);
+    }
 }
 
 #[cfg(test)]

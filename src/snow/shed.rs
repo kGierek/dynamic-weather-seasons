@@ -321,7 +321,7 @@ const BY_SCRIPT: u64 = 0x1000_0000;
 /// The name of an effect, in its rule. In the effect: with this bit its drops leave no marks where
 /// they hit. Effects its drops start get the bit from it.
 pub(super) const RULE_NAME: usize = 0x230;
-const NO_MARKS: (usize, u8) = (0x3BD, 0x40);
+pub(super) const NO_MARKS: (usize, u8) = (0x3BD, 0x40);
 /// In the rule: 1 if all near such an effect is in its water (the byte after it says how), and is
 /// wet from then on: the car it comes off, people beside the road.
 const SOAKS: usize = 0x211;
@@ -357,7 +357,7 @@ fn effect_of(base: usize, handle: i32, name: u32) -> Option<usize> {
 
 /// Snow in the air is to leave no wet marks.
 /// From the script, right after the start and each time it is looked whether it is still there.
-fn no_marks(effect: usize) -> bool {
+pub(super) fn no_marks(effect: usize) -> bool {
     let at = effect + NO_MARKS.0;
     let Some(was) = rd::<u8>(at) else { return false };
     was & NO_MARKS.1 != 0 || wr::<u8>(at, was | NO_MARKS.1)

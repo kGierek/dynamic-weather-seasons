@@ -13,7 +13,7 @@ use super::super::roof::{Above, Roofs};
 use super::player::Used;
 use super::roads::Lanes;
 use super::wind::{Gust, strength};
-use super::{Bubble, Line, ONE_LOAD, RVA_SLOTS, RVA_SLOTS_PER, RVA_WHEELS, STOOD, WHEEL_SLOT, Whose, high, stay};
+use super::{BLAST, Bubble, Line, ONE_LOAD, RVA_SLOTS, RVA_SLOTS_PER, RVA_WHEELS, SPOT, STOOD, WHEEL_SLOT, Whose, high, seed_of, stay};
 
 const RVA_VEHICLES: usize = 0xABB_F820; // the table of the entities of the vehicle kind
 const RVA_ALL_VEHICLES: usize = 0xABB_E8C8; // -> the first one, and at +8 their size
@@ -92,9 +92,10 @@ const ON_A_LANE: &str = "it waits on a lane";
 const HALF_WIDE: f32 = 0.95;
 /// So near to the camera (m) a roof above one is to be known before the snow is shown.
 const IN_VIEW: f32 = 40.0;
-/// Of so many vehicles the log says what they were taken for: that they came, that they stood there, and whether the lane was
-/// right of those it was said by. And of so many that drove, near and far off, what the game says of them.
-const SAID: [u8; 3] = [24, 24, 16];
+/// Of so many vehicles the log says what they were taken for: that they came, that they stood there, whether the lane was
+/// right of those it was said by, and that they drive off with their snow. And of so many that drove, near and far off, what
+/// the game says of them.
+const SAID: [u8; 4] = [24, 24, 16, 12];
 const SAID_DROVE: u8 = 8;
 /// Asked again this much later (ms) where the ground under it was not to be had. One the game is just making has its box so
 /// soon (ms).
@@ -279,23 +280,6 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
 
-/// Writes a file on a thread of its own, as a disk may be slow. Of more than one at a time the last counts.
-fn write(file: &Path, text: String, what: &'static str, last: &'static AtomicU32) {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let (file, n) = (file.to_path_buf(), last.fetch_add(1, Ordering::AcqRel) + 1);
-    let _ = std::thread::Builder::new().name("dws-places".into()).spawn(move || {
-        let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.load(Ordering::Acquire) != n {
-            return;
-        }
-        let mut tmp = file.clone().into_os_string();
-        tmp.push(".tmp");
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &file)) {
-            tracing::warn!("snow tracks: where he {what} is not kept: {e}");
-        }
-    });
-}
-
 /// The places a file has, one in each line, no more than `most`.
 fn places<const N: usize>(text: &str, most: usize) -> Vec<[f32; N]> {
     let one = |l: &str| {
@@ -306,7 +290,7 @@ fn places<const N: usize>(text: &str, most: usize) -> Vec<[f32; N]> {
 }
 
 fn read<const N: usize>(file: Option<&Path>, most: usize) -> Vec<[f32; N]> {
-    file.and_then(|f| std::fs::read_to_string(f).ok()).map_or(Vec::new(), |t| places(&t, most))
+    file.and_then(crate::place::kept).map_or(Vec::new(), |t| places(&t, most))
 }
 
 fn text<const N: usize>(all: impl Iterator<Item = [f32; N]>) -> String {
@@ -342,7 +326,8 @@ impl Beds {
         self.all.truncate(PLACES);
         static LAST: AtomicU32 = AtomicU32::new(0);
         if let Some(file) = file {
-            write(file, text(self.all.iter().copied()), "slept", &LAST);
+            let all = text(self.all.iter().copied());
+            crate::place::keep(file, &LAST, "snow tracks: where he slept", move |_| all);
         }
     }
 }
@@ -388,7 +373,8 @@ impl Parked {
         self.all.truncate(LEFT);
         static LAST: AtomicU32 = AtomicU32::new(0);
         if let Some(file) = file {
-            write(file, text(self.all.iter().map(|p| p.0)), "parked", &LAST);
+            let all = text(self.all.iter().map(|p| p.0));
+            crate::place::keep(file, &LAST, "snow tracks: where he parked", move |_| all);
         }
     }
 }
@@ -438,7 +424,7 @@ pub(super) struct Marks {
     his: Option<[f32; 3]>,
     said: u8,
     told: bool,
-    said_of: [u8; 3],
+    said_of: [u8; 4],
     said_drove: [u8; 2],
     said_people: bool,
     /// The explosions seen, with when they began, and of which kinds they were; and the fires with when they were drawn.
@@ -457,7 +443,10 @@ pub(super) struct Marks {
     heli: (f32, Option<f32>, Option<f32>, Option<u64>),
 }
 
-fn place_of(entity: usize) -> Option<[f32; 3]> {
+/// What leans less than this stands upright (the upward part of its own up: 25 degrees).
+const UPRIGHT: f32 = 0.9;
+
+pub(super) fn place_of(entity: usize) -> Option<[f32; 3]> {
     Some(super::feet::place(rd::<[f32; 4]>(entity + 0x70)?)).filter(|p| p.iter().all(|v| v.is_finite()))
 }
 
@@ -495,6 +484,14 @@ fn stands(base: usize, set: usize) -> Option<([f32; 3], [f32; 2], f32)> {
     let long = ahead[0].hypot(ahead[1]);
     let half = box_of(base, entity).map_or(HALF_WIDE, |[lo, hi]| (hi[0] - lo[0]) * 0.5);
     (long > 0.1).then(|| (at, [ahead[0] / long, ahead[1] / long], half))
+}
+
+/// Where a vehicle that stands upright is and which way it faces, by its set of wheels.
+pub(super) fn upright(set: usize) -> Option<([f32; 3], [f32; 2])> {
+    let entity = entity_of(set)?;
+    let [ahead, up] = rd::<[[f32; 4]; 2]>(entity + 0x50)?;
+    let long = ahead[0].hypot(ahead[1]);
+    (up[2] > UPRIGHT && long > 0.1).then(|| place_of(entity)).flatten().map(|at| (at, [ahead[0] / long, ahead[1] / long]))
 }
 
 /// Why one that is seen for the first time is on its way and did not stand there before the snow, if that shows by itself.
@@ -633,15 +630,19 @@ fn touching(sides: Box3, m: [[f32; 4]; 3], at: [f32; 3], d: [f32; 2]) -> ([f32; 
     (mid, low, wide)
 }
 
-/// Where the snow melted: a middle and some smaller spots about it, so it is no circle.
-fn melted(at: [f32; 2], z: f32, r: f32, when: u64, seed: u32) -> Vec<Line> {
-    let spot = |p: [f32; 2], half: f32| Line { a: p, b: p, at: when, half: -half, z: [high(z); 2], whose: Whose::Nobody, pressed: false, pass: 0, tread: [0; 2] };
-    let mut out = vec![spot(at, r * 0.75)];
-    let mut n = seed | 1;
+/// What an explosion leaves that takes the snow so far about it (m): one line for all of it ([`super::blasts`]). A weak one leaves a spot in the
+/// middle and some smaller ones about it, so it is no circle. Where they are goes by its place.
+fn melted(at: [f32; 2], z: f32, r: f32, when: u64, weak: bool) -> Vec<Line> {
+    let line = |p: [f32; 2], half: f32, what: u16| Line { a: p, b: p, at: when, half: -half, z: [high(z); 2], whose: Whose::Nobody, pressed: false, pass: 0, tread: [what, 0] };
+    if !weak {
+        return vec![line(at, r, BLAST)];
+    }
+    let mut out = vec![line(at, r * 0.75, SPOT)];
+    let mut n = seed_of(at) | 1;
     for i in 0..7 {
         n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let (turn, far) = (i as f32 * 0.9 + (n >> 24) as f32 / 400.0, 0.55 + (n >> 16 & 0xFF) as f32 / 700.0);
-        out.push(spot([at[0] + turn.cos() * r * far, at[1] + turn.sin() * r * far], r * (0.25 + (n >> 8 & 0xFF) as f32 / 1200.0)));
+        out.push(line([at[0] + turn.cos() * r * far, at[1] + turn.sin() * r * far], r * (0.25 + (n >> 8 & 0xFF) as f32 / 1200.0), SPOT));
     }
     out
 }
@@ -1074,6 +1075,9 @@ impl Marks {
                     // nobody saw get in was left out by the game.
                     None => whose == Whose::Player || (v.stood || v.under.is_some()) && near && empty(),
                 };
+                if stood && whose != Whose::Player {
+                    says(3, v.first, if used.is_some() { "drives off with its snow, as somebody who was about got in" } else { "is moved with its snow, with nobody in it" });
+                }
                 if !stood && now.saturating_sub(v.first) >= DROVE {
                     says(0, v.first, if used.is_some() { "came, as somebody drives off in it" } else { "came, as it drives off and nobody got in" });
                     v.came_after_all(set, now, dark, turned, whole);
@@ -1330,7 +1334,7 @@ impl Marks {
                     Some(z) if at[2] - z >= -0.5 => z,
                     _ => at[2],
                 };
-                out.extend(melted([at[0], at[1]], z, r, now, began));
+                out.extend(melted([at[0], at[1]], z, r, now, weak));
                 Some(())
             };
             one();
@@ -1547,12 +1551,21 @@ mod tests {
         assert!(fits(of([-5.5, 5.5])).is_none() && fits(without_rotor(of([-5.5, 5.5]))).is_some() && fits(of([-1.4, 1.4])).is_some());
     }
 
+    /// What takes the snow is one line, with the place it is told of for its middle; a weak one leaves spots about there, other ones at another place.
     #[test]
     fn a_blast_melts_about_as_far_as_asked() {
-        for seed in 0..50 {
-            let l = melted([10.0, 20.0], 1.0, 3.0, 5, seed * 7919);
-            let far = l.iter().map(|l| (l.a[0] - 10.0).hypot(l.a[1] - 20.0) + l.half.abs()).fold(0.0, f32::max);
-            assert!((2.3..4.3).contains(&far), "{far}");
+        let mut had = Vec::new();
+        for i in 0..50 {
+            let at = [10.0 + i as f32 * 0.7, 20.0];
+            let all = melted(at, 1.0, 2.1, 5, false);
+            assert!(all.len() == 1 && all[0].is_blast() && !all[0].is_spot() && (all[0].a, all[0].b, all[0].half, all[0].at) == (at, at, -2.1, 5));
+            let spots = melted(at, 1.0, 0.6, 5, true);
+            let far = spots.iter().map(|l| (l.a[0] - at[0]).hypot(l.a[1] - at[1]) + l.half.abs()).fold(0.0, f32::max);
+            assert!((0.46..0.86).contains(&far) && spots.len() == 8 && spots.iter().all(|l| l.is_spot() && !l.is_blast() && l.half < 0.0), "{far}");
+            assert!(spots == melted(at, 1.0, 0.6, 5, true));
+            let about: Vec<[f32; 2]> = spots.iter().map(|l| [0, 1].map(|k| l.a[k] - at[k])).collect();
+            assert!(had.iter().all(|h: &Vec<[f32; 2]>| h.iter().zip(&about).any(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) > 0.02)), "{i}");
+            had.push(about);
         }
     }
 
@@ -1686,6 +1699,54 @@ mod tests {
         let mut c = Beds::default();
         c.look(Some(&file));
         assert!(c.all == b.all && c.all[0] == [980.0, 1.5] && places::<2>("1\nx y\n1 NaN\n\n4 5 6\n1 2\n", 9) == [[1.0, 2.0]]);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// The files with his beds and where he parked, whole, cut off anywhere, with other bytes here and there, or full of anything: each line that is a place is one, all else is left out, and no
+    /// more are kept than there is room for. What comes after that is kept as ever, and written so that it is read again.
+    #[test]
+    fn files_with_anything_in_them_are_read() {
+        let file = std::env::temp_dir().join(format!("dws-{}.anything", std::process::id()));
+        let mut n = 0x9E37_79B9_7F4A_7C15u64;
+        let mut dice = |most: usize| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            (n >> 16) as usize % most.max(1)
+        };
+        const WORDS: [&str; 20] = ["1", "-3585.4", "1e38", "-3.4e38", "1e39", "NaN", "inf", "-inf", "1e-45", "-0.0", "+7", "0x10", "1,5", ".", "-", "", "\0", "\u{FEFF}4.0", "99999999999999999999999999", "\t2"];
+        const ENDS: [&str; 5] = [" ", "\n", "\r\n", "  ", "\n\n"];
+        let mut whole = 0;
+        for round in 0..1500 {
+            let many = dice(140);
+            let stood: Vec<[f32; 3]> = (0..many).map(|_| [0, 1, 2].map(|i| dice(80_000) as f32 * 0.1 - if i < 2 { 4000.0 } else { 50.0 })).collect();
+            let mut bytes = text(stood.iter().copied()).into_bytes();
+            match round % 5 {
+                0 => {}
+                1 => bytes.truncate(dice(bytes.len() + 1)),
+                2 => (0..1 + dice(12)).for_each(|_| { let (at, to) = (dice(bytes.len()), dice(256) as u8); bytes.get_mut(at).into_iter().for_each(|b| *b = to) }),
+                3 => bytes = (0..dice(4000)).map(|_| dice(256) as u8).collect(),
+                _ => bytes = (0..dice(900)).flat_map(|_| [WORDS[dice(WORDS.len())], ENDS[dice(ENDS.len())]]).collect::<String>().into_bytes(),
+            }
+            std::fs::write(&file, &bytes).unwrap();
+            let (mut b, mut p) = (Beds::default(), Parked::default());
+            (b.look(Some(&file)), p.look(Some(&file)));
+            assert!(b.all.len() <= PLACES && p.all.len() <= LEFT && b.all.iter().flatten().chain(p.all.iter().flat_map(|p| &p.0)).all(|v| v.is_finite()), "{round}");
+            if round % 5 == 0 {
+                let same = p.all.iter().zip(&stood).all(|(a, b)| apart(a.0, *b) < 0.2 && a.1);
+                assert!(same && p.all.len() == many.min(LEFT) && b.all.is_empty(), "{round}");
+                whole += 1;
+            }
+            // He sleeps and parks, and drives off again.
+            let here = [dice(8000) as f32 - 4000.0, dice(8000) as f32 - 4000.0, 7.5];
+            (b.slept([here[0], here[1]], None), p.stands(here, round % 2 == 0, None));
+            assert!(b.near([here[0] + 1.0, here[1]]) && p.holds(here) && b.all.len() <= PLACES && p.all.len() <= LEFT, "{round}");
+            let again = places::<3>(&text(p.all.iter().map(|p| p.0)), LEFT);
+            assert!(again.len() == p.all.len() && again.iter().zip(&p.all).all(|(a, b)| (0..3).all(|i| (a[i] - b.0[i]).abs() <= 0.06 + b.0[i].abs() * 1e-6)), "{round}");
+            p.leaves(here);
+            assert!(!p.holds(here), "{round}");
+        }
+        assert_eq!(whole, 300);
         let _ = std::fs::remove_file(&file);
     }
 
@@ -2085,7 +2146,7 @@ mod tests {
             // The game's materials: what its wheels stand on is the third.
             (there(WORLD + 0xA9B_33C0, 0x7_1000_0000usize), there(0x7_1000_0000 + 0x10, 0xFFFFu64), there(0x7_1000_0000 + 0x18, [8u32, 0x90]), there(0x7_1000_0000 + 0x20, 0x7_2000_0000usize));
             there(0x7_2000_0000 + 3 * 0x90 + 0x40, kind);
-            (0..4).for_each(|i| there(0x9_3000_0000 + (2 * 4 + i) * 0x2000 + 0x120, 0x5_0003u64));
+            (0..4).for_each(|i| there(0x9_3000_0000 + (2 * 4 + i) * 0x2000 + 0x128, 0x5_0003u64));
             w.run(3000);
             assert_eq!(w.is(2), BOTH);
             let under: Vec<Line> = w.t.marks.under().collect();
@@ -2173,7 +2234,7 @@ mod tests {
     /// A street through all of this, with a lane each way: its middle is 2.7 m north and south of the line, and there is room to park at
     /// the kerb.
     fn street() {
-        network(WORLD, &[Street { from: [-300.0, 0.0], to: [300.0, 0.0], lanes: [1, 1], width: 5.4, single: false }], 5.0);
+        network(WORLD, &[Street { from: [-300.0, 0.0], to: [300.0, 0.0], lanes: [1, 1], width: 5.4, single: false, traffic: 0 }], 5.0);
     }
 
     /// One that waits on its lane has neither from the first look on, though nobody is known to sit in it, near or far, and whether its wheels

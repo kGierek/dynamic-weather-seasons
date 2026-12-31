@@ -561,6 +561,16 @@ pub(crate) unsafe fn file_name(base: usize, idx: i32) -> Option<&'static str> {
     named.or_else(|| NAMES.iter().map(|n| n.0).find(|n| joaat(n) == kind)).or_else(|| LIKE.iter().find(|l| l.0 == kind).map(|l| l.1))
 }
 
+/// The weather type with this name in the title's files ("am_rain_su", or "hail" for a base type), if there is one.
+///
+/// # Safety
+/// As [`wet_level`].
+pub(crate) unsafe fn type_named(base: usize, name: &str) -> Option<i32> {
+    let types = unsafe { Types::now(base) }?;
+    let own = joaat(name);
+    (0..types.count).find(|&i| types.rec(i).is_some_and(|r| unsafe { get::<u32>(r) } == own)).map(|i| i as i32)
+}
+
 /// How strong the wind of weather type `idx` gets (m/s).
 ///
 /// # Safety
