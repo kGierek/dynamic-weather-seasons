@@ -608,6 +608,10 @@ pub(crate) fn toggle_slow() {
 }
 
 pub(crate) fn step(i: usize, by: i32) {
+    if i == LANGUAGE {
+        choose(i, crate::lang::next_language(value(i), by));
+        return;
+    }
     let n = CHOICES[i].choices.len() as i32;
     VALUES[i].store((i32::from(value(i)) + by).rem_euclid(n) as u8, Relaxed);
 }
@@ -1083,7 +1087,7 @@ const HEAD: &str = "\
 ;   Examples: R1 + Right, L2 + Square, Touchpad
 ; menu_slow_motion_key, menu_slow_motion_pad: what turns slow motion off and on while the menu is open. Any of these keys but Q and E; one of
 ;   Triangle, L3, R3, Create, Touchpad. Or off.
-; menu_language: kept for a later version. In this one the menu is in English.
+; menu_language: auto follows Windows. Unavailable languages display English and keep their ini value.
 ; check_updates: on asks GitHub once at each start if a newer version is out (nothing is downloaded), off never asks.
 ; mission_weathers_off: the mission weathers switched off in the menu (Off by default), by their hash.
 ; winter_weathers_off, winter_weathers_on and the same for spring, summer and autumn: what was switched off or on for
@@ -1405,6 +1409,17 @@ pub(crate) mod tests {
         assert_eq!((far("a = b\r\n snowfall_distance = normal \r\n"), far("; none\r\n"), far("snowfall_distance = near\r\n")), (Some(0), None, None));
         assert_eq!((far("snowfall_distance = far\r\n"), far("snowfall_distance = 68 m\r\nsnowfall_amount = more\r\n")), (Some(1), Some(3)));
         assert_eq!((said("snowfall_amount = normal\r\n", SNOW_AMOUNT), said("snowfall_amount = far\r\n", SNOW_AMOUNT)), (Some(1), None));
+    }
+
+    #[test]
+    fn language_preference_survives_a_save() {
+        let _one = lock(&ONE);
+        for code in crate::lang::CODES {
+            read(&format!("menu_language = {code}\r\n"));
+            let saved = text();
+            assert_eq!(said(&saved, LANGUAGE), named(LANGUAGE, code), "{code}");
+        }
+        read("");
     }
 
     #[test]

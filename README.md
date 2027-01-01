@@ -160,8 +160,18 @@ To turn it off: *Settings*, *Check for updates*.
 
 ## Translations
 
-The menu is in English for now, because many of its texts are new. The translations of earlier versions are kept, one text file for
+Choose *Settings*, *Language* to switch languages with Left and Right. The change takes effect immediately and is saved
+to `DynamicWeatherSeasons.ini`. *Auto* follows the Windows display language and falls back to English.
+
+For now, the choices are *Auto* and *English*. The translations of earlier versions are kept, one text file for
 each language in `src/lang`, and come back once they are complete. Corrections are welcome as an issue or a pull request.
+
+For contributors: keep the existing keys in order, then append translated lines from `AWAITING` in `src/lang.rs` in the
+order listed there. Use `English = translation` and keep the same number of `{}` placeholders and `|` line breaks.
+Run `cargo test --lib lang::tests` to check your table. Other languages can stay unfinished.
+
+For maintainers: add a reviewed language code to `OFFERED` to expose it in Settings. The tests then require every key
+for that language. Keep `auto` and `en` first. Saved preferences for unavailable languages are preserved.
 
 ## Reporting bugs
 
