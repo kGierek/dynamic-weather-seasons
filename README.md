@@ -163,6 +163,14 @@ To turn it off: *Settings*, *Check for updates*.
 The menu is in English for now, because many of its texts are new. The translations of earlier versions are kept, one text file for
 each language in `src/lang`, and come back once they are complete. Corrections are welcome as an issue or a pull request.
 
+For contributors: keep the existing keys in order, then append translated lines from `AWAITING` in `src/lang.rs` in the
+order listed there. Use `English = translation` and keep the same number of `{}` placeholders and `|` line breaks.
+Run `cargo test --lib lang::tests` to check your table. Other languages can stay unfinished.
+
+For maintainers: add a reviewed language code to `OFFERED` to expose it in Settings. The tests then require every key
+for that language. Keep `auto` and `en` first. With just those two entries, the menu stays in English and the language
+selector stays hidden. Saved preferences for unavailable languages are preserved.
+
 ## Reporting bugs
 
 Open an issue and attach `DynamicWeatherSeasons.log` and `DynamicWeatherSeasons.ini`, both next to `ViceHook.dll`.

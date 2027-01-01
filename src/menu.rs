@@ -322,6 +322,7 @@ fn there(row: Row) -> bool {
     match row {
         Row::Open(Page::SnowTracks | Page::SnowMarks | Page::SnowCars | Page::Bubble)
         | Row::Choice(s::SNOW_GROUND | s::SNOW_CITY | s::SNOW_STRENGTH | s::DRY_ROOFS | s::SNOW_TYPE | s::SNOW_AMOUNT | s::SNOW_QUICK | s::SNOW_FAR | s::DRY_SEA | s::BLOOD) => native::present(),
+        Row::Choice(s::LANGUAGE) => lang::has_choice(),
         Row::Open(Page::Rare | Page::RareFlow) => crate::colours::present(),
         Row::Rare(which) => !wonders::ALL[which].picture || can_be_seen()[1],
         Row::Choice(s::RARE_SEASONS) => on(s::RARE),
@@ -467,6 +468,7 @@ const LISTS: [(Page, &[Row], &str, &str); 14] = [
         Row::Choice(s::PICTURE),
         Row::Choice(s::OPACITY),
         Row::Choice(s::CLOCK),
+        Row::Choice(s::LANGUAGE),
         Row::Choice(s::CHECK_UPDATES),
         Row::Reset,
     ], "Settings", "The key that opens this menu, its size, place and look, and a reset."),
@@ -2315,11 +2317,11 @@ mod tests {
         let all = pages(Page::Main);
         assert!(all.len() == PAGES && all.iter().enumerate().all(|(i, page)| !all[..i].contains(page)), "{all:?}");
         let times = |row: Row| pages(Page::Main).into_iter().flat_map(Menu::rows_of).filter(|r| *r == row).count();
-        // The rain has a % of its own, or the dry season rain counts: one of the two is there. The language is not offered.
+        // The rain has a % of its own, or the dry season rain counts: one of the two is there.
         for rain in [0, 1] {
             settings::choose(s::RAIN, rain);
             for (i, c) in CHOICES.iter().enumerate() {
-                let missing = [s::LANGUAGE, if rain == 0 { s::RAIN_WHERE } else { s::DRY_RAIN }].contains(&i);
+                let missing = (i == s::LANGUAGE && !lang::has_choice()) || i == if rain == 0 { s::RAIN_WHERE } else { s::DRY_RAIN };
                 assert_eq!(times(Row::Choice(i)), usize::from(!missing), "{}", c.key);
             }
         }
@@ -2339,9 +2341,9 @@ mod tests {
         // Without native snow what is only for it is nowhere, the rest as ever, the rain fix on the weather's first page.
         native::PRETEND.set(false);
         let gone = [Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble, Page::Rain];
-        let theirs = [s::SNOW_GROUND, s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS, s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR, s::DRY_SEA, s::BLOOD, s::RAIN_WHERE, s::LANGUAGE];
+        let theirs = [s::SNOW_GROUND, s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS, s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR, s::DRY_SEA, s::BLOOD, s::RAIN_WHERE];
         for (i, c) in CHOICES.iter().enumerate() {
-            let missing = theirs.contains(&i) || (i != s::RAIN_FIX && LISTS.iter().any(|l| gone.contains(&l.0) && l.1.contains(&Row::Choice(i))));
+            let missing = (i == s::LANGUAGE && !lang::has_choice()) || theirs.contains(&i) || (i != s::RAIN_FIX && LISTS.iter().any(|l| gone.contains(&l.0) && l.1.contains(&Row::Choice(i))));
             assert_eq!(times(Row::Choice(i)), usize::from(!missing), "{}", c.key);
         }
         assert_eq!(page_of(Row::Choice(s::RAIN_FIX)), Page::WeatherFirst);

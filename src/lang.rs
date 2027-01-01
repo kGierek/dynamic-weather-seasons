@@ -32,9 +32,28 @@ const TEXTS: [&str; 15] = [
     include_str!("lang/ko.txt"),
 ];
 const EN: usize = 1;
-/// Whether the menu is in English whatever `menu_language` says, and does not offer the choice. As long as many texts have
-/// no translation, any other language would be a mixture of two. The value in the ini is kept; tests have all languages.
-const ENGLISH_ONLY: bool = !cfg!(test);
+/// Only add a code here after its translation has been reviewed. The first two
+/// choices stay in place. Keep CODES stable so existing ini values round-trip.
+const OFFERED: &[&str] = &["auto", "en"];
+
+pub(crate) fn has_choice() -> bool {
+    OFFERED.len() > 2
+}
+
+fn available(index: usize, offered: &[&str]) -> usize {
+    if CODES.get(index).is_some_and(|code| offered.contains(code)) { index } else { EN }
+}
+
+fn next_in(current: u8, by: i32, offered: &[&str]) -> u8 {
+    let code = CODES[available(usize::from(current), offered)];
+    let pos = offered.iter().position(|&c| c == code).unwrap_or(EN);
+    let next = (pos as i32 + by).rem_euclid(offered.len() as i32) as usize;
+    CODES.iter().position(|&c| c == offered[next]).unwrap_or(EN) as u8
+}
+
+pub(crate) fn next_language(current: u8, by: i32) -> u8 {
+    next_in(current, by, OFFERED)
+}
 
 /// Windows' own language, as an index into [`CODES`].
 fn of_windows() -> usize {
@@ -73,13 +92,12 @@ fn from_id(id: u16) -> usize {
 
 /// The language now, as an index into [`CODES`], never "auto".
 fn now() -> usize {
-    if ENGLISH_ONLY {
-        return EN;
-    }
-    match usize::from(crate::settings::value(crate::settings::LANGUAGE)) {
+    let selected = match usize::from(crate::settings::value(crate::settings::LANGUAGE)) {
         0 => of_windows(),
-        n => n.min(CODES.len() - 1),
-    }
+        n => n,
+    };
+    // Keep the existing tests for the older, incomplete tables and their layouts.
+    if cfg!(test) { selected } else { available(selected, OFFERED) }
 }
 
 /// Written from right to left.
@@ -93,7 +111,8 @@ fn table(lang: usize) -> Option<&'static HashMap<&'static str, &'static str>> {
     Some(TABLES.get(i)?.get_or_init(|| TEXTS[i].lines().filter_map(|l| l.split_once(" = ")).collect()))
 }
 
-/// Texts that are in English in every language until they are translated.
+/// Additional keys after the common base. Draft tables may append any subset
+/// in this order. A language offered to players must have all of them.
 #[cfg(test)]
 pub(crate) const AWAITING: &[&str] = &[
     "When they come",
@@ -418,8 +437,8 @@ pub(crate) fn upper(letter: char) -> String {
 /// The name of choice `v` of the language itself.
 pub(crate) fn name(v: u8) -> String {
     match usize::from(v) {
-        0 => format!("{} ({})", tr("auto"), NAMES[of_windows()]),
-        n => NAMES[n.min(NAMES.len() - 1)].to_owned(),
+        0 => format!("{} ({})", tr("auto"), NAMES[available(of_windows(), OFFERED)]),
+        n => NAMES[available(n, OFFERED)].to_owned(),
     }
 }
 
@@ -441,14 +460,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_language_has_every_text() {
-        assert_eq!((CODES.len(), NAMES.len(), TEXTS.len()), (17, 17, 15));
-        let keys: Vec<&str> = TEXTS[0].lines().map(|l| l.split_once(" = ").unwrap().0).collect();
+    fn tables_match_the_common_keys_and_review_status() {
+        assert_eq!(CODES.len(), NAMES.len());
+        assert_eq!(CODES.len(), TEXTS.len() + 2);
+        assert_eq!(&OFFERED[..2], &["auto", "en"]);
+        for (i, code) in CODES.iter().enumerate() {
+            assert!(!CODES[..i].contains(code), "duplicate language: {code}");
+        }
+        for (i, code) in OFFERED.iter().enumerate() {
+            assert!(CODES.contains(code) && !OFFERED[..i].contains(code), "{code}");
+        }
+        let keys: Vec<&str> = TEXTS[0].lines().map(|l| l.split_once(" = ").unwrap().0)
+            .filter(|key| !AWAITING.contains(key)).collect();
         for (i, text) in TEXTS.iter().enumerate() {
             let code = CODES[i + 2];
+            let translated = table(i + 2).unwrap();
+            let mut keys = keys.clone();
+            keys.extend(AWAITING.iter().copied().filter(|key| OFFERED.contains(&code) || translated.contains_key(key)));
             let lines: Vec<_> = text.lines().map(|l| l.split_once(" = ").unwrap()).collect();
             assert_eq!(lines.iter().map(|l| l.0).collect::<Vec<_>>(), keys, "{code}");
-            assert_eq!(table(i + 2).unwrap().len(), keys.len(), "{code}");
+            assert_eq!(translated.len(), keys.len(), "{code}");
             for (en, to) in lines {
                 assert!(!to.trim().is_empty() && to.trim() == to, "{code}: {en}");
                 for mark in ["{}", "|"] {
@@ -466,19 +497,32 @@ mod tests {
         let said = [
             include_str!("menu.rs"), include_str!("settings.rs"), include_str!("inputs.rs"), include_str!("update.rs"), include_str!("lib.rs"), include_str!("sky.rs"),
         ];
-        for (text, _) in TEXTS[0].lines().filter_map(|l| l.split_once(" = ")) {
+        for (text, _) in TEXTS[0].lines().filter_map(|l| l.split_once(" = ")).filter(|(t, _)| !AWAITING.contains(t)) {
             assert!(said.iter().any(|s| s.contains(&format!("\"{text}\""))) != KEPT.contains(&text), "{text}");
         }
     }
 
-    /// One that was translated, or that nothing says any more, is to leave the list.
+    /// Move a key to the common base once every table has it.
     #[test]
-    fn what_awaits_translation_is_said_and_in_english() {
+    fn additional_keys_are_unique_and_used() {
         let said = [include_str!("menu.rs"), include_str!("settings.rs"), include_str!("inputs.rs"), include_str!("update.rs"), include_str!("wonders.rs")];
         for (i, text) in AWAITING.iter().enumerate() {
             assert!(!AWAITING[..i].contains(text) && said.iter().any(|s| s.contains(&format!("\"{text}\""))), "{text}");
-            assert!((0..CODES.len()).filter_map(table).all(|t| !t.contains_key(text)), "{text}");
         }
+    }
+
+    #[test]
+    fn only_reviewed_languages_are_offered() {
+        let offered = &["auto", "en", "ja"];
+        let ja = from_id(0x0411);
+        let fr = from_id(0x040C);
+        assert_eq!(available(ja, offered), ja);
+        assert_eq!(available(fr, offered), EN);
+        assert_eq!(available(usize::MAX, offered), EN);
+        assert_eq!(next_in(0, -1, offered), ja as u8);
+        assert_eq!(next_in(ja as u8, 1, offered), 0);
+        assert_eq!(next_in(fr as u8, 1, offered), ja as u8);
+        assert_eq!(next_in(ja as u8, -1, offered), EN as u8);
     }
 
     #[test]
