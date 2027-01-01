@@ -7,14 +7,14 @@ use std::sync::OnceLock;
 
 /// What the ini calls each language (and "auto" first), as `menu_language`'s choices.
 pub(crate) const CODES: &[&str] =
-    &["auto", "en", "fr", "de", "es", "pt-BR", "it", "pl", "cs", "hu", "uk", "ru", "tr", "ar", "zh-CN", "ja", "ko"];
+    &["auto", "en", "fr", "de", "es", "pt-BR", "it", "pl", "cs", "hu", "uk", "ru", "tr", "ar", "zh-CN", "ja", "ko", "zh-TW"];
 /// Their own names, for the menu.
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 18] = [
     "auto", "English", "Français", "Deutsch", "Español", "Português (Brasil)", "Italiano", "Polski", "Čeština", "Magyar", "Українська",
-    "Русский", "Türkçe", "العربية", "简体中文", "日本語", "한국어",
+    "Русский", "Türkçe", "العربية", "简体中文", "日本語", "한국어", "繁體中文",
 ];
 /// From "fr" on.
-const TEXTS: [&str; 15] = [
+const TEXTS: [&str; 16] = [
     include_str!("lang/fr.txt"),
     include_str!("lang/de.txt"),
     include_str!("lang/es.txt"),
@@ -30,6 +30,7 @@ const TEXTS: [&str; 15] = [
     include_str!("lang/zh-CN.txt"),
     include_str!("lang/ja.txt"),
     include_str!("lang/ko.txt"),
+    include_str!("lang/zh-TW.txt"),
 ];
 const EN: usize = 1;
 /// Whether the menu is in English whatever `menu_language` says, and does not offer the choice. As long as many texts have
@@ -63,6 +64,7 @@ fn from_id(id: u16) -> usize {
         0x19 => "ru",
         0x1F => "tr",
         0x01 => "ar",
+        0x04 if matches!(id, 0x0404 | 0x0c04 | 0x1404 | 0x7c04) => "zh-TW",
         0x04 => "zh-CN",
         0x11 => "ja",
         0x12 => "ko",
@@ -483,6 +485,12 @@ mod tests {
 
     #[test]
     fn windows_languages_are_known() {
+        for id in [0x0404, 0x0c04, 0x1404, 0x7c04] {
+            assert_eq!(CODES[from_id(id)], "zh-TW");
+        }
+        for id in [0x0804, 0x1004] {
+            assert_eq!(CODES[from_id(id)], "zh-CN");
+        }
         for (id, code) in [(0x040C, "fr"), (0x0C0C, "fr"), (0x0415, "pl"), (0x0409, "en"), (0x0416, "pt-BR"), (0x040E, "hu"), (0x0804, "zh-CN"), (0x041D, "en")] {
             assert_eq!(CODES[from_id(id)], code);
         }
