@@ -322,7 +322,6 @@ fn there(row: Row) -> bool {
     match row {
         Row::Open(Page::SnowTracks | Page::SnowMarks | Page::SnowCars | Page::Bubble)
         | Row::Choice(s::SNOW_GROUND | s::SNOW_CITY | s::SNOW_STRENGTH | s::DRY_ROOFS | s::SNOW_TYPE | s::SNOW_AMOUNT | s::SNOW_QUICK | s::SNOW_FAR | s::DRY_SEA | s::BLOOD) => native::present(),
-        Row::Choice(s::LANGUAGE) => lang::has_choice(),
         Row::Open(Page::Rare | Page::RareFlow) => crate::colours::present(),
         Row::Rare(which) => !wonders::ALL[which].picture || can_be_seen()[1],
         Row::Choice(s::RARE_SEASONS) => on(s::RARE),
@@ -921,6 +920,7 @@ impl Menu {
         }
         self.said = "";
         self.done = Some(Instant::now());
+        let language = settings::value(s::LANGUAGE);
         let sure = std::mem::take(&mut self.sure);
         let rows = self.rows();
         self.sel = self.sel.min(rows.len() - 1);
@@ -1095,6 +1095,11 @@ impl Menu {
             Do::Toggle => {}
         }
         self.land(Instant::now());
+        // Save immediately, including when the language is reset while the menu is open.
+        if settings::value(s::LANGUAGE) != language {
+            self.dirty = false;
+            settings::save();
+        }
     }
 
     /// The answer to [`Asks`], or that there is none.
@@ -2321,7 +2326,7 @@ mod tests {
         for rain in [0, 1] {
             settings::choose(s::RAIN, rain);
             for (i, c) in CHOICES.iter().enumerate() {
-                let missing = (i == s::LANGUAGE && !lang::has_choice()) || i == if rain == 0 { s::RAIN_WHERE } else { s::DRY_RAIN };
+                let missing = i == if rain == 0 { s::RAIN_WHERE } else { s::DRY_RAIN };
                 assert_eq!(times(Row::Choice(i)), usize::from(!missing), "{}", c.key);
             }
         }
@@ -2343,7 +2348,7 @@ mod tests {
         let gone = [Page::SnowTracks, Page::SnowMarks, Page::SnowCars, Page::Bubble, Page::Rain];
         let theirs = [s::SNOW_GROUND, s::SNOW_CITY, s::SNOW_STRENGTH, s::DRY_ROOFS, s::SNOW_TYPE, s::SNOW_AMOUNT, s::SNOW_QUICK, s::SNOW_FAR, s::DRY_SEA, s::BLOOD, s::RAIN_WHERE];
         for (i, c) in CHOICES.iter().enumerate() {
-            let missing = (i == s::LANGUAGE && !lang::has_choice()) || theirs.contains(&i) || (i != s::RAIN_FIX && LISTS.iter().any(|l| gone.contains(&l.0) && l.1.contains(&Row::Choice(i))));
+            let missing = theirs.contains(&i) || (i != s::RAIN_FIX && LISTS.iter().any(|l| gone.contains(&l.0) && l.1.contains(&Row::Choice(i))));
             assert_eq!(times(Row::Choice(i)), usize::from(!missing), "{}", c.key);
         }
         assert_eq!(page_of(Row::Choice(s::RAIN_FIX)), Page::WeatherFirst);
@@ -2904,7 +2909,7 @@ mod tests {
                         why.insert(says);
                     } else if let Row::Choice(i) = row {
                         m.act(Do::Right);
-                        assert!(settings::tests::ini() != before && m.dirty && m.said.is_empty(), "{}", CHOICES[i].key);
+                        assert!(settings::tests::ini() != before && m.dirty == (i != s::LANGUAGE) && m.said.is_empty(), "{}", CHOICES[i].key);
                         m.act(Do::Left);
                         assert_eq!(settings::tests::ini(), before, "{}", CHOICES[i].key);
                     }
@@ -3120,6 +3125,20 @@ mod tests {
         let said = if page == Page::Snow { why_no_snow() } else { None };
         let rows = m.rows();
         seen.insert(format!("{page:?} {} {:?} {said:?}", rows.len().max(9), m.label(rows[m.sel])))
+    }
+
+    #[test]
+    fn language_switches_in_the_settings_menu() {
+        let (_held, _) = updated();
+        let mut m = at_top();
+        select(&mut m, s::LANGUAGE, Instant::now());
+        assert_eq!(m.page, Page::Menu);
+        for (action, code) in [(Do::Right, "en"), (Do::Left, "auto"), (Do::Ok, "en"), (Do::Default, "auto")] {
+            m.act(action);
+            assert!(m.open && !m.dirty);
+            assert_eq!(lang::CODES[usize::from(settings::value(s::LANGUAGE))], code);
+            assert!(settings::tests::ini().lines().any(|line| line == format!("menu_language = {code}")));
+        }
     }
 
     /// Nothing the menu shows is left in English, but for what awaits its translation and for names.

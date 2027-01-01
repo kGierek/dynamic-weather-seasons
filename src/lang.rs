@@ -36,10 +36,6 @@ const EN: usize = 1;
 /// choices stay in place. Keep CODES stable so existing ini values round-trip.
 const OFFERED: &[&str] = &["auto", "en"];
 
-pub(crate) fn has_choice() -> bool {
-    OFFERED.len() > 2
-}
-
 fn available(index: usize, offered: &[&str]) -> usize {
     if CODES.get(index).is_some_and(|code| offered.contains(code)) { index } else { EN }
 }
